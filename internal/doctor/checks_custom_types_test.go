@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
@@ -347,18 +348,41 @@ func TestCustomTypesCheck_TableDrift(t *testing.T) {
 
 	dir := guardedWorkspaceDir(t)
 
-	runBD := func(args ...string) string {
+	tryBD := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command("bd", args...)
 		cmd.Dir = dir
 		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	runBD := func(args ...string) string {
+		t.Helper()
+		out, err := tryBD(args...)
 		if err != nil {
 			t.Fatalf("bd %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
-		return string(out)
+		return out
 	}
 
-	runBD("init", "--non-interactive", "-p", "tst", "--skip-hooks", "--skip-agents")
+	// `bd init` defaults to an EMBEDDED Dolt store, and this test needs that
+	// mode specifically: it manufactures the drift by running the dolt CLI
+	// against the on-disk .beads/embeddeddolt/<db> directory, which the
+	// --proxied-server and --server modes do not produce. A bd built with
+	// CGO_ENABLED=0 cannot open an embedded store at all, so on those hosts
+	// the capability this test requires is simply absent — skip rather than
+	// report a host provisioning gap as a code defect (gc-t4pi). CI installs
+	// the official released bd, which supports embedded mode, so the coverage
+	// still runs there; this skip is local convenience only. Any other init
+	// failure remains a hard failure.
+	if out, err := tryBD("init", "--non-interactive", "-p", "tst", "--skip-hooks", "--skip-agents"); err != nil {
+		if beadstest.EmbeddedDoltUnsupported(out) {
+			t.Skipf("bd on PATH cannot open an embedded Dolt store (CGO_ENABLED=0 build); "+
+				"this test manufactures drift directly in .beads/embeddeddolt/. "+
+				"Install a bd with embedded-mode support to run it.\n%s", out)
+		}
+		t.Fatalf("bd init: %v\n%s", err, out)
+	}
 	runBD("config", "set", "types.custom", strings.Join(RequiredCustomTypes, ","))
 
 	// Locate the embedded dolt DB directory from metadata.json's
@@ -445,6 +469,15 @@ func TestCustomTypesCheck_TableDriftUsesTestOwnedDoltContext(t *testing.T) {
 		cmd.Dir = dir
 		out, err := cmd.CombinedOutput()
 		if err != nil {
+			// Same ambient capability gap the sibling drift test skips on: a
+			// CGO_ENABLED=0 bd cannot open an embedded Dolt store at all, which
+			// is a host property rather than a defect in the code under test.
+			// Any other bd failure stays a hard failure.
+			if beadstest.EmbeddedDoltUnsupported(string(out)) {
+				t.Skipf("bd on PATH cannot open an embedded Dolt store (CGO_ENABLED=0 build); "+
+					"this test pins Dolt-context isolation for a real embedded store. "+
+					"Install a bd with embedded-mode support to run it.\n%s", out)
+			}
 			t.Fatalf("bd %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
 		return string(out)
