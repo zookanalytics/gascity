@@ -137,7 +137,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (
 		p.mu.Unlock()
 	}
 
-	if err := stageStartFiles(cfg, os.Stderr); err != nil {
+	if err := stageStartFiles(cfg, p.cfg.FinishStaging, os.Stderr); err != nil {
 		return err
 	}
 
@@ -163,7 +163,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (
 	return err
 }
 
-func stageStartFiles(cfg runtime.Config, warnings io.Writer) error {
+func stageStartFiles(cfg runtime.Config, finish func(runtime.Config) error, warnings io.Writer) error {
 	// Copy overlays and CopyFiles before creating the tmux session.
 	// Local provider: files are on the same filesystem.
 	// V2 per-provider overlay support: StageProviderOverlayDir copies universal
@@ -195,6 +195,11 @@ func stageStartFiles(cfg runtime.Config, warnings io.Writer) error {
 			}
 		}
 		_ = overlay.CopyFileOrDir(cf.Src, dst, io.Discard)
+	}
+	if finish != nil && cfg.WorkDir != "" {
+		if err := finish(cfg); err != nil && warnings != nil {
+			fmt.Fprintf(warnings, "finishing staged files in %s: %v\n", cfg.WorkDir, err) //nolint:errcheck // best-effort warning emission
+		}
 	}
 	return nil
 }
