@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -12,6 +13,9 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -155,5 +159,151 @@ func TestConfigDrift_RealHookContentChangeStillDrifts(t *testing.T) {
 	}
 	if got := runtime.CoreFingerprint(templateParamsToConfig(secondTP)); got == startedHash {
 		t.Fatalf("core fingerprint unchanged after a real hook content change: %s", got)
+	}
+}
+
+// TestTmuxStartFinishStagingKeepsResolvedCodexHooks composes what gc builds for
+// a codex session's tmux start. Template resolution writes the work dir's
+// managed .codex/hooks.json, the start stages the pack overlays over it again,
+// and the tmux config's FinishStaging runs before the session launches. The
+// session must start on the file resolution wrote: one SessionStart entry,
+// every managed command bound to the city, and nothing for codex-hooks-drift
+// to flag.
+func TestTmuxStartFinishStagingKeepsResolvedCodexHooks(t *testing.T) {
+	cityPath, cfg := codexHookStagingCity(t)
+
+	state := buildDesiredState("test-city", cityPath, time.Now().UTC(), cfg, runtime.NewFake(), nil, io.Discard)
+	_, tp := onlyDesiredSession(t, state.State)
+	startCfg := templateParamsToConfig(tp)
+	workHook := filepath.Join(startCfg.WorkDir, ".codex", "hooks.json")
+	resolved, err := os.ReadFile(workHook)
+	if err != nil {
+		t.Fatalf("template resolution left no %s: %v", workHook, err)
+	}
+	drift := newCodexHooksDriftCheck(cityPath, []string{startCfg.WorkDir})
+	if r := drift.Run(nil); r.Status != doctor.StatusOK {
+		t.Fatalf("precondition: resolution left a hooks file codex-hooks-drift flags (%s):\n%s", r.Message, resolved)
+	}
+
+	// The start's overlay staging: the pack overlays, then the agent overlay,
+	// with no skip and no preserve, as tmux stageStartFiles stages them.
+	if err := runtime.StageSessionWorkDir(startCfg); err != nil {
+		t.Fatalf("StageSessionWorkDir: %v", err)
+	}
+	if r := drift.Run(nil); r.Status != doctor.StatusWarning {
+		t.Fatalf("precondition: the start's staging left a hooks file codex-hooks-drift accepts (%s), so this test no longer reproduces the start's second write", r.Message)
+	}
+
+	finish := tmuxConfigFromSession(cfg.Session, "test-city", cityPath).FinishStaging
+	if finish == nil {
+		t.Fatal("the tmux config gc builds for a city carries no FinishStaging")
+	}
+	if err := finish(startCfg); err != nil {
+		t.Fatalf("FinishStaging: %v", err)
+	}
+
+	started, err := os.ReadFile(workHook)
+	if err != nil {
+		t.Fatalf("read %s: %v", workHook, err)
+	}
+	if r := drift.Run(nil); r.Status != doctor.StatusOK {
+		t.Fatalf("codex-hooks-drift flags the hooks file the session starts on (%s):\n%s", r.Message, started)
+	}
+	if matchers := codexSessionStartMatchers(t, workHook); len(matchers) != 1 {
+		t.Fatalf("SessionStart matchers = %q, want one entry:\n%s", matchers, started)
+	}
+	if !bytes.Equal(started, resolved) {
+		t.Fatalf("the start left a hooks file other than the one resolution wrote:\nresolved:\n%s\nstarted:\n%s", resolved, started)
+	}
+}
+
+// TestTmuxStartFinishStagingNormalizesOnlyCodexStarts runs the tmux config's
+// FinishStaging over the file a codex start's staging leaves. A start whose
+// launch family or overlay slots include codex gets the managed form back,
+// and any other start's hooks file is left as it is.
+func TestTmuxStartFinishStagingNormalizesOnlyCodexStarts(t *testing.T) {
+	aliasOverlay := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(aliasOverlay, "per-provider", "codex-fast"), 0o755); err != nil {
+		t.Fatalf("mkdir alias overlay slot: %v", err)
+	}
+	for _, tc := range []struct {
+		name        string
+		cfg         runtime.Config
+		wantManaged bool
+	}{
+		{name: "codex launch family", cfg: runtime.Config{ProviderName: "codex"}, wantManaged: true},
+		{
+			name:        "codex alias with its own overlay slot",
+			cfg:         runtime.Config{ProviderName: "codex", ProviderOverlayName: "codex-fast", PackOverlayDirs: []string{aliasOverlay}},
+			wantManaged: true,
+		},
+		{
+			name:        "codex hooks installed on another provider",
+			cfg:         runtime.Config{ProviderName: "claude", InstallAgentHooks: []string{"codex"}},
+			wantManaged: true,
+		},
+		{name: "no codex slot", cfg: runtime.Config{ProviderName: "claude"}, wantManaged: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, workDir := t.TempDir(), t.TempDir()
+			stageCodexStartHybrid(t, cityPath, workDir)
+			hooksPath := filepath.Join(workDir, ".codex", "hooks.json")
+			before, err := os.ReadFile(hooksPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", hooksPath, err)
+			}
+
+			finish := tmuxConfigFromSession(config.SessionConfig{}, "test-city", cityPath).FinishStaging
+			if finish == nil {
+				t.Fatal("the tmux config gc builds for a city carries no FinishStaging")
+			}
+			cfg := tc.cfg
+			cfg.WorkDir = workDir
+			if err := finish(cfg); err != nil {
+				t.Fatalf("FinishStaging: %v", err)
+			}
+
+			after, err := os.ReadFile(hooksPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", hooksPath, err)
+			}
+			if !tc.wantManaged {
+				if !bytes.Equal(after, before) {
+					t.Fatalf("FinishStaging rewrote the hooks file of a start that stages no codex slot:\nbefore:\n%s\nafter:\n%s", before, after)
+				}
+				return
+			}
+			if codexHooksNeedUpgrade(hooksPath, cityPath) {
+				t.Fatalf("hooks file still needs the managed upgrade after FinishStaging:\n%s", after)
+			}
+			if matchers := codexSessionStartMatchers(t, hooksPath); len(matchers) != 1 {
+				t.Fatalf("SessionStart matchers = %q, want one entry:\n%s", matchers, after)
+			}
+		})
+	}
+}
+
+// TestTmuxConfigFromSessionWithoutCityFinishesNothing: a provider built with no
+// city path has no city to bind hook commands to.
+func TestTmuxConfigFromSessionWithoutCityFinishesNothing(t *testing.T) {
+	if tmuxConfigFromSession(config.SessionConfig{}, "city", "").FinishStaging != nil {
+		t.Fatal("FinishStaging is set for a provider built with no city path")
+	}
+}
+
+// stageCodexStartHybrid writes into workDir what a codex session start's
+// staging leaves before FinishStaging runs: the real core overlay staged and
+// normalized for cityPath, as template resolution leaves it, then staged over
+// again with no skip.
+func stageCodexStartHybrid(t *testing.T, cityPath, workDir string) {
+	t.Helper()
+	overlaySrc := seedCodexOverlay(t)
+	stageCodex(t, overlaySrc, workDir, false)
+	if err := hooks.NormalizeManagedCodexHooks(fsys.OSFS{}, cityPath, workDir); err != nil {
+		t.Fatalf("normalize staged codex hooks: %v", err)
+	}
+	stageCodex(t, overlaySrc, workDir, false)
+	if !codexHooksNeedUpgrade(filepath.Join(workDir, ".codex", "hooks.json"), cityPath) {
+		t.Fatal("precondition: restaging the core overlay left a hooks file codex-hooks-drift accepts")
 	}
 }
