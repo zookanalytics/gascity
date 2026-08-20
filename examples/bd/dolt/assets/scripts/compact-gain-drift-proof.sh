@@ -67,3 +67,63 @@ gain_drift_is_additive_only() {
   [ "$_gd_seen" = "1" ] || return 1
   return 0
 }
+
+# Removal-based proof (gc-i52hj). gain_drift_is_additive_only above counts
+# every non-`added` row, so an in-place update (`bd update` rewrites a row,
+# which DOLT_DIFF reports as `modified`) reads as unprovable even though the
+# row is still reachable. drift_preserves_preflight_rows counts `removed` rows
+# only: the one diff_type that says a pre-flight row is gone. It holds for
+# keyed tables, the shape bd uses; a keyless table reports an in-place update
+# as a removed/added pair and still fails closed.
+
+# diff_has_no_removed_rows <db> <from_head> <to_head> <table>
+# Returns 0 iff the table's <from>..<to> content diff contains no `removed`
+# rows. Returns non-zero (fail closed) if either commit endpoint is missing,
+# the table name is missing or invalid, the diff probe fails or returns a
+# non-numeric result, or the table shows removed rows.
+#
+# Deliberately weaker than diff_is_additive_only: `added` and `modified` rows
+# are ordinary concurrent-writer traffic on a live store and leave every
+# pre-flight row reachable. Only a removal answers "a row we were asked to
+# preserve is gone".
+diff_has_no_removed_rows() {
+  _dr_db="$1"
+  _dr_from="$2"
+  _dr_to="$3"
+  _dr_t="$4"
+  # Without both commit endpoints there is nothing to diff against — fail closed.
+  [ -n "$_dr_from" ] && [ -n "$_dr_to" ] && [ -n "$_dr_t" ] || return 1
+  valid_table_name "$_dr_t" || return 1
+  # Count rows that stopped being reachable between the two commits. Zero means
+  # every row present at <from> is still present at <to>, however its values
+  # may have been rewritten in place since.
+  if ! _dr_removed=$(query_single_cell "$_dr_db" \
+    "drift preservation diff probe failed for table=$_dr_t" \
+    "SELECT COUNT(*) FROM DOLT_DIFF('$_dr_from', '$_dr_to', '$_dr_t') WHERE diff_type = 'removed'"); then
+    return 1
+  fi
+  case "$_dr_removed" in
+    0) return 0 ;;             # no removals — this table's <from> rows preserved
+    ''|*[!0-9]*) return 1 ;;   # empty/non-numeric probe result — fail closed
+    *) return 1 ;;             # one or more removed rows — not preservable
+  esac
+}
+
+# drift_preserves_preflight_rows <db> <from_head> <to_head> <space-separated tables>
+# Returns 0 iff every listed table's <from>..<to> content diff contains no
+# `removed` rows. Returns non-zero (fail closed) if the table list is empty or
+# any table fails diff_has_no_removed_rows.
+drift_preserves_preflight_rows() {
+  _gd_db="$1"
+  _gd_from="$2"
+  _gd_to="$3"
+  _gd_tables="$4"
+  _gd_seen=0
+  for _gd_t in $_gd_tables; do
+    _gd_seen=1
+    diff_has_no_removed_rows "$_gd_db" "$_gd_from" "$_gd_to" "$_gd_t" || return 1
+  done
+  # An empty table list is not a proof of preservation.
+  [ "$_gd_seen" = "1" ] || return 1
+  return 0
+}
