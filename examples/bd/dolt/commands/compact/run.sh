@@ -4262,6 +4262,32 @@ flatten_database() {
       rm -f "$preflight_tmp"
       return 0
     fi
+    # Row-preservation proof (gc-i52hj). The arms above accept only a purely
+    # additive diff, so an in-place update whose commit was folded into the
+    # flatten (a `modified` row, no HEAD movement) still falls through. When
+    # value-hash drift, with a row-count gain or at an unchanged count, is the
+    # only failure category, count the rows that stopped being reachable
+    # between the pre-flight snapshot and the flatten commit for each drifted
+    # table. Zero removals proves the flatten kept every pre-flight row; defer
+    # as the proven-writer-race arms do. Any removed row, or a diff-probe
+    # failure, fails closed and falls through to the quarantine.
+    if { [ "${verify_counts_saw_gain_hash_drift:-0}" = "1" ] || \
+         [ "${verify_counts_saw_same_count_hash_drift:-0}" = "1" ]; } && \
+       [ "${verify_counts_saw_row_decrease:-0}" != "1" ] && \
+       [ "${verify_counts_saw_table_list_change:-0}" != "1" ] && \
+       [ "${verify_counts_saw_probe_failure:-0}" != "1" ] && \
+       drift_preserves_preflight_rows "$db" "$(preflight_diff_from "$head")" "$flatten_head" "$verify_counts_gain_drift_tables $verify_counts_same_count_drift_tables"; then
+      printf 'compact: db=%s value-hash drift removed no pre-flight rows, proven via DOLT_DIFF(%s..%s) for tables [%s] — concurrent-writer appends/updates, not corruption; deferring, will retry next run\n' \
+        "$db" "$(preflight_diff_from "$head")" "$flatten_head" "$(printf '%s' "$verify_counts_gain_drift_tables $verify_counts_same_count_drift_tables" | sed 's/^ *//; s/  */ /g; s/ *$//')" >&2
+      if ! defer_writer_race_after_flatten "$db" "$flatten_head" \
+        "$remote" "$expected_remote_head" "$expected_remote_head_verified" \
+        "${compacted_from_head:-}" "$local_branch" "$remote_branch"; then
+        rm -f "$preflight_tmp"
+        return 1
+      fi
+      rm -f "$preflight_tmp"
+      return 0
+    fi
     if [ "$writer_race_detected" = "1" ] && \
        { [ "${verify_counts_saw_gain_hash_drift:-0}" = "1" ] || \
          [ "${verify_counts_saw_row_decrease:-0}" = "1" ] || \

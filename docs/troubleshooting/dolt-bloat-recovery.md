@@ -601,9 +601,15 @@ window), those table-hash reasons are not written. Compact defers full GC to
 the next run instead. That includes a busy database that both appends rows
 (row-count gain plus hash drift on one table) and updates rows (same-count
 hash drift on another) during the window, provided `DOLT_DIFF` proves the
-same-count tables only gained rows relative to the preflight commit. Mixed
-append-plus-update without a proven writer, or with a same-count table whose
-diff shows modified or deleted rows, still quarantines.
+same-count tables only gained rows relative to the preflight commit.
+
+When no arm above applies and table value-hash drift (with a row-count gain
+or at an unchanged count) is the only failure category, compact counts the
+rows `DOLT_DIFF` reports as `removed` between the preflight commit and the
+flatten commit for each drifted table. Zero removals defers full GC to the
+next run, with or without a proven writer: an in-place update whose commit
+the flatten absorbed shows as a modified row and moves no HEAD. Any removed
+row, or a failed diff probe, still quarantines.
 
 Quarantine markers also carry structured evidence. New markers include the
 database name, the preflight/flatten/post-verify HEADs, the
