@@ -859,7 +859,16 @@ func (c *wedgeOnVerifyCheck) WarmupEligible() bool { return false }
 // background), the run returns promptly, and the result reports an unconfirmed
 // remediation while preserving the check's original failing status.
 func TestRunCheckTimeoutBoundsFix(t *testing.T) {
-	d := &Doctor{CheckTimeout: 25 * time.Millisecond}
+	// This bound has to separate two things: an initial Run that returns
+	// immediately, and a Fix that never returns. Doctor.Run races the check
+	// goroutine's first scheduling against time.After(CheckTimeout), so at 25ms
+	// it separated neither reliably -- a loaded parallel shard can lose that
+	// race, which marks the fast initial failure "timed out", skips the fix
+	// path, and leaves fixCalls at 0 (gc-cr6lj). Seconds of headroom make the
+	// initial Run's classification independent of host load, while the wedged
+	// fix still reaches the timeout because it blocks forever by construction.
+	const checkTimeout = 2 * time.Second
+	d := &Doctor{CheckTimeout: checkTimeout}
 	check := &wedgeOnFixCheck{name: "wedge-on-fix", release: make(chan struct{})}
 	t.Cleanup(func() { close(check.release) }) // release the abandoned fix goroutine
 	d.Register(check)
@@ -867,7 +876,10 @@ func TestRunCheckTimeoutBoundsFix(t *testing.T) {
 	var buf bytes.Buffer
 	start := time.Now()
 	report := d.Run(&CheckContext{}, &buf, true)
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	// A bounded run costs about checkTimeout (spent abandoning the wedged fix);
+	// an unbounded one never returns at all. This guard only has to catch the
+	// latter, so it is sized well clear of the former rather than close to it.
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
 		t.Fatalf("run took %s; the wedged fix was not bounded", elapsed)
 	}
 
@@ -1043,7 +1055,15 @@ func (c *lateWritingCheck) RenderExtras(_ *CheckContext, _ io.Writer) {
 // corruption on a buffer-backed writer). Coordination is via channels so the
 // assertion is deterministic rather than timing-based and holds under -race.
 func TestRunCheckTimeoutIsolatesLateFixOutput(t *testing.T) {
-	d := &Doctor{CheckTimeout: 25 * time.Millisecond}
+	// Doctor.Run races the check goroutine's first scheduling against
+	// time.After(CheckTimeout). A millisecond-scale bound lets a loaded parallel
+	// shard lose that race: the fast initial Run is marked "timed out", the fix
+	// path is skipped (Doctor.Run only fixes a check that did not time out), and
+	// fixStart is never closed. Seconds of headroom make the initial Run's
+	// classification independent of host load, while the wedged fix still reaches
+	// the timeout because it blocks on release by construction.
+	const checkTimeout = 2 * time.Second
+	d := &Doctor{CheckTimeout: checkTimeout}
 	check := &lateWritingOnFixCheck{
 		name:      "late-fix-writer",
 		fixStart:  make(chan struct{}),
@@ -1056,9 +1076,16 @@ func TestRunCheckTimeoutIsolatesLateFixOutput(t *testing.T) {
 	done := make(chan *Report, 1)
 	go func() { done <- d.Run(&CheckContext{}, &buf, true) }()
 
-	// Wait until Fix is running, then let the 25ms bound fire and abandon it
+	// Wait until Fix is running, then let the per-check bound fire and abandon it
 	// (Fix stays blocked on release, so it cannot complete within the bound).
-	<-check.fixStart
+	// Bound the wait: if the headroom above is still lost and the fix path is
+	// skipped, fixStart never closes, so fail fast with a diagnostic instead of
+	// stalling until the 20m go-test budget panics the binary.
+	select {
+	case <-check.fixStart:
+	case <-time.After(30 * time.Second):
+		t.Fatal("fix never started: the check's initial Run missed its CheckTimeout under load, so the fix-timeout path was not exercised")
+	}
 	report := <-done
 
 	// The initial Run failed fast; the FIX was abandoned, so the result is an
