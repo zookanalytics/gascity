@@ -210,8 +210,9 @@ func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool)
 // isDetachedHandoffOrphanCandidate reports whether b has the signature of a
 // fully-detached handoff orphan: open, unassigned, not on a dispatch hold, no
 // pool route (neither gc.routed_to nor a legacy gc.run_target), no gc.kind, not
-// taken over by a graph workflow, gc.work_branch set, and a session
-// back-reference — gc.session_id or gc.session_name — from which the pool route
+// taken over by a graph workflow, not a molecule step (no gc.step_id /
+// gc.step_ref), no merge_result, a pushed-branch record (the "branch" key), and
+// a session back-reference — gc.session_id or gc.session_name — from which the pool route
 // can be recovered.
 //
 // The branch and the session stamps are claim residue: provenance, not evidence.
@@ -232,6 +233,21 @@ func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool)
 // tick by restoreCarriedWorkRoutes from its own declared route, and any
 // non-empty gc.kind is a workflow-root/control/topology bead that
 // carriedPoolRoute deliberately keeps out of pool demand.
+//
+// The branch gate reads BranchMetadataKey ("branch"), the record a pack's
+// workspace-setup writes when it cuts the branch. It is deliberately not
+// gc.work_branch: that key is claim residue, stamped to the claiming worker's
+// CWD branch, which in a pool is the shared home worktree's default branch, so
+// it sits on every claimed bead, including molecule steps and plain claimed
+// beads that push nothing. gc.step_id / gc.step_ref exclude those steps
+// outright: a molecule step is advanced by its formula chain, never by route
+// recovery, so restoring a route on a parked step only re-offers a dead chain
+// to the pool.
+//
+// merge_result belongs in the signature because a merge cadence parks a
+// finished anchor by clearing assignee and gc.routed_to while leaving the
+// branch record and the claim-time session keys in place. That leaves it
+// identical to a failed handoff in every other field.
 func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
 	if b.Status != "open" {
 		return false
@@ -263,13 +279,21 @@ func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
 		// deliberate. The session back-reference is an earlier claim's. The
 		// takeover ends when a plain sling or gc workflow reopen-source hands
 		// the bead back to the pool: both drop the key. A workflow member is
-		// not exempt: a retry or ralph attempt step carries
+		// not exempt here: a retry or ralph attempt step carries
 		// gc.execution_routed_to beside its own gc.routed_to, and an empty
-		// route there is still a lost one.
+		// route there is still a lost one. A member that is a molecule step
+		// (gc.step_id / gc.step_ref) is excluded by the next check instead.
 		return false
 	}
-	if strings.TrimSpace(b.Metadata[beadmeta.WorkBranchMetadataKey]) == "" {
-		return false // no work branch → not a completed-work handoff bead
+	if strings.TrimSpace(b.Metadata[beadmeta.StepIDMetadataKey]) != "" ||
+		strings.TrimSpace(b.Metadata[beadmeta.StepRefMetadataKey]) != "" {
+		return false // a molecule step bead; its formula chain advances it, not route recovery
+	}
+	if strings.TrimSpace(b.Metadata[beadmeta.MergeResultMetadataKey]) != "" {
+		return false // an anchor in a merge cadence; that cadence drives it, not the pool
+	}
+	if strings.TrimSpace(b.Metadata[beadmeta.BranchMetadataKey]) == "" {
+		return false // no pushed-branch record → not a completed-work handoff bead
 	}
 	// Accept either session back-reference. The claim path stamps gc.session_id
 	// whenever GC_SESSION_ID is set and adds gc.session_name only when
