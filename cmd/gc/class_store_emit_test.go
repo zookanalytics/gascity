@@ -1763,7 +1763,7 @@ func TestEmittingClassStoreOverClaimsArePinnedPerEngine(t *testing.T) {
 			// AssignmentGuardedUpdaterHandle over a SQLite binding answers no,
 			// as discovery over the bare engine does.
 			"AssignmentGuardedUpdaterHandle",
-			"ConditionalWritesModeSource", "Count",
+			"ChildrenOfAny", "ConditionalWritesModeSource", "Count",
 			// CreatedForm over a SQLite binding returns the bead as it is: the
 			// store round-trips every field, as its absence says. And
 			// AcceptsDanglingDep answers true: SQLite keeps every edge.
