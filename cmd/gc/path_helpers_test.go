@@ -535,11 +535,37 @@ func aliveSentinelHeldWithTimeout(dir string) (exists, held bool) {
 // config file is the stale signal — a concurrent live run keeps its config
 // on disk until its servers stop. It is judged where the server sees it
 // (pathGoneInOwnMountNamespace).
+//
+// The Go temp root counts directly under tempParent or one level below it.
+// t.TempDir() creates its root under GOTMPDIR when that is set, so a run whose
+// GOTMPDIR was a directory under the host temp dir left its roots there. A
+// directory carrying a cmd/gc temp-root prefix is not such a GOTMPDIR: the
+// owner-PID check decides the servers under it, and an unowned legacy root is
+// left alone.
 func isAbandonedGoTempDirConfigPath(pid int, configPath, tempParent string) bool {
-	if _, ok := activeTestRootUnder(filepath.Clean(configPath), filepath.Clean(tempParent), []string{"Test"}); !ok {
+	if !underGoTempDirRoot(filepath.Clean(configPath), filepath.Clean(tempParent)) {
 		return false
 	}
 	return pathGoneInOwnMountNamespace(pid, configPath)
+}
+
+// underGoTempDirRoot reports whether cleanPath lies under a Go t.TempDir()
+// root (a Test-prefixed directory) directly under cleanParent, or under one
+// inside a directory directly under cleanParent that carries no cmd/gc
+// temp-root prefix.
+func underGoTempDirRoot(cleanPath, cleanParent string) bool {
+	if _, ok := activeTestRootUnder(cleanPath, cleanParent, []string{"Test"}); ok {
+		return true
+	}
+	rel, ok := strings.CutPrefix(cleanPath, cleanParent+string(filepath.Separator))
+	if !ok {
+		return false
+	}
+	dir, rest, ok := strings.Cut(rel, string(filepath.Separator))
+	if !ok || strings.HasPrefix(dir, testCmdGCTempRootPrefix) || strings.HasPrefix(dir, testCmdGCShardTempRootPrefix) {
+		return false
+	}
+	return strings.HasPrefix(rest, "Test")
 }
 
 // pathGoneInOwnMountNamespace reports whether the absolute path is missing
