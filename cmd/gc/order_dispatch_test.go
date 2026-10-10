@@ -4321,6 +4321,60 @@ func TestSweepOrphanedOrderTracking_OnlyClosedBeads(t *testing.T) {
 	}
 }
 
+func TestSweepStaleOrderTrackingAcrossStoresHonorsRecordedRunTimeout(t *testing.T) {
+	// The sweep gc order sweep-tracking runs keeps an in-flight run's tracking
+	// bead, the order's single-flight gate, until the bead is staleAfter older
+	// than the timeout the run records. A dry run reports exactly what the
+	// sweep would close.
+	const runTimeout = time.Hour
+	staleAfter := defaultOrderTrackingSweepStaleAfter
+	tests := []struct {
+		name string
+		age  time.Duration
+		want string
+	}{
+		{name: "past stale-after inside the run timeout", age: staleAfter + time.Second, want: "open"},
+		{name: "past the run timeout inside its stale window", age: runTimeout + staleAfter - time.Second, want: "open"},
+		{name: "past the run timeout and its stale window", age: runTimeout + staleAfter + time.Second, want: "closed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			run, err := orders.NewStore(beads.OrdersStore{Store: store}).CreateRun("long-pass", orders.RunOpts{Timeout: runTimeout})
+			if err != nil {
+				t.Fatalf("CreateRun: %v", err)
+			}
+			now := run.CreatedAt.Add(tt.age)
+			wantClosed := 0
+			if tt.want == "closed" {
+				wantClosed = 1
+			}
+
+			dry, err := sweepStaleOrderTrackingAcrossStoresDryRun([]beads.Store{store}, nil, now, staleAfter, nil, false)
+			if err != nil {
+				t.Fatalf("sweepStaleOrderTrackingAcrossStoresDryRun: %v", err)
+			}
+			if dry.trackingClosed != wantClosed {
+				t.Fatalf("dry run would close %d, want %d", dry.trackingClosed, wantClosed)
+			}
+			if got := orderTrackingStatus(t, store, run.ID); got != "open" {
+				t.Fatalf("tracking status after dry run = %s, want open", got)
+			}
+
+			result, err := sweepStaleOrderTrackingAcrossStores([]beads.Store{store}, nil, now, staleAfter, nil, false)
+			if err != nil {
+				t.Fatalf("sweepStaleOrderTrackingAcrossStores: %v", err)
+			}
+			if result.trackingClosed != wantClosed {
+				t.Fatalf("closed = %d, want %d", result.trackingClosed, wantClosed)
+			}
+			if got := orderTrackingStatus(t, store, run.ID); got != tt.want {
+				t.Fatalf("tracking status %s after dispatch = %s, want %s", tt.age, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestSweepStaleOrderTracking_ClosesOnlyOldOpenTrackingBeads(t *testing.T) {
 	store := beads.NewMemStore()
 

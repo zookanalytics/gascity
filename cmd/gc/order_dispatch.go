@@ -1223,7 +1223,7 @@ func (m *memoryOrderDispatcher) runDispatchGuarded(ctx context.Context, store be
 // A caller tracking its own WaitGroup must register it before calling and
 // release it in onDone (and, on a returned error, itself — nothing launched).
 func (m *memoryOrderDispatcher) launchResolvedDispatch(ctx context.Context, store beads.Store, target execStoreTarget, a orders.Order, cityPath string, vars, execEnv map[string]string, onDone func()) (orders.OrderRun, error) {
-	trackingRun, err := m.orderFrontDoorFor(store).CreateRun(a.ScopedName(), orders.RunOpts{})
+	trackingRun, err := m.orderFrontDoorFor(store).CreateRun(a.ScopedName(), orders.RunOpts{Timeout: m.runTimeout(a)})
 	if err != nil {
 		return orders.OrderRun{}, err
 	}
@@ -2057,8 +2057,7 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 		return
 	}
 
-	timeout := effectiveTimeout(a, m.maxTimeout)
-	childCtx, cancel := withOrderTimeout(ctx, timeout)
+	childCtx, cancel := withOrderTimeout(ctx, m.runTimeout(a))
 	defer cancel()
 
 	m.rec.Record(events.Event{
@@ -3659,7 +3658,7 @@ func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStor
 				break
 			}
 		}
-		partial, err := sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, perStoreWisps, remainingLimit, dryRun, read)
+		partial, err := sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, perStoreWisps, remainingLimit, dryRun, read, true)
 		result.trackingClosed += partial.trackingClosed
 		result.wispClosed += partial.wispClosed
 		if err != nil {
@@ -3710,14 +3709,20 @@ func orderTrackingSweepStoreLabel(store beads.Store, index int) string {
 // order-tracking bead closes. Wisp subtree recovery is order-scoped and closes
 // complete stale subtrees when includeWispSubtrees is set.
 func sweepStaleOrderTrackingWithOptionsLimit(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, staleTrackingReadNotClosed)
+	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, staleTrackingReadNotClosed, false)
 }
 
 func sweepStaleOrderTrackingWithOptionsLimitDryRun(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, true, staleTrackingReadNotClosed)
+	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, true, staleTrackingReadNotClosed, false)
 }
 
-func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead) (orderTrackingSweepResult, error) {
+// sweepStaleOrderTrackingWithOptionsLimitMode closes one store's stale open
+// tracking beads. honorRunTimeouts keeps the tracking bead of a run that may
+// still be in flight until the bead is staleAfter older than the timeout the
+// run was launched with (orderTrackingRunInsideTimeout): the across-stores
+// sweeps (the watchdog and gc order sweep-tracking) pass true. False applies
+// staleAfter alone.
+func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead, honorRunTimeouts bool) (orderTrackingSweepResult, error) {
 	if staleAfter <= 0 {
 		return orderTrackingSweepResult{}, fmt.Errorf("stale-after must be positive")
 	}
@@ -3753,6 +3758,9 @@ func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Tim
 			if _, ok := onlyOrders[run.Scoped]; !ok {
 				continue
 			}
+		}
+		if honorRunTimeouts && orderTrackingRunInsideTimeout(run, cutoff) {
+			continue
 		}
 		ids = append(ids, run.ID)
 		if limit > 0 && len(ids) >= limit {
@@ -3790,6 +3798,21 @@ func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Tim
 		}
 	}
 	return result, nil
+}
+
+// orderTrackingRunInsideTimeout reports whether a stale sweep with the given
+// cutoff must leave run's tracking bead open: the run has no outcome yet, its
+// bead records the timeout it was launched with, and the bead is not yet older
+// than that timeout plus the sweep window. Until then the run may still be in
+// flight, and closing the bead would reopen the order's single-flight gate
+// under it. A bead that records an outcome has no run behind it, and a bead
+// that records no timeout gives no deadline to wait for, so only the sweep
+// window applies to either.
+func orderTrackingRunInsideTimeout(run orders.OrderRun, cutoff time.Time) bool {
+	if run.Outcome != orders.RunOutcomeNone || run.Timeout <= 0 {
+		return false
+	}
+	return run.CreatedAt.After(cutoff.Add(-run.Timeout))
 }
 
 // sweepClosedOrderTrackingRetentionAcrossStores prunes expired closed
@@ -4658,6 +4681,15 @@ func orderRunErrorText(ctx context.Context, err error) string {
 		return err.Error()
 	}
 	return timeout.Error() + ": " + err.Error()
+}
+
+// runTimeout is how long this dispatcher lets a run of a go before killing it:
+// effectiveTimeout over the max_timeout the dispatcher was built with.
+// launchResolvedDispatch records it on the run's tracking bead and dispatchOne
+// gives it to the run as its deadline, so the stale sweep reads the deadline the
+// run actually has, whatever a later reload sets.
+func (m *memoryOrderDispatcher) runTimeout(a orders.Order) time.Duration {
+	return effectiveTimeout(a, m.maxTimeout)
 }
 
 // rigExclusiveLayers returns the suffix of rigLayers that is not in

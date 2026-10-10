@@ -3348,8 +3348,13 @@ gc order sweep-nudge-mail [flags]
 
 Close stale open order-tracking beads and prune expired closed history.
 
-This is intended for maintenance exec orders. It only closes tracking beads
-older than --stale-after so a fresh in-flight order is not interrupted.
+This is intended for maintenance exec orders. It closes open tracking beads
+older than --stale-after, except the bead of a run that may still be in
+flight: one with no outcome yet that records the timeout its run was started
+with (the order's timeout, capped by [orders].max_timeout). That bead stays
+open until it is --stale-after older than the recorded timeout, so an order
+whose timeout exceeds --stale-after keeps its single-flight gate for the whole
+run.
 Closed order-tracking history is deleted after
 [beads.policies.order_tracking].delete_after_close, defaulting to 7d, while
 always retaining at least the latest 10 closed tracking beads per order.
@@ -3369,6 +3374,12 @@ plain success. The rest of the backlog waits for the next run.
 --max-delete caps how many closed tracking beads one run deletes; the run
 then exits 0 and the next run continues with what is left. The cap counts
 deletions only; it does not bound how long a run takes.
+
+The controller's watchdog also closes stale open tracking beads, at most every
+30s, independent of this command. It keeps the same in-flight exception with a
+2m window in place of --stale-after, and closes any other open tracking bead
+once it is 2m old. A later config reload does not change a run's recorded
+timeout.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
