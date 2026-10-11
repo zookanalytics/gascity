@@ -601,6 +601,10 @@ type desiredStateOptions struct {
 	// readOnly resolves every agent with read-only build params
 	// (agentBuildParams.readOnly): the build writes nothing.
 	readOnly bool
+	// closedNamed carries the closed named-session index between the passes
+	// of a controller that builds desired state pass after pass. Nil reads
+	// the index afresh on every pass.
+	closedNamed *closedNamedIndexCache
 }
 
 func buildDesiredStateWithSessionBeadsAt(
@@ -702,9 +706,14 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	//
 	// Every read point reads through passReads: legacy's reads, whose live
 	// ones skip a store that just failed them while this city's controller runs
-	// here (demand_live_backoff.go).
+	// here (demand_live_backoff.go). The assigned read point also answers the
+	// closed named-session index from the controller's cache when it has one.
 	passReads := controllerDemandReads(cityPath, cfg)
-	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withDemandReads(passReads).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+	assignedReads := passReads
+	if opts.closedNamed != nil {
+		assignedReads = withClosedNamedCache(passReads, opts.closedNamed, sessionBeads)
+	}
+	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withDemandReads(assignedReads).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 	if store != nil {
 		subPhaseStart = trace.demandNow()
 		assignedWorkBeads, assignedWorkStores, assignedWorkStoreRefs, readyAssigned, storePartial = collectAssignedWorkBeadsWithStores(cityPath, cfg, store, rigStores, suspendedRigPaths, sessionBeads, assignedReadyCache)

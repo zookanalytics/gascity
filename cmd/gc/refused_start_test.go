@@ -100,7 +100,7 @@ max_active_sessions = 1
 	fake := runtime.NewFake()
 	cr := newTestCityRuntime(t, CityRuntimeParams{
 		CityPath: cityPath, CityName: "test-city", TomlPath: tomlPath, ConfigRev: configRev, Cfg: cfg, SP: fake,
-		BuildFnWithSessionBeads: supervisorBuildAgentsFnWithSessionBeads(cityPath, "test-city", io.Discard),
+		BuildFnWithSessionBeads: supervisorBuildAgentsFnWithSessionBeads(cityPath, "test-city", io.Discard, nil),
 		Dops:                    newDrainOps(fake), Rec: events.Discard, Stdout: io.Discard, Stderr: io.Discard,
 	})
 	cr.od = nil

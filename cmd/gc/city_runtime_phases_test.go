@@ -1011,7 +1011,7 @@ func newDeadRuntimeCorpseFixture(t *testing.T) (*CityRuntime, beads.Store, *runt
 		ConfigRev:               configRev,
 		Cfg:                     cfg,
 		SP:                      sp,
-		BuildFnWithSessionBeads: supervisorBuildAgentsFnWithSessionBeads(cityPath, "test-city", io.Discard),
+		BuildFnWithSessionBeads: supervisorBuildAgentsFnWithSessionBeads(cityPath, "test-city", io.Discard, nil),
 		Dops:                    newDrainOps(sp),
 		Rec:                     events.Discard,
 		Stdout:                  io.Discard,
