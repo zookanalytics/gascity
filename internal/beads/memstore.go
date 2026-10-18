@@ -489,7 +489,7 @@ func (m *MemStore) List(query ListQuery) ([]Bead, error) {
 	if query.Limit > 0 && len(result) > query.Limit {
 		result = result[:query.Limit]
 	}
-	return result, nil
+	return query.Fields.project(result), nil
 }
 
 // ListOpen returns non-closed beads in creation order by default.
@@ -573,7 +573,7 @@ func (m *MemStore) readyLocked(ctx context.Context, q ReadyQuery) ([]Bead, error
 	for i := range result {
 		result[i] = cloneBead(result[i])
 	}
-	return result, nil
+	return q.Fields.project(result), nil
 }
 
 // enrichReadyProjectionForCache stamps IsBlocked on every non-closed item with
