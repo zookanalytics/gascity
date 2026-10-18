@@ -3329,7 +3329,8 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 	if err == nil && len(found) == 0 && listReadIsWholeLedger(query) {
 		s.noticeIfStoreCannotSeeItsLedger("bd list")
 	}
-	return found, err
+	// bd returns whole rows; a projected read drops the omitted fields here.
+	return query.Fields.project(found), err
 }
 
 // listByTier runs the query against bd. It is the body List wraps, so the
@@ -4093,6 +4094,7 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 	if q.Limit > 0 && len(result) > q.Limit {
 		result = result[:q.Limit]
 	}
+	result = q.Fields.project(result)
 	if incomplete := errors.Join(parseErr, unjudgedErr); incomplete != nil {
 		if len(result) == 0 {
 			return nil, fmt.Errorf("bd ready: %w", incomplete)
