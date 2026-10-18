@@ -379,10 +379,10 @@ func TestShortCommandsDoNotMutateSharedConfig(t *testing.T) {
 				t.Fatalf("command exit=%d: %s", code, errout.String())
 			}
 			memo := currentInvocationConfigMemo()
-			if memo == nil || len(memo.entries) == 0 {
+			if memo == nil || len(memo.composed) == 0 {
 				t.Fatal("outer memo did not capture any config; mutation canary is vacuous")
 			}
-			for path, entry := range memo.entries {
+			for path, entry := range memo.composed {
 				fresh, prov, err := config.LoadWithIncludesOptions(fsys.OSFS{}, path, invocationMemoLoadOptions)
 				if err != nil {
 					t.Fatal(err)
