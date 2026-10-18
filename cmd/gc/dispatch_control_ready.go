@@ -312,8 +312,14 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 // been drawn from and the one that includes wisps; --exclude-type is applied in
 // Go because ReadyQuery carries no type selector; and the limit is taken after
 // that exclusion.
+//
+// The read asks for core rows (beads.FieldsCore). Nothing tryControlReadyScan
+// hands its rows to reads their text: evaluateControlReady decides on ids,
+// types, assignees, labels, metadata and ready order, and the queue it returns
+// carries ids and metadata. A drain therefore moves no description, design or
+// notes, whatever their size.
 func controlReadyLegReady(dir string, binding beads.Store) ([]beads.Bead, error) {
-	ready, err := binding.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+	ready, err := binding.Ready(beads.ReadyQuery{TierMode: beads.TierBoth, Fields: beads.FieldsCore})
 	if err != nil {
 		return nil, fmt.Errorf("control-ready scan: reading the ready leg for %s: %w", dir, err)
 	}
