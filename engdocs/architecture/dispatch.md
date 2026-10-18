@@ -317,6 +317,17 @@ accepts a city route, and a city dispatcher never stands in for a rig route.
 This keeps `gc.routed_to`, physical storage, demand, and the eventual executor
 in agreement.
 
+Every readiness scan reads each ledger it covers as that ledger is when the
+scan runs, and nothing is reused from an earlier scan. A ledger read in
+process is asked for core rows, which leave out each bead's description,
+because the scan reads none of it, and is read whole, because the scan picks
+out the dispatcher's own beads only after the read and a read cut short could
+leave them out. The loop scans again when a bead event arrives from a store it
+reads. Bead events from the city's other stores do not wake it, because bd
+decides a bead's readiness from its own store's rows. Without an event, the
+loop sweeps on an idle timer that backs off from one second to five, which is
+how it sees a step closed by a raw `bd` write that publishes no event.
+
 ## Interactions
 
 | Depends on | How |

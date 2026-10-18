@@ -1,5 +1,41 @@
 // Package beads provides the bead store abstraction — the universal persistence
 // substrate for Gas City work units (tasks, messages, molecules, etc.).
+//
+// # Selective reads
+//
+// ListQuery.Fields and ReadyQuery.Fields name the fields a read needs. A read
+// that asks for FieldsCore returns every row with an empty Description and
+// every other field intact, on every backing, so a caller that evaluates ids,
+// status, assignee, labels, metadata and edges does not pay to move text it
+// never reads. Each backing honors it at the cheapest level it has:
+//
+//   - BdStore reads whole rows from bd and clears the text before returning
+//     them.
+//   - NativeDoltStore sets Brief on its reader-role list and ready requests,
+//     which select the library's lite column set.
+//   - CachingStore serves a FieldsCore read from its cache by clearing the
+//     text on the rows it returns, and passes the field set to every read it
+//     sends to its backing. It never installs a projected row, so the cache
+//     learns a row only from a whole read.
+//   - MemStore, FileStore, SQLiteStore, DoltliteReadStore and the exec
+//     provider read the row whole and clear the text before returning it.
+//     They save nothing; clearing keeps their answer identical to the
+//     backings that do, so a caller that reads Description from a projected
+//     row reads an empty string in tests as it would in production.
+//
+// The projection is a declaration on each read rather than a second row type,
+// a store-wide mode, or a change to how often readers read. A store-side view
+// of the core columns would be state each backing has to keep in step with
+// every write, where the native reader already selects the lite columns on
+// request. An event-fed in-memory ready set would let the control
+// dispatcher drain without a store read at all, but it is correct only while
+// every writer's events reach it, and out-of-process bd writes announce
+// nothing; the dispatcher reads on every drain because a reused answer is
+// stale. A longer idle backoff between drains trades workflow latency for
+// read count and leaves every read as large as before.
+//
+// A declaration is only as good as the caller's claim. A FieldsCore caller
+// that reads Description reads an empty string on every backing.
 package beads
 
 import (

@@ -388,17 +388,24 @@ func controlReadyScopeShellReady(dir, cityPath string, env map[string]string, in
 // the fallback, where the binding is read in-process instead of by shelling
 // `bd` in a directory that no longer holds the class.
 //
-// It reproduces the shell arm's three filters rather than approximating them:
+// It returns the leg's whole ready set, because evaluateControlReady picks the
+// dispatcher's own beads out of it afterward and a leg cut short could hide
+// them. It reproduces the shell arm's filters:
 // --include-ephemeral is the TierBoth/TierIssues split BdStore.Ready itself
-// applies, --exclude-type is applied in Go because ReadyQuery carries no type
-// selector, and the limit is taken after that exclusion so the batched cap means
-// the same thing on both arms.
+// applies, and --exclude-type is applied in Go because ReadyQuery carries no
+// type selector.
+//
+// The read asks for core rows (beads.FieldsCore). Nothing tryControlReadyScan
+// hands its rows to reads their text: evaluateControlReady decides on ids,
+// types, assignees, labels, metadata and ready order, and the queue it returns
+// carries ids and metadata. A drain therefore moves no description, design or
+// notes, whatever their size.
 func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool) ([]beads.Bead, error) {
 	tier := beads.TierIssues
 	if includeEphemeral {
 		tier = beads.TierBoth
 	}
-	ready, err := binding.Ready(beads.ReadyQuery{TierMode: tier})
+	ready, err := binding.Ready(beads.ReadyQuery{TierMode: tier, Fields: beads.FieldsCore})
 	if err != nil {
 		return nil, fmt.Errorf("control-ready fallback: reading the graph binding for %s: %w", dir, err)
 	}
@@ -408,10 +415,6 @@ func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool
 			continue
 		}
 		result = append(result, bead)
-		if len(result) == controlReadyFallbackLimit {
-			log.Printf("control-ready fallback: the graph binding for %s returned at least the %d-item limit -- city-wide ready set may be truncated, some candidates/routes could see fewer beads than are actually ready", dir, controlReadyFallbackLimit)
-			break
-		}
 	}
 	beads.SortBeadsReadyOrder(result)
 	return result, nil
