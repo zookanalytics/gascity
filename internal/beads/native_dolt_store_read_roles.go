@@ -60,14 +60,14 @@ import (
 // is a substitute. AllFlag is stated because it says what it does in the member
 // name rather than in a magic status value.
 //
-// There is no ExcludeStatus member to spell "everything but closed"
-// with, so gc's "open" and its not-closed default cannot be pushed down; gc's
-// three-value projection (mapBdStatus, ListQuery.Matches) is the only
-// definition of them and runs Go-side. The two statuses that map one-to-one
-// onto a bd status are pushed beside AllFlag (nativeListRequestFromListQuery),
-// which keeps the pinned-flag default lifted under a named status. One
-// exception: a Live "open" is pushed as bd's raw "open" (nativeListPushesRawOpen).
-// That is the backing's own answer, and Live callers are owed it.
+// The two statuses that map one-to-one onto a bd status are pushed beside
+// AllFlag (nativeListRequestFromListQuery), which keeps the pinned-flag default
+// lifted under a named status. gc's "open" and its not-closed default are
+// every bd status but the ones mapBdStatus maps elsewhere, custom statuses
+// included, so they travel as ExcludeStatus (nativeListExcludedStatuses) and
+// a listing of live work does not read the closed history. One exception: a
+// Live "open" is pushed as bd's raw "open" (nativeListPushesRawOpen). That is
+// the backing's own answer, and Live callers are owed it.
 //
 // The four include flags lift the type and plane suppressions in the same
 // spirit. They are stated individually rather than as IncludeAllTypes because
@@ -742,17 +742,11 @@ func filterReadyByWorkOutcomeFetchBlockers(ctx context.Context, reader issueops.
 //
 // Only the predicates that push down EXACTLY travel: a parent, an assignee, one
 // label, the metadata equality map, the created-before bound, the two statuses
-// that map one-to-one onto a bd status, and a type from the
-// store's pushable set. The plural assignee set is fanned out by NativeListPlan.
+// that map one-to-one onto a bd status, the statuses gc's "open" and its
+// not-closed default leave out, and a type from the store's pushable set. The plural assignee set is fanned out by NativeListPlan.
 // Everything else stays Go-side, and each has a reason the role's own contract
 // supplies:
 //
-//   - STATUS "open" and the not-closed default, because the request has no
-//     ExcludeStatus and gc's "open" is every bd status but closed and
-//     in_progress. "in_progress" and "closed" are exact: mapBdStatus maps them
-//     one-to-one, and AllFlag keeps the pinned-flag default lifted under a
-//     named status. See nativeListReadRequest. The exception is a Live
-//     "open", which travels as bd's raw "open" (nativeListPushesRawOpen).
 //   - TYPE outside the store's pushable set (nativeListPushableTypesFor),
 //     because BuildListFilter VALIDATES it against the workspace vocabulary
 //     and fails a request naming an unknown one, where the raw filter answered
@@ -795,6 +789,7 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 	if nativeListPushableStatus(query.Status) || nativeListPushesRawOpen(query) {
 		req.Status = query.Status
 	}
+	req.ExcludeStatus = nativeListExcludedStatuses(query)
 	if pushableTypes[query.Type] {
 		req.IssueType = query.Type
 	}
@@ -816,13 +811,13 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 // Label + IncludeClosed + TierBoth).
 //
 // THE COST THIS BUYS, recorded rather than discovered later: a durable-tier or
-// typed or not-closed or ID-filtered listing now fetches the whole candidate
+// typed or ID-filtered listing now fetches the whole candidate
 // set and cuts the page in Go; an ID listing with no other keyed predicate
 // reads unkeyed. That is the same class of cost as the wire's own L2 (a
 // non-created display order pages to exhaustion), and it is the price of not
-// narrowing. It ends when the request can spell an ExcludeStatus, a
-// durable-plane selector and a non-validating type filter — the upstream ask
-// this re-point files.
+// narrowing. It ends when the request can spell a durable-plane selector and a
+// non-validating type filter — the upstream ask this re-point files. A
+// not-closed listing is narrowed by ExcludeStatus (nativeListExcludedStatuses).
 func nativeListLimitPushdown(query ListQuery) int {
 	if query.Limit <= 0 {
 		return 0
