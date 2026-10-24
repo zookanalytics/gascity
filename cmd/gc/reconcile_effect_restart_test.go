@@ -203,6 +203,11 @@ func TestRelaunchResultStep(t *testing.T) {
 	if got := relaunchResultStep(ok).Write[session.WorkPermissionsMetadataKey]; got != `{"sandbox":"read-only"}` {
 		t.Fatalf("landed: it records %q as the permission options of the seat's work", got)
 	}
+	inTask := v
+	inTask.prev = relaunched{OK: true, Hash: cfg, LaunchTaskWorkDir: "/wt/fe-1"}
+	if step := relaunchResultStep(inTask); !step.Done || step.Write[session.LaunchTaskWorkDirMetadataKey] != "/wt/fe-1" {
+		t.Fatalf("landed in a task work_dir: step %+v, want the task work_dir recorded with the baseline", step)
+	}
 	named := v
 	named.prev = relaunched{Named: true, Err: errors.New("no box")}
 	if step := relaunchResultStep(named); step.Done || len(step.Write) != 0 || step.Refuse != "" {
