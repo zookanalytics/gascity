@@ -2,6 +2,7 @@ package beads
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ func TestNativeDoltStoreListSendsItsPlan(t *testing.T) {
 			t.Fatalf("List(%+v): %v", query, err)
 		}
 		plan := NativeListPlan(query)
+		store.excludeLeftOutStatuses(query, plan)
 		if len(sent) != len(plan) {
 			t.Fatalf("List(%+v) sent %d requests, plan has %d", query, len(sent), len(plan))
 		}
@@ -98,6 +100,9 @@ func nativeListRequestsEqual(a, b issueops.ListRequest) bool {
 		a.AllFlag != b.AllFlag || a.IncludeEphemeral != b.IncludeEphemeral || a.IncludeInfra != b.IncludeInfra ||
 		a.IncludeGates != b.IncludeGates || a.IncludeTemplates != b.IncludeTemplates ||
 		a.SkipCounts != b.SkipCounts || a.SkipLabels != b.SkipLabels || a.Brief != b.Brief {
+		return false
+	}
+	if !slices.Equal(a.ExcludeStatus, b.ExcludeStatus) {
 		return false
 	}
 	if (a.Limit == nil) != (b.Limit == nil) || (a.Limit != nil && *a.Limit != *b.Limit) {

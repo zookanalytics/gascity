@@ -594,7 +594,8 @@ func TestNativeDoltStoreListLogsAnUnkeyedPlan(t *testing.T) {
 
 // filteringReader answers the reader role over a fixed row set the way
 // workapi.BuildListFilter disposes of the request this store sends: exact
-// status, type and assignee predicates; an infra type routes the read to the
+// status, excluded-status, type and assignee predicates; an infra type routes
+// the read to the
 // ephemeral rows alone; and the pinned default applies unless AllFlag lifts it.
 // It is the oracle the pushdown property is proved against.
 type filteringReader struct {
@@ -663,7 +664,7 @@ func readerOrderLess(a, b *beadslib.Issue, req issueops.ListRequest) bool {
 }
 
 func randomPushdownFixture(rng *rand.Rand, n int) []*beadslib.Issue {
-	statuses := []beadslib.Status{beadslib.StatusOpen, beadslib.StatusInProgress, beadslib.StatusClosed, "deferred", "blocked", "hooked"}
+	statuses := []beadslib.Status{beadslib.StatusOpen, beadslib.StatusInProgress, beadslib.StatusClosed, "deferred", "blocked", "hooked", "pinned", "gc-review"}
 	types := []string{"message", "session", "molecule", "step", "wisp", "task", "agent", "rig"}
 	assignees := []string{"", "planner-a", "gc-1", "worker", "gc-2"}
 	rows := make([]*beadslib.Issue, 0, n)
@@ -1351,4 +1352,60 @@ func nativeLimitForTest(limit *int) string {
 		return "nil"
 	}
 	return fmt.Sprint(*limit)
+}
+
+// On a local store gc's not-closed default and its "open" travel as the bd
+// statuses they leave out, so a listing of live work does not read the closed
+// history and a row holding a custom status is still listed. "in_progress" and
+// "closed" travel as themselves, a Live "open" as bd's raw open, and a query
+// that admits closed rows excludes nothing. A library-extension store's plan
+// is left as listPlan made it.
+func TestNativeListPlanExcludesTheStatusesGCOpenLeavesOut(t *testing.T) {
+	local, remote := &NativeDoltStore{}, &NativeDoltStore{libraryExtension: true}
+	for _, tc := range []struct {
+		query       ListQuery
+		wantStatus  string
+		wantExclude []string
+	}{
+		{ListQuery{AllowScan: true, TierMode: TierBoth}, "", []string{"closed"}},
+		{ListQuery{Assignee: "worker", Status: "open"}, "", []string{"closed", "in_progress"}},
+		{ListQuery{Assignee: "worker", Status: "open", Live: true}, "open", nil},
+		{ListQuery{Assignee: "worker", Status: "in_progress"}, "in_progress", nil},
+		{ListQuery{Label: "gc:session", Status: "closed", IncludeClosed: true}, "closed", nil},
+		{ListQuery{AllowScan: true, IncludeClosed: true}, "", nil},
+	} {
+		plan := NativeListPlan(tc.query)
+		local.excludeLeftOutStatuses(tc.query, plan)
+		for i, req := range plan {
+			if req.Status != tc.wantStatus || !slices.Equal(req.ExcludeStatus, tc.wantExclude) {
+				t.Errorf("local plan for %+v [%d] status = %q excluding %v, want %q excluding %v",
+					tc.query, i, req.Status, req.ExcludeStatus, tc.wantStatus, tc.wantExclude)
+			}
+		}
+		plan = NativeListPlan(tc.query)
+		remote.excludeLeftOutStatuses(tc.query, plan)
+		for i, req := range plan {
+			if len(req.ExcludeStatus) != 0 {
+				t.Errorf("library-extension plan for %+v [%d] excludes %v, want none", tc.query, i, req.ExcludeStatus)
+			}
+		}
+	}
+}
+
+// An excluded status narrows nothing but the closed history, so a request it
+// alone keys still reads the whole live ledger and counts as unkeyed.
+func TestNativeListRequestKeyedIgnoresExcludedStatuses(t *testing.T) {
+	local := &NativeDoltStore{}
+	for _, query := range []ListQuery{{AllowScan: true}, {Status: "open", AllowScan: true}} {
+		plan := NativeListPlan(query)
+		local.excludeLeftOutStatuses(query, plan)
+		for _, req := range plan {
+			if len(req.ExcludeStatus) == 0 {
+				t.Errorf("plan for %+v excludes nothing, want an exclusion", query)
+			}
+			if NativeListRequestKeyed(req) {
+				t.Errorf("NativeListRequestKeyed(%+v) = true for %+v, want false", req, query)
+			}
+		}
+	}
 }
