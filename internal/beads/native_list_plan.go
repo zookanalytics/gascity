@@ -88,6 +88,24 @@ func nativeListPushableStatus(status string) bool {
 	return status == "in_progress" || status == "closed"
 }
 
+// nativeListExcludedStatuses is the bd statuses a query's status leaves out,
+// or nil when it leaves out none: closed for the not-closed default, closed
+// and in_progress for gc's "open". They are the statuses mapBdStatus does not
+// fold into the answer, so a row holding any other status, a custom one
+// included, is still listed. A Live "open" excludes nothing here because it
+// names bd's raw open instead (nativeListPushesRawOpen).
+func nativeListExcludedStatuses(query ListQuery) []string {
+	switch {
+	case nativeListPushesRawOpen(query):
+		return nil
+	case query.Status == "open":
+		return []string{"closed", "in_progress"}
+	case query.Status == "" && !query.IncludeClosed:
+		return []string{"closed"}
+	}
+	return nil
+}
+
 // nativeListPushesRawOpen reports whether query's "open" is pushed to the
 // backing as bd's raw status rather than answered as gc's folded "open".
 //
