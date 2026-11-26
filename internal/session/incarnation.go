@@ -138,8 +138,7 @@ type MintRequest struct {
 	By     ActorKind
 	Now    time.Time
 	// Patch returns extra keys landing in the same CAS, decided on that
-	// attempt's read: PreWakePatch's for the legacy start; nil for the
-	// Manager's starts. The mint's identity keys win over its own.
+	// attempt's read. The mint's identity keys win over its own.
 	Patch func(fresh Info, inc Incarnation) MetadataPatch
 	// FreshContext reports whether the mint opens a fresh context, decided
 	// on that attempt's read as Patch is: one bumps continuation_epoch and

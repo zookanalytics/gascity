@@ -84,8 +84,18 @@ func ContentGate(info Info, stop StopRequest, running bool, now time.Time, conte
 		return ContentGateStopPending
 	case strings.TrimSpace(info.RestartRequested) != "" || strings.TrimSpace(info.ContinuationResetPending) != "":
 		return ContentGateRestartPending
-	case state == StateCreating || state == StateStartPending || info.PendingCreateClaim:
+	case StartInFlightInfo(info):
 		return ContentGateStarting
 	}
 	return ""
+}
+
+// StartInFlightInfo reports whether info's row reads a runtime still being
+// created or started: start pending, creating, or a pending create claim.
+// Only the start's commit moves such a row on, after its launch has typed its
+// own first turn, so text typed into its runtime now could reach the agent
+// ahead of that turn.
+func StartInFlightInfo(info Info) bool {
+	state := State(strings.TrimSpace(info.MetadataState))
+	return state == StateCreating || state == StateStartPending || info.PendingCreateClaim
 }

@@ -21,11 +21,11 @@ func (h *SessionHandle) Start(ctx context.Context, by sessionpkg.Actor) (err err
 	if err != nil {
 		return err
 	}
-	startCommand, err := h.startCommand(id)
+	startCommand, hints, err := h.startLaunch(id)
 	if err != nil {
 		return err
 	}
-	err = h.manager.Start(ctx, by, id, startCommand, h.runtimeHints())
+	err = h.manager.Start(ctx, by, id, startCommand, hints)
 	return err
 }
 
@@ -75,11 +75,11 @@ func (h *SessionHandle) Attach(ctx context.Context, by sessionpkg.Actor) (err er
 	if err != nil {
 		return err
 	}
-	resumeCommand, err := h.startCommand(id)
+	resumeCommand, hints, err := h.startLaunch(id)
 	if err != nil {
 		return err
 	}
-	err = h.manager.Attach(ctx, by, id, resumeCommand, h.runtimeHints())
+	err = h.manager.Attach(ctx, by, id, resumeCommand, hints)
 	return err
 }
 
@@ -433,18 +433,18 @@ func (h *SessionHandle) Message(ctx context.Context, by sessionpkg.Actor, req Me
 		result = MessageResult{Replayed: held}
 		return result, err
 	}
-	startCommand := h.startCommand
+	launch := h.startLaunch
 	if req.Delivery == DeliveryIntentInterruptNow {
-		startCommand = h.restartCommand
+		launch = h.restartLaunch
 	}
-	resumeCommand, err := startCommand(id)
+	resumeCommand, hints, err := launch(id)
 	if err != nil {
 		return MessageResult{}, err
 	}
 	if req.DeliveryKey != "" {
 		ctx = runtime.WithNudgeDeliveryKey(ctx, req.DeliveryKey)
 	}
-	outcome, err := h.manager.Submit(ctx, by, id, req.Text, resumeCommand, h.runtimeHints(), submitIntent(req.Delivery))
+	outcome, err := h.manager.Submit(ctx, by, id, req.Text, resumeCommand, hints, submitIntent(req.Delivery))
 	if err != nil && req.QueueBehindPending && errors.Is(err, sessionpkg.ErrPendingInteraction) &&
 		!errors.Is(err, sessionpkg.ErrReplacementNotPrepared) {
 		if err = h.manager.QueueSubmit(id, req.Text); err != nil {
@@ -598,11 +598,11 @@ func (h *SessionHandle) restartOnFailure(by *sessionpkg.Actor, id string, onFail
 	if onFailure != InterruptOnFailureRestart {
 		return nil, nil
 	}
-	resume, err := h.restartCommand(id)
+	resume, hints, err := h.restartLaunch(id)
 	if err != nil {
 		return nil, fmt.Errorf("interrupting session %s, restarting it on failure: %w: %w", id, ErrInterruptNotSent, err)
 	}
-	return &sessionpkg.StopTurnRestart{By: *by, ResumeCommand: resume, Hints: h.runtimeHints()}, nil
+	return &sessionpkg.StopTurnRestart{By: *by, ResumeCommand: resume, Hints: hints}, nil
 }
 
 // replacementRefusal is why an interrupt for a replacement
@@ -656,7 +656,7 @@ func (h *SessionHandle) Nudge(ctx context.Context, by sessionpkg.Actor, req Nudg
 		result = NudgeResult{Delivered: true, Replayed: true, Receipt: receipt}
 		return result, nil
 	}
-	resumeCommand, err := h.startCommand(id)
+	resumeCommand, hints, err := h.startLaunch(id)
 	if err != nil {
 		return NudgeResult{}, err
 	}
@@ -670,7 +670,7 @@ func (h *SessionHandle) Nudge(ctx context.Context, by sessionpkg.Actor, req Nudg
 			result = NudgeResult{Delivered: delivered}
 			return result, nil
 		}
-		outcome, err := h.manager.Send(ctx, by, id, req.Text, resumeCommand, h.runtimeHints())
+		outcome, err := h.manager.Send(ctx, by, id, req.Text, resumeCommand, hints)
 		if err != nil {
 			return NudgeResult{}, err
 		}
@@ -685,7 +685,7 @@ func (h *SessionHandle) Nudge(ctx context.Context, by sessionpkg.Actor, req Nudg
 			result = NudgeResult{Delivered: delivered}
 			return result, nil
 		}
-		outcome, err := h.manager.SendImmediate(ctx, by, id, req.Text, resumeCommand, h.runtimeHints())
+		outcome, err := h.manager.SendImmediate(ctx, by, id, req.Text, resumeCommand, hints)
 		if err != nil {
 			return NudgeResult{}, err
 		}
@@ -700,7 +700,7 @@ func (h *SessionHandle) Nudge(ctx context.Context, by sessionpkg.Actor, req Nudg
 			result = NudgeResult{Delivered: delivered}
 			return result, nil
 		}
-		delivered, err := h.manager.TryWaitIdleNudge(ctx, by, id, req.Source, req.Text, resumeCommand, h.runtimeHints())
+		delivered, err := h.manager.TryWaitIdleNudge(ctx, by, id, req.Source, req.Text, resumeCommand, hints)
 		if errors.Is(err, sessionpkg.ErrResumeHeld) {
 			// Not queued: the caller queues it and prints the held note.
 			return NudgeResult{Undelivered: NudgeUndeliveredHeld}, nil
@@ -812,17 +812,43 @@ func (h *SessionHandle) currentSessionID() string {
 	return h.sessionID
 }
 
+// startLaunch is the command and hints a Manager start of session id
+// launches with: its start command (startDecision) and the handle's hints,
+// marked with whether that command begins a new conversation
+// (runtime.Config.BeginsConversation).
+func (h *SessionHandle) startLaunch(id string) (string, runtime.Config, error) {
+	command, begins, err := h.startDecision(id)
+	if err != nil {
+		return "", runtime.Config{}, err
+	}
+	hints := h.runtimeHints()
+	hints.BeginsConversation = begins
+	return command, hints, nil
+}
+
+// startCommand is startDecision's command alone.
 func (h *SessionHandle) startCommand(id string) (string, error) {
+	command, _, err := h.startDecision(id)
+	return command, err
+}
+
+// startDecision is the command a start of session id launches, and whether
+// that command begins a new conversation rather than resuming the session's:
+// a first start or an unlaunched key opens one under the stored key with the
+// session-id flag, and any other start resumes the stored key when the
+// session names a way to (sessionpkg.ResumesConversation) and otherwise
+// launches the stored command, which begins one.
+func (h *SessionHandle) startDecision(id string) (string, bool, error) {
 	info, pr, err := sessionRecordViaManager(h.manager, id)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if h.session.StartRefusal != nil {
 		// Without a command the manager starts nothing, and reaches a live runtime.
 		if obs, err := h.manager.ObserveRuntimeForInfo(info, h.session.Hints.ProcessNames); err == nil && obs.Running {
-			return "", nil
+			return "", false, nil
 		}
-		return "", h.startRefused(id)
+		return "", false, h.startRefused(id)
 	}
 	resumeInfo := info
 	if command := strings.TrimSpace(h.session.Command); command != "" {
@@ -831,7 +857,8 @@ func (h *SessionHandle) startCommand(id string) (string, error) {
 	if firstProviderSessionStart(info.State, pr.Metadata) &&
 		h.session.Resume.SessionIDFlag != "" &&
 		strings.TrimSpace(info.SessionKey) != "" {
-		return startCommandWithSessionID(resumeInfo, h.session)
+		command, err := startCommandWithSessionID(resumeInfo, h.session)
+		return command, true, err
 	}
 	if provider := strings.TrimSpace(h.session.Provider); provider != "" {
 		resumeInfo.Provider = provider
@@ -846,18 +873,19 @@ func (h *SessionHandle) startCommand(id string) (string, error) {
 		resumeInfo.ResumeCommand = resumeCommand
 	}
 	if h.unlaunchedSessionKey(info, pr) {
-		return startCommandWithSessionID(resumeInfo, h.session)
+		command, err := startCommandWithSessionID(resumeInfo, h.session)
+		return command, true, err
 	}
-	return sessionpkg.BuildResumeCommand(resumeInfo), nil
+	return sessionpkg.BuildResumeCommand(resumeInfo), !sessionpkg.ResumesConversation(resumeInfo), nil
 }
 
-// restartCommand is startCommand for what may stop the live runtime and start it
+// restartLaunch is startLaunch for what may stop the live runtime and start it
 // again. A session that may not be started is refused before anything is sent.
-func (h *SessionHandle) restartCommand(id string) (string, error) {
+func (h *SessionHandle) restartLaunch(id string) (string, runtime.Config, error) {
 	if h.session.StartRefusal != nil {
-		return "", h.startRefused(id)
+		return "", runtime.Config{}, h.startRefused(id)
 	}
-	return h.startCommand(id)
+	return h.startLaunch(id)
 }
 
 func (h *SessionHandle) startRefused(id string) error {

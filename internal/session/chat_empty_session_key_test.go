@@ -119,7 +119,8 @@ func assertRecoveryMetadataUntouched(t *testing.T, mgr *Manager, id string) {
 // test for the start loop: a resume command whose key the bead no longer holds
 // died during startup, the fresh-start recovery was gated on a non-empty
 // session_key, and so the identical doomed command was retried forever. The
-// recovery must now be reachable and must relaunch without the resume flag.
+// recovery must now be reachable and must relaunch without the resume flag,
+// under a new key of its own.
 func TestEnsureRunning_EmptySessionKeyStripsResumeAndStartsFresh(t *testing.T) {
 	mgr, sp, info, sessionKey := newSuspendedResumableSession(t)
 
@@ -148,8 +149,8 @@ func TestEnsureRunning_EmptySessionKeyStripsResumeAndStartsFresh(t *testing.T) {
 	if strings.Contains(relaunch, sessionKey) {
 		t.Errorf("relaunch must not carry the stale session key, got %q", relaunch)
 	}
-	if relaunch != "claude --dangerously" {
-		t.Errorf("relaunch = %q, want the bare start command %q", relaunch, "claude --dangerously")
+	if want := "claude --dangerously --session-id " + relaunchKey(t, mgr.store, info.ID, sessionKey); relaunch != want {
+		t.Errorf("relaunch = %q, want the bare start command under the new key %q", relaunch, want)
 	}
 }
 
@@ -250,7 +251,7 @@ func TestStartRuntimeOnly_EmptySessionKeyWithoutResumeShapeDoesNotRelaunch(t *te
 // longer holds. The keyed strip cannot match an empty key, so
 // stripSessionIDFlagArg removes the pair value-agnostically — the fresh command
 // diverges from the one we were handed, and the "nothing to strip" decline must
-// not fire.
+// not fire. The relaunch begins its conversation under a new key of its own.
 func TestEnsureRunning_EmptySessionKeyStripsDivergedSessionIDAndStartsFresh(t *testing.T) {
 	mgr, sp, info, _ := newSuspendedResumableSession(t)
 
@@ -271,13 +272,10 @@ func TestEnsureRunning_EmptySessionKeyStripsDivergedSessionIDAndStartsFresh(t *t
 		t.Fatalf("expected the doomed start plus one fresh relaunch, got %d command(s): %q", len(sp.commands), sp.commands)
 	}
 	relaunch := sp.commands[1]
-	if strings.Contains(relaunch, "--session-id") {
-		t.Errorf("relaunch must not carry the session id flag, got %q", relaunch)
-	}
 	if strings.Contains(relaunch, divergedKey) {
 		t.Errorf("relaunch must not carry the diverged session id, got %q", relaunch)
 	}
-	if relaunch != "claude --dangerously" {
-		t.Errorf("relaunch = %q, want the bare start command %q", relaunch, "claude --dangerously")
+	if want := "claude --dangerously --session-id " + relaunchKey(t, mgr.store, info.ID, divergedKey); relaunch != want {
+		t.Errorf("relaunch = %q, want the bare start command under the new key %q", relaunch, want)
 	}
 }

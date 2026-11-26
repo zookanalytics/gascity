@@ -103,6 +103,11 @@ func workerFactoryWithAttribution(
 		}
 		searchPaths = worker.MergeSearchPaths(cfg.Daemon.ObservePaths)
 	}
+	// A launch resolves its session's template as the controller does, over
+	// this factory's provider and session store (cliLaunchTemplate).
+	resolveLaunch := func(info session.Info, now time.Time) templateResolution {
+		return cliLaunchTemplate(newAgentBuildParams(loadedCityName(cfg, cityPath), cityPath, cfg, sp, now.UTC(), store, os.Stderr), info, now)
+	}
 	return worker.NewFactory(worker.FactoryConfig{
 		Store:                   store,
 		Provider:                sp,
@@ -113,6 +118,7 @@ func workerFactoryWithAttribution(
 		UsageSink:               usageSinkForCity(cfg, cityPath),
 		ResolveTransport:        resolveTransport,
 		ResolveSessionRuntime:   workerSessionRuntimeResolverWithConfig(cityPath, cfg),
+		LaunchHints:             cliLaunchHints(cityPath, cfg, resolveLaunch),
 		StaleKeyDetectionWaiter: waiter,
 		Pricing:                 cfg.PricingRegistry(),
 		RuntimeLeaseTTL:         session.RuntimeLeaseTTLFor(cfg),
@@ -747,17 +753,13 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	if cfg == nil {
 		return nil, nil
 	}
-	resolved, configuredTransport, missing := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, sessionKind, metadata)
+	resolved, transport, missing, err := resolveWorkerLaunchProvider(cityPath, cfg, info, sessionKind, metadata)
+	if err != nil {
+		return nil, err
+	}
 	launch, workRefusal := session.WithWorkPermissions(resolved, metadata)
 	if resolved == nil {
 		return worker.RefusedRuntime(info, cmp.Or(missing.StartRefusal(nil, info, "", ""), workRefusal)), nil
-	}
-	transport := resolvedWorkerRuntimeTransport(info, resolved, configuredTransport, metadata)
-	if transport == "" && startedConfigHashProvesWorkerACPTransport(cityPath, cfg, info, sessionKind, resolved, metadata, configuredTransport) {
-		transport = "acp"
-	}
-	if transport == "" && legacyWorkerACPTransportAmbiguous(resolved, configuredTransport, info.Command, metadata) {
-		return nil, fmt.Errorf("legacy session transport is ambiguous: recreate the stopped session or resume it while ACP metadata can still be persisted")
 	}
 
 	command := resolvedWorkerRuntimeCommandForTransport(cityPath, resolved, transport, info.Command, info.Provider, launch)
@@ -805,6 +807,7 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	if agentCfg := findAgentByTemplate(cfg, info.Template); agentCfg != nil && len(agentCfg.SessionLive) > 0 {
 		setupCtx := sessionSetupContextForAgent(cityPath, cfg.EffectiveCityName(), qualifiedName, agentCfg, cfg.Rigs)
 		setupCtx.Session = info.SessionName
+		setupCtx.SessionID = info.ID
 		setupCtx.WorkDir = workDir
 		setupCtx.ConfigDir = resolveConfigDir(cityPath, agentCfg.SourceDir)
 		sessionLive = expandSessionSetup(agentCfg.SessionLive, setupCtx)
@@ -835,13 +838,6 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	// path does; this resume resolver builds runtime.Config directly and never
 	// routes through resolveTemplate (gc-6bw8o).
 	applyWorkerOverlayHints(&runtimeHints, cfg, cityPath, info.Template, resolved)
-	// Deliver the startup prompt the way the reconciler's resume does: this
-	// resolver builds runtime.Config directly, so without it a resumed launch
-	// leaves the SessionStart hook as the only carrier of the prompt (ga-4k4zfk).
-	runtimeHints, err = startupPromptCity{path: cityPath, cfg: cfg, stderr: os.Stderr}.applyTo(info, resolved, transport, runtimeHints)
-	if err != nil {
-		return nil, err
-	}
 	return &worker.ResolvedRuntime{
 		Command:    command,
 		WorkDir:    workDir,
@@ -856,6 +852,25 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 		},
 		StartRefusal: startRefusal,
 	}, nil
+}
+
+// resolveWorkerLaunchProvider is the provider and transport a worker launch
+// of the session described by info and its persisted metadata runs with, or
+// a nil provider when none resolves, with what resolution found missing
+// (session.MissingAgent).
+func resolveWorkerLaunchProvider(cityPath string, cfg *config.City, info session.Info, sessionKind string, metadata map[string]string) (*config.ResolvedProvider, string, session.MissingAgent, error) {
+	resolved, configuredTransport, missing := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, sessionKind, metadata)
+	if resolved == nil {
+		return nil, "", missing, nil
+	}
+	transport := resolvedWorkerRuntimeTransport(info, resolved, configuredTransport, metadata)
+	if transport == "" && startedConfigHashProvesWorkerACPTransport(cityPath, cfg, info, sessionKind, resolved, metadata, configuredTransport) {
+		transport = "acp"
+	}
+	if transport == "" && legacyWorkerACPTransportAmbiguous(resolved, configuredTransport, info.Command, metadata) {
+		return nil, "", missing, fmt.Errorf("legacy session transport is ambiguous: recreate the stopped session or resume it while ACP metadata can still be persisted")
+	}
+	return resolved, transport, missing, nil
 }
 
 func resolvedWorkerRuntimeProviderLabel(resolved *config.ResolvedProvider, transport string, info session.Info) string {

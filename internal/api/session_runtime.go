@@ -589,15 +589,9 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 	startRefusal = cmp.Or(startRefusal, workRefusal, agent.StartRefusal(resolved, info, command, resumeCommand))
 	programStatusArm, providerEnv := sessionProgramStatus(configuredProgramStatusMode(s.state.Config()), resolved, transport)
 	sessionEnv := cityAnchoredSessionEnv(s.state.CityPath(), configuredWorkspaceSessionEnv(s.state.Config()), providerEnv)
-	// This resolver builds the launch hints for every API resume, so the startup
-	// prompt must be delivered through them: without a payload and the delivered
-	// marker, the SessionStart hook is the only carrier and the provider
-	// truncates a large prompt (ga-4k4zfk).
-	hints, err := s.state.ApplyStartupPrompt(info, resolved, transport,
-		withOperatorEnv(sessionResumeHints(resolved, firstNonEmptyString(workDir, info.WorkDir), sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm), configuredWorkspaceSessionEnv(s.state.Config()), resolved))
-	if err != nil {
-		return nil, err
-	}
+	// The hints carry no startup text: the launch hook the API's worker
+	// factory installs plans it at each launch (Server.launchHints).
+	hints := withOperatorEnv(sessionResumeHints(resolved, firstNonEmptyString(workDir, info.WorkDir), sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm), configuredWorkspaceSessionEnv(s.state.Config()), resolved)
 	launchOverrides, _ := session.ParseTemplateOverrides(launch) // startRefusal has the error
 	hints.PermissionRestriction = resolved.WrittenRestriction(launchOverrides)
 	runtimeCfg, err := worker.NormalizeResolvedRuntime(worker.ResolvedRuntime{
