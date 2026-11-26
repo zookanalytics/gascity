@@ -82,7 +82,7 @@ func prepareAdoption(_ context.Context, r effectReads, v txView) (*preparedStart
 	launch := recordedLaunchWorkDir(repaired, v.World.CityPath, res.TP.WorkDir)
 	sources := rowOptionSources(r, v.World, v.Row)
 	sources.adopts = true
-	return prepareRowWith(r, v.World, v.Row, res.TP, launch, transcriptIn(v.World, repaired, res.TP, launch.dir), sources)
+	return prepareRowWith(r, v.World, v.Row, res.TP, launch, transcriptIn(v.World, repaired, res.TP, launch.dir), false, sources)
 }
 
 // transcriptIn is the state of row's session key's transcript in dir,
@@ -116,9 +116,10 @@ var errTemplateUnresolved = errors.New("v2 start: the row's template is unresolv
 
 // prepareRow is legacy's prepare of row as template tp, launched in the work
 // dir the effect chose or read (launch), with the effect's transcript state
-// there (S-1), through the read-only stores: it writes nothing.
-func prepareRow(r effectReads, w *World, row session.Info, tp TemplateParams, launch launchWorkDirChoice, transcript sessTranscriptState) (*preparedStart, error) {
-	return prepareRowWith(r, w, row, tp, launch, transcript, rowOptionSources(r, w, row))
+// there (S-1), through the read-only stores: it writes nothing. callerWake
+// is the start's startCandidate.callerWake.
+func prepareRow(r effectReads, w *World, row session.Info, tp TemplateParams, launch launchWorkDirChoice, transcript sessTranscriptState, callerWake bool) (*preparedStart, error) {
+	return prepareRowWith(r, w, row, tp, launch, transcript, callerWake, rowOptionSources(r, w, row))
 }
 
 // rowOptionSources is what a launch of row reads a work bead's options from.
@@ -128,14 +129,16 @@ func prepareRow(r effectReads, w *World, row session.Info, tp TemplateParams, la
 // as legacy's start reads them through withTriggerBeadResolver: r.city is
 // the sessions store, which on a split city holds none of them.
 func rowOptionSources(r effectReads, w *World, row session.Info) dispatchOptionSources {
+	seat := seatWorkFor(r.legs, releaseScope(row, w.Env.Cfg))
 	return dispatchOptionSources{
-		claimedWork: reachableClaimedWorkProbe(seatWorkFor(r.legs, releaseScope(row, w.Env.Cfg))),
+		claimedWork: reachableClaimedWorkProbe(seat),
 		trigger:     legsTriggerResolver(r.legs),
+		openWork:    liveOpenWorkProbe(seat),
 	}
 }
 
-func prepareRowWith(r effectReads, w *World, row session.Info, tp TemplateParams, launch launchWorkDirChoice, transcript sessTranscriptState, sources dispatchOptionSources) (*preparedStart, error) {
-	prepared, _, err := buildPreparedStartWithTranscript(startCandidate{info: row, tp: tp}, w.CityPath, w.Env.Cfg, r.city, nil, sources, &launch, &transcript)
+func prepareRowWith(r effectReads, w *World, row session.Info, tp TemplateParams, launch launchWorkDirChoice, transcript sessTranscriptState, callerWake bool, sources dispatchOptionSources) (*preparedStart, error) {
+	prepared, _, err := buildPreparedStartWithTranscript(startCandidate{info: row, tp: tp, callerWake: callerWake}, w.CityPath, w.Env.Cfg, r.city, nil, sources, &launch, &transcript)
 	return prepared, err
 }
 

@@ -161,11 +161,28 @@ func initialMessageFirstStartResult(tc phase2ProviderCase, prepared *preparedSta
 		return workertest.Fail(tc.profileID, workertest.RequirementInputInitialMessageFirstStart,
 			fmt.Sprintf("PromptSuffix encoding invalid: %v", err)).WithEvidence(evidence)
 	}
+	wantSystemPrompt := phase2SystemPromptFamilies[tc.family]
 	want := "Base worker prompt\n\n---\n\nUser message:\nDo the first task."
-	if prepared != nil && strings.TrimSpace(prepared.cfg.PromptSuffix) == "" && prepared.cfg.Env[startupPromptDeliveredEnv] == "1" {
+	switch {
+	case wantSystemPrompt && prepared != nil:
+		// The prompt rides the system prompt, so the first message is the
+		// opener, which carries the configured nudge.
+		want = phase2Beacon(prepared) + "\n\nnudge-" + tc.family + "\n\n---\n\nUser message:\nDo the first task."
+	case prepared != nil && strings.TrimSpace(prepared.cfg.PromptSuffix) == "" && prepared.cfg.Env[startupPromptDeliveredEnv] == "1":
 		want = "Base worker prompt\n\n---\n\nnudge-" + tc.family + "\n\n---\n\nUser message:\nDo the first task."
 	}
+	gotSystemPrompt := ""
+	if prepared != nil {
+		gotSystemPrompt = prepared.cfg.SystemPrompt
+	}
+	evidence["system_prompt"] = gotSystemPrompt
 	switch {
+	case wantSystemPrompt && gotSystemPrompt != "Base worker prompt":
+		return workertest.Fail(tc.profileID, workertest.RequirementInputInitialMessageFirstStart,
+			fmt.Sprintf("SystemPrompt = %q, want the base worker prompt in the system prompt", gotSystemPrompt)).WithEvidence(evidence)
+	case !wantSystemPrompt && gotSystemPrompt != "":
+		return workertest.Fail(tc.profileID, workertest.RequirementInputInitialMessageFirstStart,
+			fmt.Sprintf("SystemPrompt = %q, want none for a provider without a system-prompt file flag", gotSystemPrompt)).WithEvidence(evidence)
 	case got != want:
 		return workertest.Fail(tc.profileID, workertest.RequirementInputInitialMessageFirstStart,
 			fmt.Sprintf("PromptSuffix payload = %q, want %q", got, want)).WithEvidence(evidence)
@@ -177,6 +194,12 @@ func initialMessageFirstStartResult(tc phase2ProviderCase, prepared *preparedSta
 			"configured initial_message is injected into the first start exactly once").WithEvidence(evidence)
 	}
 }
+
+// phase2SystemPromptFamilies is the family-keyed expectation of which
+// canonical profiles pass the rendered prompt as a system-prompt file. Kept as
+// test data, not derived from the provider catalog under test, so the check
+// pins the catalog decision rather than echoing it.
+var phase2SystemPromptFamilies = map[string]bool{"claude": true}
 
 func initialMessageResumeResult(tc phase2ProviderCase, prepared *preparedStart) workertest.Result {
 	got, evidence, err := phase2PromptPayload(tc, prepared)
@@ -264,6 +287,11 @@ func preClaimResumeRestartResult(tc phase2ProviderCase, prepared *preparedStart)
 	return resumeRestartPromptResult(tc, prepared, workertest.RequirementInputPreClaimResumeRestart, "pre-claim work demand")
 }
 
+// resumeRestartPromptResult checks a resume of a conversation that began with
+// the prompt in its system prompt (the fixture records it so). A profile that
+// passes the prompt as a system-prompt file restarts with the opener, its
+// beacon and the default instruction since no nudge is configured; every
+// other profile ignores the record and replays the base prompt.
 func resumeRestartPromptResult(tc phase2ProviderCase, prepared *preparedStart, requirement workertest.RequirementCode, label string) workertest.Result {
 	got, evidence, err := phase2PromptPayload(tc, prepared)
 	if err != nil {
@@ -271,6 +299,8 @@ func resumeRestartPromptResult(tc phase2ProviderCase, prepared *preparedStart, r
 			fmt.Sprintf("PromptSuffix encoding invalid: %v", err)).WithEvidence(evidence)
 	}
 	hookSuppliesRole := false
+	wantSystemPrompt := phase2SystemPromptFamilies[tc.family]
+	want := "Base worker prompt"
 	if prepared != nil {
 		hookSuppliesRole = prepared.candidate.tp.startupPromptSource().roleSuppliedByHook()
 		evidence["cfg_prompt_suffix"] = prepared.cfg.PromptSuffix
@@ -278,6 +308,20 @@ func resumeRestartPromptResult(tc phase2ProviderCase, prepared *preparedStart, r
 		evidence["cfg_nudge"] = prepared.cfg.Nudge
 		evidence["startup_prompt_delivered"] = prepared.cfg.Env[startupPromptDeliveredEnv]
 		evidence["hook_supplies_role_per_turn"] = strconv.FormatBool(hookSuppliesRole)
+		evidence["system_prompt"] = prepared.cfg.SystemPrompt
+		if wantSystemPrompt {
+			want = phase2Beacon(prepared) + "\n\n" + startupOpenerInstruction
+		}
+	}
+	switch {
+	case prepared == nil:
+		return workertest.Fail(tc.profileID, requirement, "prepared start = nil").WithEvidence(evidence)
+	case wantSystemPrompt && prepared.cfg.SystemPrompt != "Base worker prompt":
+		return workertest.Fail(tc.profileID, requirement,
+			fmt.Sprintf("SystemPrompt = %q, want the base worker prompt passed on the resume", prepared.cfg.SystemPrompt)).WithEvidence(evidence)
+	case !wantSystemPrompt && prepared.cfg.SystemPrompt != "":
+		return workertest.Fail(tc.profileID, requirement,
+			fmt.Sprintf("SystemPrompt = %q, want none for a provider without a system-prompt file flag", prepared.cfg.SystemPrompt)).WithEvidence(evidence)
 	}
 	switch {
 	case prepared == nil:
@@ -291,9 +335,9 @@ func resumeRestartPromptResult(tc phase2ProviderCase, prepared *preparedStart, r
 	case hookSuppliesRole && hookPrimedRestartTurnMismatch(prepared) != "":
 		return workertest.Fail(tc.profileID, requirement,
 			hookPrimedRestartTurnMismatch(prepared)).WithEvidence(evidence)
-	case !hookSuppliesRole && got != "Base worker prompt":
+	case !hookSuppliesRole && got != want:
 		return workertest.Fail(tc.profileID, requirement,
-			fmt.Sprintf("restart prompt payload = %q, want base worker prompt", got)).WithEvidence(evidence)
+			fmt.Sprintf("restart prompt payload = %q, want %q", got, want)).WithEvidence(evidence)
 	case strings.Contains(prepared.cfg.Nudge, "Do the first task."):
 		return workertest.Fail(tc.profileID, requirement,
 			fmt.Sprintf("cfg.Nudge = %q, want no replayed initial_message on resume", prepared.cfg.Nudge)).WithEvidence(evidence)

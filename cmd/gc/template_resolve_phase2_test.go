@@ -192,13 +192,28 @@ func phase2ProviderCaseForFamily(t *testing.T, family string) phase2ProviderCase
 
 func resolvePhase2Template(t *testing.T, tc phase2ProviderCase) TemplateParams {
 	t.Helper()
-	return resolvePhase2TemplateWithHooks(t, tc, false)
+	return resolvePhase2TemplateFor(t, tc, false, "")
 }
 
 // resolvePhase2TemplateWithHooks is resolvePhase2Template with the profile's
 // provider hooks installed at the workspace level (install_agent_hooks), the
 // shape a hook-primed deployment runs with.
 func resolvePhase2TemplateWithHooks(t *testing.T, tc phase2ProviderCase, installHooks bool) TemplateParams {
+	t.Helper()
+	return resolvePhase2TemplateFor(t, tc, installHooks, "")
+}
+
+// resolvePhase2TemplateOnRuntime is resolvePhase2Template in a city whose
+// [session] provider is citySessionProvider.
+func resolvePhase2TemplateOnRuntime(t *testing.T, tc phase2ProviderCase, citySessionProvider string) TemplateParams {
+	t.Helper()
+	return resolvePhase2TemplateFor(t, tc, false, citySessionProvider)
+}
+
+// resolvePhase2TemplateFor resolves the profile's template with its provider
+// hooks installed or not, in a city whose [session] provider is
+// citySessionProvider.
+func resolvePhase2TemplateFor(t *testing.T, tc phase2ProviderCase, installHooks bool, citySessionProvider string) TemplateParams {
 	t.Helper()
 
 	cityPath := t.TempDir()
@@ -207,15 +222,16 @@ func resolvePhase2TemplateWithHooks(t *testing.T, tc phase2ProviderCase, install
 		workspace.InstallAgentHooks = []string{tc.family}
 	}
 	params := &agentBuildParams{
-		cityName:   "phase2-city",
-		cityPath:   cityPath,
-		workspace:  workspace,
-		providers:  builtinProviderAliasesForTest(tc.family),
-		lookPath:   func(name string) (string, error) { return filepath.Join("/usr/bin", name), nil },
-		fs:         fsys.OSFS{},
-		beaconTime: time.Unix(0, 0),
-		beadNames:  make(map[string]string),
-		stderr:     io.Discard,
+		cityName:        "phase2-city",
+		cityPath:        cityPath,
+		workspace:       workspace,
+		providers:       builtinProviderAliasesForTest(tc.family),
+		lookPath:        func(name string) (string, error) { return filepath.Join("/usr/bin", name), nil },
+		fs:              fsys.OSFS{},
+		beaconTime:      time.Unix(0, 0),
+		beadNames:       make(map[string]string),
+		stderr:          io.Discard,
+		sessionProvider: citySessionProvider,
 	}
 
 	agentCfg := &config.Agent{

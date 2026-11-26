@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
@@ -154,7 +156,8 @@ func resumeWithKey(t *testing.T) launchMode {
 // in the transcript and grows it on every wake. The delivered marker stays set,
 // since the session is still primed, through the hook instead of the nudge.
 // The reconciler's restart turn is the beacon plus the configured nudge; the
-// worker factories carry no configured nudge, so they submit no restart turn.
+// worker launches here are a caller's wake with no work waiting, so they
+// submit no restart turn (startupPromptSource.CallerWake).
 func TestStartupPromptContractHookSuppliedRoleIsNotReplayedOnResume(t *testing.T) {
 	wantRestartTurn := runtime.FormatBeaconAt("test-city", "worker", false, hookRoleBeaconTime) + startupPromptNudgeSeparator + hookRoleNudge
 	for _, tc := range []struct {
@@ -193,8 +196,9 @@ func TestStartupPromptContractHookSuppliedRoleIsNotReplayedOnResume(t *testing.T
 // TestStartupPromptContractHookPrimedResumeWithoutNudgeSendsBeacon pins the
 // restart turn of a hook-primed resume with no configured nudge. The hook
 // supplies the role but never starts a generation, so the reconciler sends the
-// beacon alone; the worker factories carry no beacon and send no turn. No path
-// replays the role, and every path marks the session primed.
+// beacon alone; the worker launches here are a caller's wake with no work
+// waiting and send no turn. No path replays the role, and every path marks
+// the session primed.
 func TestStartupPromptContractHookPrimedResumeWithoutNudgeSendsBeacon(t *testing.T) {
 	beacon := runtime.FormatBeaconAt("test-city", "worker", false, hookRoleBeaconTime)
 	for _, tc := range []struct {
@@ -244,6 +248,32 @@ func TestResumeNudgeSuppressedStartupPromptSendsNoTurn(t *testing.T) {
 	}
 }
 
+// TestReplayNudgeHookSuppliedRoleFollowsTheCallerWakeRule pins the two turns
+// of a hook-primed resume that the opening-text rule decides and upstream's
+// builders do not reach: a caller's wake types nothing, on the reconciler's
+// path too, and a launch Gas City has its own reason for types the beacon and
+// the configured nudge, on a worker launch too.
+func TestReplayNudgeHookSuppliedRoleFollowsTheCallerWakeRule(t *testing.T) {
+	beacon := runtime.FormatBeaconAt("test-city", "worker", false, hookRoleBeaconTime)
+	src := startupPromptSource{
+		Prompt:           beacon + "\n\n" + contractPromptBody,
+		Beacon:           beacon,
+		HookEnabled:      true,
+		HintNudge:        hookRoleNudge,
+		ResolvedProvider: &config.ResolvedProvider{Name: "opencode", BuiltinAncestor: "opencode"},
+	}
+	if !src.roleSuppliedByHook() {
+		t.Fatal("fixture must be a hook-primed source")
+	}
+	if got, want := src.resumeNudge(), beacon+startupPromptNudgeSeparator+hookRoleNudge; got != want {
+		t.Errorf("resume with a reason of Gas City's own = %q, want %q", abbreviate(got), want)
+	}
+	src.CallerWake = true
+	if got := src.resumeNudge(); got != "" {
+		t.Errorf("caller's wake = %q, want no turn", abbreviate(got))
+	}
+}
+
 // TestStartupPromptContractRoleStillReplayedOnResumeWithoutPerTurnHook guards
 // the other side: when no plugin carries the role into every generation, every
 // resume builder keeps replaying it in the nudge. That covers an operator's
@@ -279,12 +309,15 @@ func TestStartupPromptContractRoleStillReplayedOnResumeWithoutPerTurnHook(t *tes
 // of a hook-primed provider keeps the role in the nudge on every resume path:
 // ACP never loads the CLI plugin. opencode resolves ACP by default; each path
 // sees the transport the way production hands it over (the reconciler from
-// the resolved template, the CLI factory from the session's recorded
-// transport, the API factory from the transport its caller resolved).
+// the resolved template, the CLI and API launch hooks from the session's
+// recorded transport).
 func TestStartupPromptContractACPResumeStillReplaysRole(t *testing.T) {
 	city := newHookRoleContractCity(t, "opencode", "", nil)
 	info := city.sessionInfo(resumeWithKey(t))
 	info.Transport = config.SessionTransportACP
+	// The CLI and API launches resolve the session as the controller does, and
+	// that resolution refuses ACP on a runtime that cannot route it.
+	acpRuntime := transportFake{runtime.NewFake()}
 	for _, path := range []struct {
 		name  string
 		build func(t *testing.T) runtime.Config
@@ -297,12 +330,22 @@ func TestStartupPromptContractACPResumeStillReplaysRole(t *testing.T) {
 			if err != nil || resolved == nil {
 				t.Fatalf("resolvedWorkerRuntimeWithConfig = %v, %v", resolved, err)
 			}
-			return resolved.Hints
+			resolve := func(info session.Info, now time.Time) templateResolution {
+				return resolveLaunchTemplate(newAgentBuildParams(loadedCityName(city.cfg, city.path), city.path, city.cfg, acpRuntime, now.UTC(), nil, io.Discard), info, now)
+			}
+			noWork := func(session.Info) (bool, error) { return false, nil }
+			got, err := startupPromptCity{path: city.path, cfg: city.cfg, resolve: resolve}.launchHints(noWork)(context.Background(), info, session.PersistedResponse{}, resolved.Hints)
+			if err != nil {
+				t.Fatalf("launchHints: %v", err)
+			}
+			return got
 		}},
 		{name: "API worker resume", build: func(t *testing.T) runtime.Config {
-			got, err := city.controllerState().ApplyStartupPrompt(info, city.resolved, config.SessionTransportACP, runtime.Config{WorkDir: city.path})
+			cs := city.controllerState()
+			cs.sp = acpRuntime
+			got, err := cs.PlanSessionLaunch(context.Background(), info, session.PersistedResponse{}, runtime.Config{WorkDir: city.path})
 			if err != nil {
-				t.Fatalf("ApplyStartupPrompt: %v", err)
+				t.Fatalf("PlanSessionLaunch: %v", err)
 			}
 			return got
 		}},
@@ -377,12 +420,12 @@ func TestStartupPromptContractClientProviderChatResumeKeepsBeacon(t *testing.T) 
 			if err != nil || resolved == nil {
 				t.Fatalf("resolvedWorkerRuntimeWithConfig = %v, %v", resolved, err)
 			}
-			return resolved.Hints
+			return callerResume(t, city.path, city.cfg, info, resolved.Hints)
 		}},
 		{name: "API worker resume", build: func(t *testing.T) runtime.Config {
-			got, err := city.controllerState().ApplyStartupPrompt(info, city.resolved, "", runtime.Config{WorkDir: city.path})
+			got, err := city.controllerState().PlanSessionLaunch(context.Background(), info, session.PersistedResponse{}, runtime.Config{WorkDir: city.path})
 			if err != nil {
-				t.Fatalf("ApplyStartupPrompt: %v", err)
+				t.Fatalf("PlanSessionLaunch: %v", err)
 			}
 			return got
 		}},

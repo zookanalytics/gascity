@@ -66,6 +66,9 @@ type TemplateParams struct {
 	// resume path can submit a restart turn that identifies the wake without
 	// replaying the template when the provider hook already supplies it
 	// (startupPromptSource.resumeNudge).
+	// It also opens the first message of a conversation whose Prompt rides the
+	// system prompt (startupOpener), and a Prompt that is the Beacon alone
+	// carries no instructions to put there.
 	Beacon string
 	// Env is the merged environment (passthrough + provider + agent + passthrough vars).
 	Env map[string]string
@@ -83,6 +86,13 @@ type TemplateParams struct {
 	Upstream string
 	// Hints contains startup behavior (pre_start, session_setup, etc.).
 	Hints agent.StartupHints
+	// NudgeTemplate is the agent's nudge as configured when it holds a
+	// template action, and NudgeContext the values Hints.Nudge was rendered
+	// with, so a launch in another directory renders it again for that
+	// directory (nudgeIn). NudgeTemplate is empty for a nudge typed as
+	// written.
+	NudgeTemplate string
+	NudgeContext  SessionSetupContext
 	// WorkDir is the resolved absolute working directory.
 	WorkDir string
 	// SessionName is the computed tmux session name.
@@ -120,8 +130,8 @@ type TemplateParams struct {
 	// SessionOverride is the per-agent session provider override (e.g., "acp",
 	// "tmux", "exec:..."). Empty means use the city-level default.
 	SessionOverride string
-	// EffectiveSessionProvider is the actual session provider after applying
-	// city-level defaults.
+	// EffectiveSessionProvider is the runtime the session runs on
+	// (effectiveSessionProvider).
 	EffectiveSessionProvider string
 	// CityRuntimes is the city's pack-declared runtime registry
 	// (config.City.Runtimes), keyed by selection name. Consulted by
@@ -701,6 +711,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// agree (#5315).
 	setupCtx := SessionSetupContext{
 		Session:       sessName,
+		SessionID:     sessionBeadID,
 		Agent:         qualifiedName,
 		AgentBase:     agentBase,
 		Rig:           rigName,
@@ -873,16 +884,23 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		}
 	}
 
-	// Step 12: Build startup hints.
-	nudge := cfgAgent.Nudge
+	// Step 12: Build startup hints. The nudge renders with the session's
+	// values (setupCtx), and a nudge that fails to render fails the resolve as
+	// work_dir does. A nudge that holds a template action is kept with its
+	// values, so a launch in another directory renders it there.
+	nudge, nudgeTemplate := "", ""
 	acceptStartupDialogs := resolved.AcceptStartupDialogs
 	if suppressStartupPrompt {
 		// Deterministic control-dispatcher workers are subprocesses, not
 		// interactive model providers. Keep ProcessNames for liveness without
 		// routing startup through prompt, nudge, or trust-dialog handling.
-		nudge = ""
 		accept := false
 		acceptStartupDialogs = &accept
+	} else if nudge, err = renderAgentNudge(cfgAgent.Nudge, setupCtx); err != nil {
+		return TemplateParams{}, fmt.Errorf("agent %q: expand nudge %q: %w", qualifiedName, cfgAgent.Nudge, err)
+	}
+	if !suppressStartupPrompt && strings.Contains(cfgAgent.Nudge, "{{") {
+		nudgeTemplate = cfgAgent.Nudge
 	}
 	hints := agent.StartupHints{
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
@@ -914,6 +932,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		OperatorEnv:      operatorEnv,
 		Upstream:         cfgAgent.Upstream,
 		Hints:            hints,
+		NudgeTemplate:    nudgeTemplate,
 		WorkDir:          workDir,
 		SessionName:      sessName,
 		Alias:            qualifiedName,
@@ -931,12 +950,27 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		ProgramStatusArm: programStatusArm,
 		ProgramStatusEnv: expandEnvMap(programStatusEnv),
 	}
+	if nudgeTemplate != "" {
+		params.NudgeContext = setupCtx
+	}
 	params.SessionOverride = cfgAgent.Session
 	params.EffectiveSessionProvider = effectiveSessionProvider(cfgAgent.Session, p.sessionProvider)
 	if p.city != nil {
 		params.CityRuntimes = p.city.Runtimes
 	}
 	return params, nil
+}
+
+// nudgeIn is tp's nudge for a launch in workDir: Hints.Nudge, or the nudge
+// rendered again with workDir as its {{.WorkDir}} when it holds a template
+// action and workDir is not the directory it was rendered for.
+func (tp TemplateParams) nudgeIn(workDir string) (string, error) {
+	if tp.NudgeTemplate == "" || workDir == "" || workDir == tp.NudgeContext.WorkDir {
+		return tp.Hints.Nudge, nil
+	}
+	ctx := tp.NudgeContext
+	ctx.WorkDir = workDir
+	return renderAgentNudge(tp.NudgeTemplate, ctx)
 }
 
 // isOperationalScript reports whether rel (a slash-separated path relative to
@@ -1090,11 +1124,18 @@ func templateParamsToConfig(tp TemplateParams) runtime.Config {
 // caller must not construct a runtime.Config or call Provider.Start in that
 // case (gastownhall/gascity ga-q8wgom.1.1).
 func templateParamsToConfigWithDelivery(tp TemplateParams) (runtime.Config, promptDeliveryResult, error) {
+	return templateParamsToLaunchConfig(tp, tp.startupPromptSource())
+}
+
+// templateParamsToLaunchConfig is templateParamsToConfigWithDelivery with the
+// fresh launch's startup prompt planned from src, which the launch builder
+// fills in with what it knows of the session (launchStartupPromptSource).
+func templateParamsToLaunchConfig(tp TemplateParams, src startupPromptSource) (runtime.Config, promptDeliveryResult, error) {
 	// SessionStart hooks can enrich context, but the startup prompt still needs
 	// a first-turn delivery mechanism. Without argv/flag/nudge delivery, freshly
 	// spawned workers sit idle at the provider prompt. The routing policy lives
 	// in the shared startup prompt plan.
-	plan, err := planStartupPrompt(tp.startupPromptSource(), startupPromptFreshLaunch)
+	plan, err := planStartupPrompt(src, startupPromptFreshLaunch)
 	if err != nil {
 		return runtime.Config{}, promptDeliveryResult{}, err
 	}

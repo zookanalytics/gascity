@@ -206,6 +206,7 @@ type launchPass struct {
 	undo       preWakeUndo // what the PreWake wrote, for a capacity refusal's restore (S3)
 	relaunched bool        // the PreWake found the row creating (#7570)
 	notResumed error       // why the PreWake re-derived a parked resume's kept work dir
+	callerWake bool        // the start rests on a caller's wake alone (startRestsOnCaller)
 }
 
 // preWakeStep is the PreWake's Decide: the ticket admitted, a launch work dir
@@ -263,7 +264,7 @@ func preWakeStep(v txView, f preWakeFold, probeErr error) txStep {
 	}
 	launch := launchRow{w: v.World, row: next, tp: boundTemplate(tp, next), agent: ticket.launch.agent}
 	pass := launchPass{launchRow: launch, bound: foldInfo(base, f.bind), dir: f.dir, transcript: transcript, ticket: ticket, undo: preWakeUndoOf(v, foldClass(patch, class), len(f.reset) > 0), notResumed: f.notResumed}
-	pass.undo.token, pass.relaunched = f.token, creating(v.Row)
+	pass.undo.token, pass.relaunched, pass.callerWake = f.token, creating(v.Row), startRestsOnCaller(v)
 	// Not undone with the rest when the start fails: whoever starts the session
 	// next still has to hold to them.
 	if recorded := session.EncodeWorkPermissions(ticket.work.permissions); ticket.workErr == nil && recorded != v.Row.WorkPermissions {
@@ -277,6 +278,18 @@ func preWakeStep(v txView, f preWakeFold, probeErr error) txStep {
 		facts.Events = append(facts.Events, staleKeyConversationResetEvent(base, tp))
 	}
 	return txStep{Write: patch, Class: class, Facts: facts, Pass: pass}
+}
+
+// startRestsOnCaller reports whether v's start rests on a caller's wake alone
+// (wakeRestsOnCaller): the allocation's start of a row it wakes, read off the
+// row's entry before the PreWake clears its explicit wake. A heal's start and
+// a heartbeat respawn are Gas City's own.
+func startRestsOnCaller(v txView) bool {
+	if v.It.Reason != decideStart || v.It.Heal != nil || v.Alloc == nil {
+		return false
+	}
+	e := v.Alloc.Snapshot.Entries[v.It.Key]
+	return e != nil && e.Desired == desireWake && wakeRestsOnCaller(e.Reason, e.AssignedWork != nil, e.WakeHonored)
 }
 
 // preWakeUndoOf is what a failed launch restores (S3) of the PreWake
@@ -377,7 +390,7 @@ func startLaunch(ctx context.Context, c txCaps, in launchPass) (startOutcome, er
 	})
 	sources := rowOptionSources(c.reads, in.w, in.row)
 	sources.read = func() (workOptions, error) { return in.ticket.work, in.ticket.workErr }
-	prepared, err := prepareRowWith(c.reads, in.w, in.row, in.tp, in.dir, in.transcript, sources)
+	prepared, err := prepareRowWith(c.reads, in.w, in.row, in.tp, in.dir, in.transcript, in.callerWake, sources)
 	if err != nil {
 		return startOutcome{prepErr: err, undo: in.undo, relaunched: in.relaunched, tp: in.tp}, nil
 	}

@@ -1661,6 +1661,19 @@ type Config struct {
 	// reconstruct the command correctly for long prompts.
 	PromptFlag string
 
+	// SystemPrompt is text for the agent's system prompt. When it and
+	// SystemPromptFileFlag are both set, Start writes it to a file for the
+	// session, outside the session's work directory, and passes the agent's
+	// CLI SystemPromptFileFlag and that file's path. The tmux provider
+	// reads it; the caller sets it for no other provider. Excluded
+	// from every fingerprint, like PromptSuffix.
+	SystemPrompt string
+
+	// SystemPromptFileFlag is the agent CLI's flag that takes the file
+	// holding SystemPrompt (Claude Code's --append-system-prompt-file).
+	// Excluded from every fingerprint.
+	SystemPromptFileFlag string
+
 	// FreshOnly makes Start create a fresh runtime or fail: a name the
 	// provider already holds, live or dead, returns ErrSessionExists, and
 	// Start never recycles, kills or reuses the runtime holding it. The v2
@@ -1680,6 +1693,13 @@ type Config struct {
 	// launch: such a setting may pass no flag, and then Command does not show it.
 	// Excluded from every fingerprint.
 	PermissionRestriction string
+
+	// BeginsConversation reports that Command begins a new conversation,
+	// not a resume of the session's own. The session Manager reads it for
+	// a start's opening text and its record of the conversation
+	// (session.LaunchHints); no provider reads it. The zero value is a
+	// resume. Excluded from every fingerprint.
+	BeginsConversation bool
 
 	// ProgramStatus is the session's OSC 7501 capture declaration, derived
 	// from the provider's program_status binding, the city switch and the
