@@ -1,15 +1,18 @@
 package main
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/agentutil"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
@@ -28,6 +31,9 @@ type launchMode struct {
 	startedHash string
 	sessionKey  string
 	wakeMode    string
+	// systemPromptKey is the session's record of the conversation that began
+	// with the prompt in its system prompt.
+	systemPromptKey string
 }
 
 var launchModes = []launchMode{
@@ -75,20 +81,44 @@ func newContractCity(t *testing.T, promptBody string) contractCity {
 	return contractCity{path: cityPath, cfg: cfg, resolved: resolved}
 }
 
-// controllerState returns the controller state the API resolvers ask for the
-// startup prompt. It is a literal on purpose: newControllerState opens the city's
-// bead store, which starts a Dolt server that outlives the test.
+// controllerState returns the controller state whose launch planner the API's
+// worker factories install (PlanSessionLaunch), over an empty city store. It is
+// a literal on purpose: newControllerState opens the city's bead store, which
+// starts a Dolt server that outlives the test.
 func (c contractCity) controllerState() *controllerState {
-	return &controllerState{cityPath: c.path, cfg: c.cfg}
+	return &controllerState{cityPath: c.path, cfg: c.cfg, cityBeadStore: beads.NewMemStore()}
+}
+
+// launchResolverFor resolves a session row of the city at cityPath under cfg
+// as the CLI's and the API's launches do (resolveLaunchTemplate), over the
+// city's own build params with no session provider and no session store.
+func launchResolverFor(cityPath string, cfg *config.City) func(session.Info, time.Time) templateResolution {
+	return func(info session.Info, now time.Time) templateResolution {
+		return resolveLaunchTemplate(newAgentBuildParams(loadedCityName(cfg, cityPath), cityPath, cfg, nil, now.UTC(), nil, io.Discard), info, now)
+	}
+}
+
+// callerResume is hints as the session Manager's launch hook settles a
+// caller's resume of the session described by info in the city at cityPath
+// under cfg, with no work waiting for the session.
+func callerResume(t *testing.T, cityPath string, cfg *config.City, info session.Info, hints runtime.Config) runtime.Config {
+	t.Helper()
+	noWork := func(session.Info) (bool, error) { return false, nil }
+	got, err := startupPromptCity{path: cityPath, cfg: cfg, resolve: launchResolverFor(cityPath, cfg)}.launchHints(noWork)(context.Background(), info, session.PersistedResponse{}, hints)
+	if err != nil {
+		t.Fatalf("launchHints: %v", err)
+	}
+	return got
 }
 
 func (c contractCity) sessionInfo(mode launchMode) session.Info {
 	return session.Info{
-		Template:          "worker",
-		WorkDir:           c.path,
-		SessionKey:        mode.sessionKey,
-		StartedConfigHash: mode.startedHash,
-		WakeMode:          mode.wakeMode,
+		Template:               "worker",
+		WorkDir:                c.path,
+		SessionKey:             mode.sessionKey,
+		StartedConfigHash:      mode.startedHash,
+		WakeMode:               mode.wakeMode,
+		SystemPromptSessionKey: mode.systemPromptKey,
 	}
 }
 
@@ -109,6 +139,13 @@ var launchBuilders = []launchBuilder{
 // creates or resumes depending on the session bead's state.
 func reconcilerLaunch(t *testing.T, _ contractCity, mode launchMode, prompt string) runtime.Config {
 	t.Helper()
+	return reconcilerLaunchOf(t, TemplateParams{TemplateName: "worker", SessionName: "worker", Command: "claude", Prompt: prompt}, mode)
+}
+
+// reconcilerLaunchOf is buildPreparedStart's launch of tp for a session in
+// mode.
+func reconcilerLaunchOf(t *testing.T, tp TemplateParams, mode launchMode) runtime.Config {
+	t.Helper()
 	store := beads.NewMemStore()
 	meta := map[string]string{"session_name": "worker", "template": "worker", "state": "asleep"}
 	if mode.startedHash != "" {
@@ -120,13 +157,16 @@ func reconcilerLaunch(t *testing.T, _ contractCity, mode launchMode, prompt stri
 	if mode.wakeMode != "" {
 		meta["wake_mode"] = mode.wakeMode
 	}
+	if mode.systemPromptKey != "" {
+		meta[session.SystemPromptSessionKeyMetadataKey] = mode.systemPromptKey
+	}
 	bead, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: meta})
 	if err != nil {
 		t.Fatalf("Create(session): %v", err)
 	}
 	candidate := startCandidate{
 		info: sessiontest.SeedBead(t, bead),
-		tp:   TemplateParams{TemplateName: "worker", SessionName: "worker", Command: "claude", Prompt: prompt},
+		tp:   tp,
 	}
 	prepared, _, err := buildPreparedStart(candidate, &config.City{}, store)
 	if err != nil {
@@ -135,25 +175,31 @@ func reconcilerLaunch(t *testing.T, _ contractCity, mode launchMode, prompt stri
 	return prepared.cfg
 }
 
+// cliWorkerResumeLaunch is a CLI worker handle's resume of the session in
+// mode with no work waiting for it, a caller's: the handle's hints, which
+// carry no startup text, settled through the session Manager's launch hook.
 func cliWorkerResumeLaunch(t *testing.T, c contractCity, mode launchMode, _ string) runtime.Config {
 	t.Helper()
-	resolved, err := resolvedWorkerRuntimeWithConfig(c.path, c.cfg, c.sessionInfo(mode), "")
+	info := c.sessionInfo(mode)
+	resolved, err := resolvedWorkerRuntimeWithConfig(c.path, c.cfg, info, "")
 	if err != nil {
 		t.Fatalf("resolvedWorkerRuntimeWithConfig: %v", err)
 	}
 	if resolved == nil {
 		t.Fatal("resolvedWorkerRuntimeWithConfig() = nil")
 	}
-	return resolved.Hints
+	return callerResume(t, c.path, c.cfg, info, resolved.Hints)
 }
 
+// apiWorkerResumeLaunch is the API's resume of the session in mode with no
+// work waiting for it, a caller's: the controller state's launch planner
+// settling a caller's hints.
 func apiWorkerResumeLaunch(t *testing.T, c contractCity, mode launchMode, _ string) runtime.Config {
 	t.Helper()
-	cs := c.controllerState()
 	hints := runtime.Config{WorkDir: c.path, Env: map[string]string{"KEEP": "me"}}
-	got, err := cs.ApplyStartupPrompt(c.sessionInfo(mode), c.resolved, "", hints)
+	got, err := c.controllerState().PlanSessionLaunch(context.Background(), c.sessionInfo(mode), session.PersistedResponse{}, hints)
 	if err != nil {
-		t.Fatalf("ApplyStartupPrompt: %v", err)
+		t.Fatalf("PlanSessionLaunch: %v", err)
 	}
 	return got
 }
@@ -224,20 +270,249 @@ func TestStartupPromptContractWorkerResumeCarriesPromptInNudgeNotArgv(t *testing
 	}
 }
 
-// TestStartupPromptContractEmptyPromptDeliversNothing pins the unchanged
-// behavior for agents with no prompt: no payload, no marker, and the hook stays
-// free to carry whatever it carries today.
+// TestStartupPromptContractSystemPromptRidesEveryLaunch pins the system-prompt
+// carrier for every launch builder on a provider that declares the flag: every
+// launch, fresh and resumed, passes the rendered prompt as the system prompt
+// file and is marked delivered, so the SessionStart hook never carries it. The
+// prompt also rides the first turn wherever the launch cannot show that the
+// conversation's recorded system prompt holds it: a resume of a conversation
+// begun without the record, and every worker resume of one, wake_mode=fresh
+// included. A reconciler fresh start's first message and a wake of a recorded
+// conversation are the opener, and a worker resume of a recorded
+// conversation, which is a caller's, types nothing.
+func TestStartupPromptContractSystemPromptRidesEveryLaunch(t *testing.T) {
+	prevProbe := staleResumeKeyProbe
+	staleResumeKeyProbe = func([]string, string, string, string) (present, probeable bool) { return true, true }
+	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
+
+	city := newContractCity(t, contractPromptBody)
+	beacon := runtime.FormatBeaconAt("test-city", "worker", false, time.Time{})
+	reconciler := func(t *testing.T, c contractCity, mode launchMode, prompt string) runtime.Config {
+		t.Helper()
+		return reconcilerLaunchOf(t, TemplateParams{
+			TemplateName: "worker", SessionName: "worker", Command: "claude",
+			Prompt: beacon + "\n\n" + prompt, Beacon: beacon, ResolvedProvider: c.resolved,
+		}, mode)
+	}
+	builders := []launchBuilder{{name: "reconciler", build: reconciler}, launchBuilders[1], launchBuilders[2]}
+	modes := []struct {
+		mode launchMode
+		// opener says the reconciler's first turn is the opener alone, and
+		// workerNothing that the worker resolvers type nothing; otherwise the
+		// launch replays the prompt.
+		opener, workerNothing bool
+	}{
+		{mode: launchModes[0], opener: true},
+		{mode: launchModes[1]},
+		{mode: launchModes[2], opener: true},
+		{mode: launchMode{name: "resume of a system-prompt conversation", startedHash: "cfg", sessionKey: "warm", systemPromptKey: "warm"}, opener: true, workerNothing: true},
+	}
+	for _, builder := range builders {
+		for _, m := range modes {
+			if builder.name != "reconciler" && m.mode.startedHash == "" {
+				// The worker resolvers resume; a first start is the reconciler's.
+				continue
+			}
+			wantOpener, wantNothing := m.opener, false
+			if builder.name != "reconciler" {
+				wantOpener, wantNothing = false, m.workerNothing
+			}
+			t.Run(builder.name+"/"+m.mode.name, func(t *testing.T) {
+				cfg := builder.build(t, city, m.mode, contractPromptBody)
+				if !strings.Contains(cfg.SystemPrompt, contractPromptBody) || cfg.SystemPromptFileFlag != "--append-system-prompt-file" {
+					t.Fatalf("system prompt = %q via %q, want the prompt via Claude's flag", abbreviate(cfg.SystemPrompt), cfg.SystemPromptFileFlag)
+				}
+				if cfg.Env[startupPromptDeliveredEnv] != "1" {
+					t.Errorf("%s = %q, want 1 so the hook never carries the prompt", startupPromptDeliveredEnv, cfg.Env[startupPromptDeliveredEnv])
+				}
+				turn := cfg.Nudge
+				if cfg.PromptSuffix != "" {
+					turn = shellquote.Split(cfg.PromptSuffix)[0]
+				}
+				if wantNothing {
+					if turn != "" {
+						t.Errorf("first turn = %q, want nothing typed", abbreviate(turn))
+					}
+					return
+				}
+				if got := strings.Contains(turn, contractPromptBody); got == wantOpener {
+					t.Errorf("first turn carries the prompt = %v, want %v (turn %q)", got, !wantOpener, abbreviate(turn))
+				}
+				if wantOpener && !strings.HasSuffix(turn, startupOpenerInstruction) {
+					t.Errorf("first turn = %q, want the opener ending in the default instruction", abbreviate(turn))
+				}
+			})
+		}
+	}
+}
+
+// TestStartupPromptContractSystemPromptIsTheSameAtEveryStart pins that a
+// launch's system prompt carries no start time. Two fresh starts of the
+// contract city's worker, resolved a minute apart, pass byte-identical system
+// prompts with no beacon in them, while each start's first message still
+// opens with its own beacon line. A resume of a conversation that began with
+// the prompt in its system prompt passes the system prompt the fresh start
+// passed.
+func TestStartupPromptContractSystemPromptIsTheSameAtEveryStart(t *testing.T) {
+	prevProbe := staleResumeKeyProbe
+	staleResumeKeyProbe = func([]string, string, string, string) (present, probeable bool) { return true, true }
+	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
+	t.Setenv("GC_SESSION", "")
+
+	city := newContractCity(t, contractPromptBody)
+	agent := &city.cfg.Agents[0]
+	resolveAt := func(at time.Time) TemplateParams {
+		t.Helper()
+		bp := &agentBuildParams{
+			fs:         fsys.OSFS{},
+			cityName:   city.cfg.Workspace.Name,
+			cityPath:   city.path,
+			city:       city.cfg,
+			workspace:  &city.cfg.Workspace,
+			providers:  city.cfg.Providers,
+			lookPath:   func(name string) (string, error) { return name, nil },
+			beaconTime: at,
+			beadNames:  make(map[string]string),
+			stderr:     io.Discard,
+		}
+		tp, err := resolveTemplate(bp, agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate: %v", err)
+		}
+		if !strings.HasPrefix(tp.Prompt, tp.Beacon+"\n\n") || !strings.Contains(tp.Prompt, contractPromptBody) {
+			t.Fatalf("test setup: startup prompt = %q, want the beacon %q, a blank line and the rendered prompt", abbreviate(tp.Prompt), tp.Beacon)
+		}
+		return tp
+	}
+	at := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	starts := []struct {
+		tp  TemplateParams
+		cfg runtime.Config
+	}{{tp: resolveAt(at)}, {tp: resolveAt(at.Add(time.Minute))}}
+	if starts[0].tp.Beacon == starts[1].tp.Beacon {
+		t.Fatalf("test setup: both starts render the beacon %q, want two start times", starts[0].tp.Beacon)
+	}
+	firstTurn := func(cfg runtime.Config) string {
+		if cfg.PromptSuffix != "" {
+			return shellquote.Split(cfg.PromptSuffix)[0]
+		}
+		return cfg.Nudge
+	}
+	for i := range starts {
+		s := &starts[i]
+		s.cfg = reconcilerLaunchOf(t, s.tp, launchModes[0])
+		if !strings.Contains(s.cfg.SystemPrompt, contractPromptBody) || s.cfg.SystemPromptFileFlag != "--append-system-prompt-file" {
+			t.Fatalf("start at %q: system prompt = %q via %q, want the prompt via Claude's flag", s.tp.Beacon, abbreviate(s.cfg.SystemPrompt), s.cfg.SystemPromptFileFlag)
+		}
+		if strings.Contains(s.cfg.SystemPrompt, s.tp.Beacon) {
+			t.Errorf("start at %q: system prompt = %q, want no beacon in it", s.tp.Beacon, abbreviate(s.cfg.SystemPrompt))
+		}
+		if turn := firstTurn(s.cfg); !strings.HasPrefix(turn, s.tp.Beacon+"\n\n") {
+			t.Errorf("start at %q: first message = %q, want the opener, opening with this start's beacon", s.tp.Beacon, abbreviate(turn))
+		}
+	}
+	if starts[0].cfg.SystemPrompt != starts[1].cfg.SystemPrompt {
+		t.Errorf("two starts of one template pass different system prompts:\n%q\n%q", abbreviate(starts[0].cfg.SystemPrompt), abbreviate(starts[1].cfg.SystemPrompt))
+	}
+
+	later := starts[1]
+	resume := reconcilerLaunchOf(t, later.tp, launchMode{name: "resume of a system-prompt conversation", startedHash: "cfg", sessionKey: "warm", systemPromptKey: "warm"})
+	if resume.SystemPrompt != later.cfg.SystemPrompt || resume.SystemPromptFileFlag != "--append-system-prompt-file" {
+		t.Errorf("resume system prompt = %q via %q, want the fresh start's %q", abbreviate(resume.SystemPrompt), resume.SystemPromptFileFlag, abbreviate(later.cfg.SystemPrompt))
+	}
+	if turn := firstTurn(resume); !strings.HasPrefix(turn, later.tp.Beacon+"\n\n") || strings.Contains(turn, contractPromptBody) {
+		t.Errorf("resume first message = %q, want the opener alone, opening with the beacon", abbreviate(turn))
+	}
+}
+
+// TestStartupPromptContractWorkerResumeFollowsTheSessionRuntime pins that the
+// CLI and API worker resumes read the runtime the session runs on as its
+// session provider is built: GC_SESSION over city.toml's [session] provider.
+// On k8s a resume replays the prompt, even into a conversation the record
+// names, because no file rides; subprocess, which cannot carry a nudge, gets no
+// delivery; tmux over a city.toml runtime passes the file and, the resume
+// being a caller's, types nothing.
+func TestStartupPromptContractWorkerResumeFollowsTheSessionRuntime(t *testing.T) {
+	recorded := launchMode{name: "resume of a system-prompt conversation", startedHash: "cfg", sessionKey: "warm", systemPromptKey: "warm"}
+	for _, tc := range []struct {
+		name, city, gcSession string
+		// wantFile says the launch passes the system prompt file, and wantNone
+		// that it delivers nothing; otherwise it replays the prompt.
+		wantFile, wantNone bool
+	}{
+		{name: "k8s that GC_SESSION names over none in city.toml", gcSession: "k8s"},
+		{name: "subprocess that GC_SESSION names over none in city.toml", gcSession: "subprocess", wantNone: true},
+		{name: "tmux that GC_SESSION names over city.toml's k8s", city: "k8s", gcSession: "tmux", wantFile: true},
+	} {
+		for _, builder := range launchBuilders[1:] {
+			t.Run(builder.name+"/"+tc.name, func(t *testing.T) {
+				t.Setenv("GC_SESSION", tc.gcSession)
+				city := newContractCity(t, contractPromptBody)
+				city.cfg.Session.Provider = tc.city
+				cfg := builder.build(t, city, recorded, contractPromptBody)
+				marked := cfg.Env[startupPromptDeliveredEnv] == "1"
+				switch {
+				case tc.wantFile:
+					if !strings.Contains(cfg.SystemPrompt, contractPromptBody) || cfg.SystemPromptFileFlag != "--append-system-prompt-file" {
+						t.Fatalf("system prompt = %q via %q, want the prompt via Claude's flag", abbreviate(cfg.SystemPrompt), cfg.SystemPromptFileFlag)
+					}
+					if cfg.Nudge != "" || !marked {
+						t.Fatalf("nudge = %q, marked %v; want nothing typed, marked delivered", abbreviate(cfg.Nudge), marked)
+					}
+				case tc.wantNone:
+					if cfg.SystemPrompt != "" || cfg.SystemPromptFileFlag != "" || strings.Contains(cfg.Nudge, contractPromptBody) || marked {
+						t.Fatalf("launch = system prompt %q via %q, nudge %q, marked %v; want no delivery", abbreviate(cfg.SystemPrompt), cfg.SystemPromptFileFlag, abbreviate(cfg.Nudge), marked)
+					}
+				default:
+					if cfg.SystemPrompt != "" || cfg.SystemPromptFileFlag != "" {
+						t.Fatalf("system prompt = %q via %q, want none", abbreviate(cfg.SystemPrompt), cfg.SystemPromptFileFlag)
+					}
+					if !strings.Contains(cfg.Nudge, contractPromptBody) || !marked {
+						t.Fatalf("nudge = %q, marked %v; want the prompt replayed, marked delivered", abbreviate(cfg.Nudge), marked)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestStartupPromptContractEmptyPromptDeliversNothing pins the reconciler's
+// launch of an empty prompt: no payload, no marker, and the hook stays free to
+// carry whatever it carries today.
 func TestStartupPromptContractEmptyPromptDeliversNothing(t *testing.T) {
 	city := newContractCity(t, "")
+	for _, mode := range launchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			cfg := reconcilerLaunch(t, city, mode, "")
+			if cfg.PromptSuffix != "" || cfg.PromptFlag != "" || cfg.Nudge != "" {
+				t.Errorf("empty prompt must deliver no payload, got PromptSuffix=%q PromptFlag=%q Nudge=%q", cfg.PromptSuffix, cfg.PromptFlag, cfg.Nudge)
+			}
+			if v, ok := cfg.Env[startupPromptDeliveredEnv]; ok {
+				t.Errorf("empty prompt must not set %s, got %q", startupPromptDeliveredEnv, v)
+			}
+		})
+	}
+}
+
+// TestStartupPromptContractAgentWithNoTemplateGetsTheBeaconAlone pins the
+// CLI's and the API's launches of an agent with no prompt template. They
+// resolve the session's text as the controller does, which composes the
+// beacon alone for such an agent (composeStartupPrompt), so a caller's resume
+// types the beacon line alone and is marked delivered.
+func TestStartupPromptContractAgentWithNoTemplateGetsTheBeaconAlone(t *testing.T) {
+	city := newContractCity(t, "")
 	for _, builder := range launchBuilders {
+		if builder.name == "reconciler" {
+			continue
+		}
 		for _, mode := range launchModes {
 			t.Run(builder.name+"/"+mode.name, func(t *testing.T) {
 				cfg := builder.build(t, city, mode, "")
-				if cfg.PromptSuffix != "" || cfg.PromptFlag != "" || cfg.Nudge != "" {
-					t.Errorf("empty prompt must deliver no payload, got PromptSuffix=%q PromptFlag=%q Nudge=%q", cfg.PromptSuffix, cfg.PromptFlag, cfg.Nudge)
+				if cfg.PromptSuffix != "" || cfg.PromptFlag != "" || !strings.HasPrefix(cfg.Nudge, "[test-city] worker • ") || strings.Contains(cfg.Nudge, "\n") {
+					t.Errorf("launch sends PromptSuffix=%q PromptFlag=%q Nudge=%q, want the beacon line alone typed", cfg.PromptSuffix, cfg.PromptFlag, cfg.Nudge)
 				}
-				if v, ok := cfg.Env[startupPromptDeliveredEnv]; ok {
-					t.Errorf("empty prompt must not set %s, got %q", startupPromptDeliveredEnv, v)
+				if got := cfg.Env[startupPromptDeliveredEnv]; got != "1" {
+					t.Errorf("%s = %q, want 1", startupPromptDeliveredEnv, got)
 				}
 			})
 		}
@@ -273,9 +548,9 @@ func TestStartupPromptContractEveryLaunchableStateGetsThePrompt(t *testing.T) {
 			info.Closed = tc.closed
 			hints := runtime.Config{WorkDir: city.path, Env: map[string]string{"KEEP": "me"}}
 
-			got, err := cs.ApplyStartupPrompt(info, city.resolved, "", hints)
+			got, err := cs.PlanSessionLaunch(context.Background(), info, session.PersistedResponse{}, hints)
 			if err != nil {
-				t.Fatalf("ApplyStartupPrompt: %v", err)
+				t.Fatalf("PlanSessionLaunch: %v", err)
 			}
 			sent := strings.Contains(got.Nudge, contractPromptBody)
 			if sent != tc.wantSent {
@@ -299,17 +574,19 @@ func TestStartupPromptContractRuntimeThatCannotCarryANudgeIsLeftAlone(t *testing
 	cs := city.controllerState()
 	hints := runtime.Config{WorkDir: city.path, Env: map[string]string{"KEEP": "me"}}
 
-	got, err := cs.ApplyStartupPrompt(city.sessionInfo(launchModes[1]), city.resolved, "", hints)
+	got, err := cs.PlanSessionLaunch(context.Background(), city.sessionInfo(launchModes[1]), session.PersistedResponse{}, hints)
 	if err != nil {
-		t.Fatalf("ApplyStartupPrompt: %v", err)
+		t.Fatalf("PlanSessionLaunch: %v", err)
 	}
 	if got.Nudge != "" || got.PromptSuffix != "" || got.Env[startupPromptDeliveredEnv] != "" {
 		t.Errorf("a runtime that cannot carry a nudge must be left alone, got Nudge=%q PromptSuffix=%q Env=%v", abbreviate(got.Nudge), abbreviate(got.PromptSuffix), got.Env)
 	}
 
-	got, err = cs.ApplyStartupPrompt(city.sessionInfo(launchModes[1]), city.resolved, config.SessionTransportACP, hints)
+	acp := city.sessionInfo(launchModes[1])
+	acp.Transport = config.SessionTransportACP
+	got, err = cs.PlanSessionLaunch(context.Background(), acp, session.PersistedResponse{}, hints)
 	if err != nil {
-		t.Fatalf("ApplyStartupPrompt (acp): %v", err)
+		t.Fatalf("PlanSessionLaunch (acp): %v", err)
 	}
 	if !strings.Contains(got.Nudge, contractPromptBody) || got.Env[startupPromptDeliveredEnv] != "1" {
 		t.Errorf("an ACP launch carries the prompt through its protocol, got Nudge=%q Env=%v", abbreviate(got.Nudge), got.Env)
@@ -317,10 +594,10 @@ func TestStartupPromptContractRuntimeThatCannotCarryANudgeIsLeftAlone(t *testing
 }
 
 // TestStartupPromptContractRendersSessionIdentityNotCallerEnvironment pins that
-// the prompt is rendered for the session being launched. A CLI or API resolver
-// runs in an operator's shell or the controller, whose GC_* variables name some
-// other agent: gc prime reads them because it runs inside the session, a worker
-// resolver must not. Like gc prime, the session's alias wins over its agent name.
+// the prompt is rendered for the session being launched, as the controller's
+// resolution of its row renders it. A CLI or API launch runs in an operator's
+// shell or the controller, whose GC_* variables name some other agent: gc
+// prime reads them because it runs inside the session, a launch must not.
 func TestStartupPromptContractRendersSessionIdentityNotCallerEnvironment(t *testing.T) {
 	t.Setenv("GC_ALIAS", "ambient/alias")
 	t.Setenv("GC_AGENT", "ambient/agent")
@@ -329,24 +606,27 @@ func TestStartupPromptContractRendersSessionIdentityNotCallerEnvironment(t *test
 	city := newContractCity(t, "agent={{.AgentName}} dir={{.WorkDir}}")
 
 	for _, tc := range []struct {
-		name      string
-		alias     string
-		wantAgent string
+		name  string
+		alias string
 	}{
-		{name: "agent name", wantAgent: "test-city/worker-7"},
-		{name: "alias wins over agent name", alias: "test-city/lead", wantAgent: "test-city/lead"},
+		{name: "agent name"},
+		{name: "with an alias", alias: "test-city/lead"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := city.sessionInfo(launchModes[1])
 			info.AgentName = "test-city/worker-7"
 			info.Alias = tc.alias
-
-			got, err := city.controllerState().ApplyStartupPrompt(info, city.resolved, "", runtime.Config{WorkDir: city.path})
-			if err != nil {
-				t.Fatalf("ApplyStartupPrompt: %v", err)
+			ctl := launchResolverFor(city.path, city.cfg)(info, time.Now())
+			if ctl.Err != nil {
+				t.Fatalf("resolving the session: %v", ctl.Err)
 			}
-			if want := "agent=" + tc.wantAgent + " dir=" + city.path; !strings.Contains(got.Nudge, want) {
-				t.Errorf("nudge = %q, want it to contain %q", abbreviate(got.Nudge), want)
+
+			got, err := city.controllerState().PlanSessionLaunch(context.Background(), info, session.PersistedResponse{}, runtime.Config{WorkDir: city.path})
+			if err != nil {
+				t.Fatalf("PlanSessionLaunch: %v", err)
+			}
+			if want := strings.TrimPrefix(ctl.TP.Prompt, ctl.TP.Beacon+"\n\n"); !strings.Contains(want, "dir="+city.path) || !strings.Contains(got.Nudge, want) {
+				t.Errorf("nudge = %q, want it to contain the controller's rendering %q", abbreviate(got.Nudge), want)
 			}
 			if strings.Contains(got.Nudge, "ambient") {
 				t.Errorf("the prompt leaked the caller's environment: %q", abbreviate(got.Nudge))
@@ -391,12 +671,12 @@ func TestStartupPromptContractClientProviderChatGetsNoPersona(t *testing.T) {
 				if resolved == nil {
 					t.Fatal("resolvedWorkerRuntimeWithConfig() = nil")
 				}
-				return resolved.Hints
+				return callerResume(t, city.path, city.cfg, info, resolved.Hints)
 			}},
 			{name: "API worker resume", build: func(t *testing.T) runtime.Config {
-				got, err := city.controllerState().ApplyStartupPrompt(info, city.resolved, "", runtime.Config{WorkDir: city.path, Env: map[string]string{"KEEP": "me"}})
+				got, err := city.controllerState().PlanSessionLaunch(context.Background(), info, session.PersistedResponse{}, runtime.Config{WorkDir: city.path, Env: map[string]string{"KEEP": "me"}})
 				if err != nil {
-					t.Fatalf("ApplyStartupPrompt: %v", err)
+					t.Fatalf("PlanSessionLaunch: %v", err)
 				}
 				return got
 			}},
@@ -434,22 +714,13 @@ func TestStartupPromptContractImplicitWorkerResumeGetsSelectedWorkerPrompt(t *te
 			if agent == nil || !agent.Implicit || agent.PromptTemplate != "" {
 				t.Fatalf("implicit claude agent = %+v, want an implicit agent that carries no prompt_template", agent)
 			}
-			resolved, err := config.ResolveProvider(agent, &cfg.Workspace, cfg.Providers, func(name string) (string, error) { return name, nil })
-			if err != nil {
-				t.Fatalf("ResolveProvider: %v", err)
-			}
 			resume := func(info session.Info) runtime.Config {
 				t.Helper()
 				info.Template = "claude"
 				info.WorkDir = bp.cityPath
 				info.SessionKey = "warm"
 				info.StartedConfigHash = "cfg"
-				hints, err := startupPromptCity{path: bp.cityPath, cfg: cfg, stderr: io.Discard}.
-					applyTo(info, resolved, "", runtime.Config{WorkDir: bp.cityPath, Env: map[string]string{}})
-				if err != nil {
-					t.Fatalf("applyTo: %v", err)
-				}
-				return hints
+				return callerResume(t, bp.cityPath, cfg, info, runtime.Config{WorkDir: bp.cityPath, Env: map[string]string{}})
 			}
 
 			worker := resume(session.Info{ID: "gc-worker", SessionOrigin: "ephemeral", PoolManaged: true, PoolSlot: "1"})
@@ -521,13 +792,13 @@ func TestStartupPromptContractNothingToDeliverLeavesHintsAlone(t *testing.T) {
 	hints := runtime.Config{WorkDir: city.path, Env: map[string]string{"KEEP": "me"}}
 
 	noConfig := &controllerState{cityPath: city.path}
-	if got, err := noConfig.ApplyStartupPrompt(city.sessionInfo(launchModes[1]), city.resolved, "", hints); err != nil || got.Nudge != "" || got.Env[startupPromptDeliveredEnv] != "" {
+	if got, err := noConfig.PlanSessionLaunch(context.Background(), city.sessionInfo(launchModes[1]), session.PersistedResponse{}, hints); err != nil || got.Nudge != "" || got.Env[startupPromptDeliveredEnv] != "" {
 		t.Errorf("no config: got Nudge=%q Env=%v err=%v, want hints unchanged", abbreviate(got.Nudge), got.Env, err)
 	}
 
 	info := city.sessionInfo(launchModes[1])
 	info.Template = "not-a-configured-agent"
-	if got, err := city.controllerState().ApplyStartupPrompt(info, city.resolved, "", hints); err != nil || got.Nudge != "" || got.Env[startupPromptDeliveredEnv] != "" {
+	if got, err := city.controllerState().PlanSessionLaunch(context.Background(), info, session.PersistedResponse{}, hints); err != nil || got.Nudge != "" || got.Env[startupPromptDeliveredEnv] != "" {
 		t.Errorf("unknown template: got Nudge=%q Env=%v err=%v, want hints unchanged", abbreviate(got.Nudge), got.Env, err)
 	}
 }
@@ -541,15 +812,15 @@ func TestStartupPromptContractWorkerResumeLeavesCallerEnvUntouched(t *testing.T)
 	shared := map[string]string{"KEEP": "me"}
 	hints := runtime.Config{WorkDir: city.path, Env: shared}
 
-	got, err := cs.ApplyStartupPrompt(city.sessionInfo(launchModes[1]), city.resolved, "", hints)
+	got, err := cs.PlanSessionLaunch(context.Background(), city.sessionInfo(launchModes[1]), session.PersistedResponse{}, hints)
 	if err != nil {
-		t.Fatalf("ApplyStartupPrompt: %v", err)
+		t.Fatalf("PlanSessionLaunch: %v", err)
 	}
 	if got.Env[startupPromptDeliveredEnv] != "1" {
 		t.Fatalf("returned hints must carry the marker, got %v", got.Env)
 	}
 	if _, leaked := shared[startupPromptDeliveredEnv]; leaked {
-		t.Errorf("ApplyStartupPrompt mutated the caller's env map: %v", shared)
+		t.Errorf("PlanSessionLaunch mutated the caller's env map: %v", shared)
 	}
 }
 

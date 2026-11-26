@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/agent"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -214,6 +215,41 @@ func TestReconcileSessionBeads_LaunchDriftRelaunchRecordsItsLaunchWorkDir(t *tes
 	}
 	if got := b.Metadata[sessionpkg.LaunchTaskWorkDirMetadataKey]; got != "" {
 		t.Fatalf("launch_task_work_dir after the relaunch = %q, want cleared: the agent now runs in its own work dir", got)
+	}
+}
+
+// TestReconcileSessionBeads_LaunchDriftRelaunchWritesTheSystemPromptRecord pins
+// that a launch-only drift relaunch writes the system prompt record with its
+// baseline, as a start commit does. A relaunch that resumes the recorded
+// conversation with the system prompt file leaves the record, and one that
+// passes no file clears it, since a compaction in that life would leave the
+// conversation's recorded system prompt without the prompt.
+func TestReconcileSessionBeads_LaunchDriftRelaunchWritesTheSystemPromptRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag, want string
+	}{
+		{name: "with the system prompt file", flag: "--append-system-prompt-file", want: "warm-conversation"},
+		{name: "without the system prompt file", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newReconcilerTestEnv(t)
+			rp := forkClaude()
+			rp.SystemPromptFileFlag = tc.flag
+			_, session := seedLaunchDriftResumeSession(t, env, rp, map[string]string{sessionpkg.SystemPromptSessionKeyMetadataKey: "warm-conversation"})
+
+			env.reconcile([]beads.Bead{session})
+
+			if got := env.sp.CountCalls("Relaunch", "worker"); got != 1 {
+				t.Fatalf("Relaunch calls = %d, want 1 (launch-only drift must relaunch); stderr=%s", got, env.stderr.String())
+			}
+			b, err := env.store.Get(session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := b.Metadata[sessionpkg.SystemPromptSessionKeyMetadataKey]; got != tc.want {
+				t.Fatalf("system prompt record after the relaunch = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -440,5 +476,71 @@ func TestLaunchDriftRelaunchKeepsTheRecordedPermissions(t *testing.T) {
 				t.Errorf("the session records %q, want %q", b.Metadata[sessionpkg.WorkPermissionsMetadataKey], record)
 			}
 		})
+	}
+}
+
+// TestReconcileSessionBeads_LegacyStartOnACallersWakeTypesTheOpener pins that
+// the legacy reconciler's start carries no caller-wake verdict
+// (startCandidate.callerWake), so the legacy reconciler keeps main's
+// behavior: its resume of a conversation whose prompt rides the system prompt
+// types the opening text when the wake rests on a caller alone (a pin) and a
+// live read finds no work waiting, the case in which v2's start types nothing
+// (startRestsOnCaller).
+func TestReconcileSessionBeads_LegacyStartOnACallersWakeTypesTheOpener(t *testing.T) {
+	stubTranscript(t, true)
+	env := newReconcilerTestEnv(t)
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	// The legacy reconciler installs no live work read, and a start with
+	// none counts work as waiting (workWaitsFor). Answering "no work" here
+	// leaves the start's caller-wake verdict as the one thing that decides.
+	var workReads int
+	env.startOptions = append(env.startOptions, func(opts *startExecutionOptions) {
+		opts.dispatchOptionSources.openWork = func(sessionpkg.Info) (bool, error) {
+			workReads++
+			return false, nil
+		}
+	})
+	beacon := runtime.FormatBeaconAt("test-city", "worker", false, env.clk.Now())
+	rp := forkClaude()
+	rp.SystemPromptFileFlag = "--append-system-prompt-file"
+	const nudge = "Claim your assigned work."
+	tp := TemplateParams{
+		Command:          "claude",
+		SessionName:      "worker",
+		TemplateName:     "worker",
+		InstanceName:     "worker",
+		Alias:            "worker",
+		Prompt:           beacon + "\n\nROLE",
+		Beacon:           beacon,
+		ResolvedProvider: rp,
+		Hints:            agent.StartupHints{Nudge: nudge},
+	}
+	env.desiredState["worker"] = tp
+	session := env.createSessionBead("worker", "worker")
+	env.setSessionMetadata(&session, map[string]string{
+		"session_key": "warm-conversation",
+		sessionpkg.SystemPromptSessionKeyMetadataKey: "warm-conversation",
+		"pin_awake": "true",
+	})
+	agentCfg := sessionCoreConfigForHashInfo(tp, env.sessionInfo(session.ID))
+	env.setSessionMetadata(&session, map[string]string{"started_config_hash": runtime.CoreFingerprint(agentCfg)})
+
+	env.reconcileWithPoolDesired([]beads.Bead{session}, map[string]int{})
+
+	if got := env.sp.CountCalls("Start", "worker"); got != 1 {
+		t.Fatalf("Start calls = %d, want the pin to wake the session once; stderr=%s", got, env.stderr.String())
+	}
+	cfg := env.sp.LastStartConfig("worker")
+	if cfg == nil {
+		t.Fatal("no Start config recorded")
+	}
+	if !strings.Contains(cfg.Command, "--resume warm-conversation") || cfg.SystemPrompt != "ROLE" {
+		t.Fatalf("test setup: the start launches %q with system prompt %q, want a resume of the recorded conversation passing ROLE", cfg.Command, cfg.SystemPrompt)
+	}
+	if want := startupOpener(beacon, nudge); cfg.Nudge != want || cfg.PromptSuffix != "" {
+		t.Errorf("the start types %q after argv prompt %q, want the opening text %q typed", cfg.Nudge, cfg.PromptSuffix, want)
+	}
+	if workReads != 0 {
+		t.Errorf("the start read the session's work %d times, want none: a start with no caller-wake verdict has no reason to read it", workReads)
 	}
 }

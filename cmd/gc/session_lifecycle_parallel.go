@@ -197,6 +197,13 @@ type startCandidate struct {
 	// (preWakeCommitUnder); the runtime-only start runs under it. Zero for a
 	// start with no session row, which has none.
 	inc sessionpkg.Incarnation
+
+	// callerWake reports that v2's start rests on a caller's wake alone
+	// (startRestsOnCaller), so a resume of a conversation whose prompt rides
+	// the system prompt types nothing unless work waits. A start that does not
+	// set it, every legacy reconciler start included, types the opener.
+	callerWake bool
+
 	// reuseExistingRuntime means preparation found an already-live, attributed
 	// runtime. Its successful warm-reuse commit still records the resolved
 	// configuration and awake state without minting.
@@ -299,6 +306,11 @@ type preparedStart struct {
 	// re-derivation from the template (S19 re-eligibility).
 	promptDelivered bool
 	promptHash      string
+	// systemPromptSessionKey is the session key of the conversation the
+	// launch runs, when the launch passes the rendered prompt as the system
+	// prompt, else "". The start commit's record reads it
+	// (startSystemPromptSessionKey).
+	systemPromptSessionKey string
 	// capacityTicket is the endpoint capacity admission for this attempt,
 	// nil when the endpoint is unguarded. Every path that holds one resolves
 	// it exactly once (resolveStartCapacity / abandonCapacityTicket).
@@ -1484,7 +1496,7 @@ func buildPreparedStartWithTranscript(
 		candidate.tp = tp
 	}
 	tp := candidate.tp
-	agentCfg, delivery, err := templateParamsToConfigWithDelivery(tp)
+	agentCfg, delivery, err := templateParamsToLaunchConfig(tp, launchStartupPromptSource(tp, candidate.info))
 	if err != nil {
 		return nil, candidate.info, err
 	}
@@ -1579,6 +1591,23 @@ func buildPreparedStartWithTranscript(
 	// those already-rendered strings so scaffold staging lands next to the
 	// session it actually launches into, not the directory templating assumed.
 	agentCfg.PreStart = retargetPreStartWorkDir(agentCfg.PreStart, preOverrideWorkDir, agentCfg.WorkDir)
+	// The nudge was rendered for the pre-override directory too. A nudge that
+	// names {{.WorkDir}} renders again for the directory the session launches
+	// in, and the startup prompt is planned again with it; the resume plan
+	// below reads it from tp.
+	nudge, err := tp.nudgeIn(agentCfg.WorkDir)
+	if err != nil {
+		return nil, candidate.info, fmt.Errorf("agent %q: expand nudge %q: %w", tp.DisplayName(), tp.NudgeTemplate, err)
+	}
+	if nudge != tp.Hints.Nudge {
+		tp.Hints.Nudge = nudge
+		plan, planErr := planStartupPrompt(launchStartupPromptSource(tp, candidate.info), startupPromptFreshLaunch)
+		if planErr != nil {
+			return nil, candidate.info, planErr
+		}
+		plan.applyTo(&agentCfg)
+		delivery = plan.Delivery
+	}
 	// Pre-flight stale-resume guard: if the bead carries a session_key whose
 	// keyed transcript is no longer on disk (provider session retention
 	// disabled, manual cleanup, worktree rebuild), a resume would hard-fail
@@ -1706,7 +1735,15 @@ func buildPreparedStartWithTranscript(
 	// make the stored hash never match the re-derivation and re-prime forever.
 	promptHash := sessionpkg.PromptHash(tp.Prompt)
 	if !firstStart && !forceFresh && hasResumeKey {
-		resumeStartupPromptPlan(tp.Prompt, tp.Hints.Nudge).applyTo(&agentCfg)
+		src := launchStartupPromptSource(tp, candidate.info)
+		src.CallerWake = candidate.callerWake && !workWaitsFor(dispatchSources.openWork, candidate.info)
+		src.resumePlan().applyTo(&agentCfg)
+	}
+	// A launch that passes the rendered prompt as the system prompt names its
+	// conversation for the start commit's record (startSystemPromptSessionKey).
+	systemPromptSessionKey := ""
+	if agentCfg.SystemPrompt != "" {
+		systemPromptSessionKey = strings.TrimSpace(candidate.info.SessionKey)
 	}
 	// Initial message: append to prompt on first start only, reusing the
 	// overrides parsed once by parseSessionTemplateOverridesForLaunch above.
@@ -1779,6 +1816,7 @@ func buildPreparedStartWithTranscript(
 		launchHash:             launchHash,
 		prePolicyLaunchHash:    prePolicyLaunchHash,
 		promptDelivered:        promptDelivered,
+		systemPromptSessionKey: systemPromptSessionKey,
 		promptHash:             promptHash,
 		transcriptRoots:        transcriptRoots,
 		conversationReset:      conversationReset,
@@ -4230,6 +4268,43 @@ func commitStartResultTraced(
 	return startCommitSucceeded
 }
 
+// launchStartupPromptSource is the startup prompt source of a launch of the
+// session described by info from tp: a session forked off a parent
+// conversation keeps its prompt in its first turn, and a resume carries
+// whether its conversation began with the prompt in its system prompt.
+func launchStartupPromptSource(tp TemplateParams, info sessionpkg.Info) startupPromptSource {
+	src := tp.startupPromptSource()
+	src.Fork = strings.TrimSpace(info.BrainParentSID) != ""
+	src.ConversationHasSystemPrompt = info.SystemPromptCarriesPrompt()
+	return src
+}
+
+// workWaitsFor reports whether work waits for the session described by info,
+// read live through probe at the start, so a caller's wake that a routing
+// raced still types the opener. A read that fails, or no probe, cannot rule
+// work out and reads as work.
+func workWaitsFor(probe openWorkProbe, info sessionpkg.Info) bool {
+	if probe == nil {
+		return true
+	}
+	has, err := probe(info)
+	return err != nil || has
+}
+
+// startSystemPromptSessionKey is what a successful start or warm relaunch of
+// prepared writes to session.SystemPromptSessionKeyMetadataKey, nil when the
+// record stands (sessionpkg.SystemPromptSessionKeyAfterStart): prepared names
+// the conversation its launch passed the rendered prompt to, and whether the
+// launch began that conversation or resumed it. A commit that reuses a live
+// runtime (reuseExistingRuntime) launched nothing and passed no file, so the
+// record the running launch wrote stands.
+func startSystemPromptSessionKey(prepared *preparedStart, info sessionpkg.Info) *string {
+	if prepared.candidate.reuseExistingRuntime {
+		return nil
+	}
+	return sessionpkg.SystemPromptSessionKeyAfterStart(info, !prepared.resumed, prepared.systemPromptSessionKey)
+}
+
 // startCommitPatch is a successful start's commit patch for prepared on
 // info at now: the hashes, the task work_dir the session launched in when
 // info does not record it yet, and the transition of creating/asleep/drained
@@ -4275,6 +4350,8 @@ func startCommitPatch(prepared *preparedStart, info sessionpkg.Info, now time.Ti
 		PromptHash:          promptHash,
 		RuntimeBinding:      prepared.runtimeBinding,
 		LaunchTaskWorkDir:   sessionpkg.LaunchTaskWorkDirPatch(info, prepared.launchTaskWorkDir),
+		// Which conversation's system prompt carries the rendered prompt.
+		SystemPromptSessionKey: startSystemPromptSessionKey(prepared, info),
 	})
 	if prepared.candidate.reuseExistingRuntime {
 		// This warm reuse skipped PreWake, so the success commit consumes the
@@ -4824,6 +4901,9 @@ func recoverRunningPendingCreate(
 		// The runtime is already live: record the thread it hosts the
 		// session in, as every confirmed start does.
 		RuntimeBinding: startedRuntimeBinding(context.Background(), cityPath, sp, prepared.candidate.name()),
+		// The rebuilt prepared start re-derives the launch the original made,
+		// so this is the record that start's own commit would have written.
+		SystemPromptSessionKey: startSystemPromptSessionKey(prepared, info),
 	})
 	applied, err := sessionFrontDoor(store).CommitStartedIfCurrentUnder(context.Background(), prepared.candidate.info, metadata, lease, sessionpkg.StartCommitRefusingHolds())
 	if errors.Is(err, sessionpkg.ErrStartCommitHeld) {
