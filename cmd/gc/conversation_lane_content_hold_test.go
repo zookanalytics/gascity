@@ -289,14 +289,14 @@ func TestPoolClaimBackstopDoesNotDrainAHeldSlot(t *testing.T) {
 	open := []beads.Bead{{ID: "work-a", Status: "open"}}
 	drains := &drainRecorder{}
 	var out bytes.Buffer
-	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, open, nil, now, liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, open, nil, now, liveClaimDrain(store, drains.request), &out)
 	if got := mustGetTestBead(t, store, s.ID); len(drains.ids) != 0 || sp.CountCalls("Nudge", "session-a") != 0 || got.Metadata[idleClaimNudgeStalledKey] != "" {
 		t.Fatalf("held slot: drains %v, %d nudges, latch %q; want none", drains.ids, sp.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeStalledKey])
 	}
 	if err := store.SetMetadata(s.ID, session.ContentHoldKey, ""); err != nil {
 		t.Fatal(err)
 	}
-	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, open, nil, now, liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, open, nil, now, liveClaimDrain(store, drains.request), &out)
 	if len(drains.ids) != 1 || drains.ids[0] != s.ID {
 		t.Fatalf("drains after the clear = %v, want the slot drained once", drains.ids)
 	}

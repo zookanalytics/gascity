@@ -673,6 +673,7 @@ func TestNudgeStalledPoolContinuations_BindingRigRootedCandidateIsNudged(t *test
 	nudgeStalledPoolContinuations(
 		sp,
 		continuationNudgeCfg(),
+		"",
 		&continuationMetadataCountingStore{Store: backing},
 		[]beads.Bead{session},
 		candidates,
@@ -824,7 +825,7 @@ func TestNudgeStalledPoolContinuations_ObserveNudgePersistBackoffAndCap(t *testi
 	candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)}
 	var out bytes.Buffer
 
-	nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
 	if got := sp.CountCalls("Nudge", sessionName); got != 0 {
 		t.Fatalf("first tick Nudge calls = %d, want 0 inside grace", got)
 	}
@@ -834,7 +835,7 @@ func TestNudgeStalledPoolContinuations_ObserveNudgePersistBackoffAndCap(t *testi
 
 	session = mustGetTestBead(t, backing, session.ID)
 	clk.Advance(idleClaimNudgeGrace + time.Second)
-	nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
 	if got := sp.CountCalls("Nudge", sessionName); got != 1 {
 		t.Fatalf("post-grace Nudge calls = %d, want 1", got)
 	}
@@ -843,7 +844,7 @@ func TestNudgeStalledPoolContinuations_ObserveNudgePersistBackoffAndCap(t *testi
 	// controller restart. The attempt remains inside backoff and must not replay.
 	session = mustGetTestBead(t, backing, session.ID)
 	clk.Advance(time.Minute)
-	nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
 	if got := sp.CountCalls("Nudge", sessionName); got != 1 {
 		t.Fatalf("restart-inside-backoff Nudge calls = %d, want 1", got)
 	}
@@ -851,7 +852,7 @@ func TestNudgeStalledPoolContinuations_ObserveNudgePersistBackoffAndCap(t *testi
 	for want := 2; want <= idleClaimNudgeMaxAttempts; want++ {
 		session = mustGetTestBead(t, backing, session.ID)
 		clk.Advance(idleClaimNudgeBackoff + time.Second)
-		nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
+		nudgeStalledPoolContinuations(sp, cfg, "", store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
 		if got := sp.CountCalls("Nudge", sessionName); got != want {
 			t.Fatalf("attempt %d Nudge calls = %d, want %d", want, got, want)
 		}
@@ -860,7 +861,7 @@ func TestNudgeStalledPoolContinuations_ObserveNudgePersistBackoffAndCap(t *testi
 	session = mustGetTestBead(t, backing, session.ID)
 	writesAtCap := store.metadataWrites
 	clk.Advance(time.Hour)
-	nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
 	if got := sp.CountCalls("Nudge", sessionName); got != idleClaimNudgeMaxAttempts {
 		t.Fatalf("past-cap Nudge calls = %d, want %d", got, idleClaimNudgeMaxAttempts)
 	}
@@ -884,6 +885,7 @@ func TestNudgeStalledPoolContinuations_WriteAheadFailurePreventsDelivery(t *test
 	nudgeStalledPoolContinuations(
 		sp,
 		continuationNudgeCfg(),
+		"",
 		store,
 		[]beads.Bead{session},
 		[]ContinuationClaimCandidate{candidate},
@@ -930,6 +932,7 @@ func TestNudgeStalledPoolContinuations_ReservesBeforeSuccessfulDelivery(t *testi
 	nudgeStalledPoolContinuations(
 		sp,
 		continuationNudgeCfg(),
+		"",
 		store,
 		[]beads.Bead{session},
 		[]ContinuationClaimCandidate{candidate},
@@ -964,6 +967,7 @@ func TestNudgeStalledPoolContinuations_DeliveryFailureConsumesAttempt(t *testing
 	nudgeStalledPoolContinuations(
 		sp,
 		continuationNudgeCfg(),
+		"",
 		store,
 		[]beads.Bead{session},
 		[]ContinuationClaimCandidate{candidate},
@@ -985,6 +989,7 @@ func TestNudgeStalledPoolContinuations_DeliveryFailureConsumesAttempt(t *testing
 	nudgeStalledPoolContinuations(
 		sp,
 		continuationNudgeCfg(),
+		"",
 		store,
 		[]beads.Bead{session},
 		[]ContinuationClaimCandidate{candidate},
@@ -1011,6 +1016,7 @@ func TestNudgeStalledPoolContinuations_PartialSnapshotPreservesMarker(t *testing
 	nudgeStalledPoolContinuations(
 		sp,
 		continuationNudgeCfg(),
+		"",
 		store,
 		[]beads.Bead{session},
 		nil,
@@ -1044,6 +1050,7 @@ func TestNudgeStalledPoolContinuations_AmbiguityPreservesMarker(t *testing.T) {
 		nudgeStalledPoolContinuations(
 			sp,
 			continuationNudgeCfg(),
+			"",
 			store,
 			[]beads.Bead{session},
 			[]ContinuationClaimCandidate{first, second},
@@ -1076,6 +1083,7 @@ func TestNudgeStalledPoolContinuations_AmbiguityPreservesMarker(t *testing.T) {
 		nudgeStalledPoolContinuations(
 			sp,
 			continuationNudgeCfg(),
+			"",
 			store,
 			[]beads.Bead{firstSession, secondSession},
 			[]ContinuationClaimCandidate{candidate},
@@ -1105,6 +1113,7 @@ func TestNudgeStalledPoolContinuations_AmbiguityPreservesMarker(t *testing.T) {
 		nudgeStalledPoolContinuations(
 			sp,
 			continuationNudgeCfg(),
+			"",
 			store,
 			[]beads.Bead{session},
 			[]ContinuationClaimCandidate{candidate},
@@ -1150,6 +1159,7 @@ func TestNudgeStalledPoolContinuations_RevalidatesImmediatelyBeforeDelivery(t *t
 			nudgeStalledPoolContinuations(
 				sp,
 				continuationNudgeCfg(),
+				"",
 				store,
 				[]beads.Bead{session},
 				[]ContinuationClaimCandidate{candidate},
@@ -1183,6 +1193,7 @@ func TestNudgeStalledPoolContinuations_RevalidatesImmediatelyBeforeDelivery(t *t
 		nudgeStalledPoolContinuations(
 			sp,
 			continuationNudgeCfg(),
+			"",
 			store,
 			[]beads.Bead{session},
 			[]ContinuationClaimCandidate{candidate},
@@ -1238,6 +1249,7 @@ func TestNudgeStalledPoolContinuations_RevalidationIgnoresRootSessionStamp(t *te
 			nudgeStalledPoolContinuations(
 				sp,
 				continuationNudgeCfg(),
+				"",
 				&continuationMetadataCountingStore{Store: backing},
 				[]beads.Bead{session},
 				[]ContinuationClaimCandidate{candidate},
@@ -1312,6 +1324,7 @@ func TestNudgeStalledPoolContinuations_RevalidationBypassesPrimedCache(t *testin
 			nudgeStalledPoolContinuations(
 				sp,
 				continuationNudgeCfg(),
+				"",
 				sessionStore,
 				[]beads.Bead{session},
 				[]ContinuationClaimCandidate{candidate},
@@ -1365,6 +1378,7 @@ func TestNudgeStalledPoolContinuations_RevalidationBypassesPrimedCache(t *testin
 		nudgeStalledPoolContinuations(
 			sp,
 			continuationNudgeCfg(),
+			"",
 			sessionStore,
 			[]beads.Bead{session},
 			[]ContinuationClaimCandidate{candidate},
@@ -1396,14 +1410,14 @@ func TestNudgeStalledPoolContinuations_ClaimClearsMarker(t *testing.T) {
 	var out bytes.Buffer
 
 	nudgeStalledPoolContinuations(
-		sp, cfg, store, []beads.Bead{session},
+		sp, cfg, "", store, []beads.Bead{session},
 		[]ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)},
 		false, now, &out,
 	)
 	session = mustGetTestBead(t, backing, session.ID)
 	// The next desired-state snapshot excludes the now-in_progress successor,
 	// so the absence of an open candidate clears its exact persisted marker.
-	nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, nil, false, now.Add(time.Second), &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", store, []beads.Bead{session}, nil, false, now.Add(time.Second), &out)
 
 	session = mustGetTestBead(t, backing, session.ID)
 	for _, key := range []string{
@@ -1432,7 +1446,7 @@ func TestNudgeStalledPoolContinuations_RecycledGenerationRestartsGrace(t *testin
 	candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)}
 	var out bytes.Buffer
 
-	nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, now, &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", store, []beads.Bead{session}, candidates, false, now, &out)
 	if store.metadataWrites != 1 {
 		t.Fatalf("generation 1 writes = %d, want one observation", store.metadataWrites)
 	}
@@ -1441,7 +1455,7 @@ func TestNudgeStalledPoolContinuations_RecycledGenerationRestartsGrace(t *testin
 	}
 	session = mustGetTestBead(t, backing, session.ID)
 	recycledAt := now.Add(idleClaimNudgeGrace + time.Second)
-	nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, recycledAt, &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", store, []beads.Bead{session}, candidates, false, recycledAt, &out)
 
 	if got := sp.CountCalls("Nudge", sessionName); got != 0 {
 		t.Fatalf("recycled generation Nudge calls = %d, want 0 during fresh grace", got)
@@ -1473,7 +1487,7 @@ func TestNudgeStalledPoolContinuations_DelayedScopeControlStartsGraceAtSuccessor
 	// The predecessor has closed, but the unassigned scope-control bead has not
 	// yet produced a ready successor. This phase must be completely write-free.
 	nudgeStalledPoolContinuations(
-		sp, continuationNudgeCfg(), store, []beads.Bead{session}, nil, false, clk.Now(), &out,
+		sp, continuationNudgeCfg(), "", store, []beads.Bead{session}, nil, false, clk.Now(), &out,
 	)
 	clk.Advance(10 * time.Minute)
 	if store.metadataWrites != 0 {
@@ -1482,7 +1496,7 @@ func TestNudgeStalledPoolContinuations_DelayedScopeControlStartsGraceAtSuccessor
 
 	candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)}
 	nudgeStalledPoolContinuations(
-		sp, continuationNudgeCfg(), store, []beads.Bead{session}, candidates, false, clk.Now(), &out,
+		sp, continuationNudgeCfg(), "", store, []beads.Bead{session}, candidates, false, clk.Now(), &out,
 	)
 	if got := sp.CountCalls("Nudge", sessionName); got != 0 {
 		t.Fatalf("successor appearance Nudge calls = %d, want 0 during grace", got)
@@ -1494,7 +1508,7 @@ func TestNudgeStalledPoolContinuations_DelayedScopeControlStartsGraceAtSuccessor
 	session = mustGetTestBead(t, backing, session.ID)
 	clk.Advance(idleClaimNudgeGrace + time.Second)
 	nudgeStalledPoolContinuations(
-		sp, continuationNudgeCfg(), store, []beads.Bead{session}, candidates, false, clk.Now(), &out,
+		sp, continuationNudgeCfg(), "", store, []beads.Bead{session}, candidates, false, clk.Now(), &out,
 	)
 	if got := sp.CountCalls("Nudge", sessionName); got != 1 {
 		t.Fatalf("post-successor-grace Nudge calls = %d, want 1", got)
@@ -1509,7 +1523,7 @@ func TestNudgeStalledPoolContinuations_NoCandidateDoesNotWrite(t *testing.T) {
 	store := &continuationMetadataCountingStore{Store: backing}
 
 	nudgeStalledPoolContinuations(
-		sp, continuationNudgeCfg(), store, []beads.Bead{session}, nil,
+		sp, continuationNudgeCfg(), "", store, []beads.Bead{session}, nil,
 		false, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), &bytes.Buffer{},
 	)
 	if store.metadataWrites != 0 {
@@ -1532,6 +1546,7 @@ func TestNudgeStalledPoolContinuations_AcceptsCurrentSessionIdentities(t *testin
 			nudgeStalledPoolContinuations(
 				sp,
 				continuationNudgeCfg(),
+				"",
 				store,
 				[]beads.Bead{session},
 				[]ContinuationClaimCandidate{validContinuationCandidate("step-a", assignee)},
@@ -1557,6 +1572,7 @@ func TestNudgeStalledPoolContinuations_RejectsHistoricalAlias(t *testing.T) {
 	nudgeStalledPoolContinuations(
 		sp,
 		continuationNudgeCfg(),
+		"",
 		store,
 		[]beads.Bead{session},
 		[]ContinuationClaimCandidate{validContinuationCandidate("step-a", "old-alias")},
@@ -1659,7 +1675,7 @@ func TestNudgeStalledPoolContinuations_FailsClosed(t *testing.T) {
 			store := &continuationMetadataCountingStore{Store: backing}
 
 			nudgeStalledPoolContinuations(
-				sp, continuationNudgeCfg(), store, sessions, tt.candidates, false, now, &bytes.Buffer{},
+				sp, continuationNudgeCfg(), "", store, sessions, tt.candidates, false, now, &bytes.Buffer{},
 			)
 			if got := sp.CountCalls("Nudge", sessionName); got != 0 {
 				t.Fatalf("Nudge calls = %d, want 0", got)
@@ -1688,7 +1704,7 @@ func TestNudgeStalledPoolContinuations_BusySessionIsNotNudged(t *testing.T) {
 	var out bytes.Buffer
 
 	sp.SetActivity(sessionName, now.Add(-5*time.Second))
-	nudgeStalledPoolContinuations(sp, cfg, backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, now, &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, now, &out)
 	if got := sp.CountCalls("Nudge", sessionName); got != 0 {
 		t.Fatalf("Nudge calls = %d, want none delivered into a busy session", got)
 	}
@@ -1697,7 +1713,7 @@ func TestNudgeStalledPoolContinuations_BusySessionIsNotNudged(t *testing.T) {
 	}
 
 	sp.SetActivity(sessionName, now.Add(-time.Hour))
-	nudgeStalledPoolContinuations(sp, cfg, backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, now, &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, now, &out)
 	if got := sp.CountCalls("Nudge", sessionName); got != 1 {
 		t.Fatalf("Nudge calls = %d, want the quiet session nudged", got)
 	}
@@ -1720,7 +1736,7 @@ func TestNudgeStalledPoolContinuations_BusyAtDeliveryRefundsTheAttempt(t *testin
 	sp.SetActivity(sessionName, now.Add(-time.Hour))
 	var out bytes.Buffer
 
-	nudgeStalledPoolContinuations(sp, cfg, backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, now, &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, now, &out)
 	if sp.deferred != 1 || sp.CountCalls("Nudge", sessionName) != 0 {
 		t.Fatalf("deferred %d delivered %d, want one deferral and nothing delivered", sp.deferred, sp.CountCalls("Nudge", sessionName))
 	}
@@ -1730,7 +1746,7 @@ func TestNudgeStalledPoolContinuations_BusyAtDeliveryRefundsTheAttempt(t *testin
 	}
 
 	sp.busy = false
-	nudgeStalledPoolContinuations(sp, cfg, backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, now, &out)
+	nudgeStalledPoolContinuations(sp, cfg, "", backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, now, &out)
 	if got := mustGetTestBead(t, backing, session.ID).Metadata[continuationClaimNudgeCountKey]; sp.CountCalls("Nudge", sessionName) != 1 || got != "1" {
 		t.Fatalf("delivered %d count %q, want attempt 1 delivered once the session is quiet", sp.CountCalls("Nudge", sessionName), got)
 	}
@@ -1755,7 +1771,7 @@ func TestNudgeStalledPoolContinuations_BusyHoldReadsTheLiveTurnAndIsBounded(t *t
 	var out bytes.Buffer
 	tick := func(at time.Time) beads.Bead {
 		fake.SetActivity(sessionName, at.Add(-time.Hour))
-		nudgeStalledPoolContinuations(sp, cfg, backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, at, &out)
+		nudgeStalledPoolContinuations(sp, cfg, "", backing, []beads.Bead{mustGetTestBead(t, backing, session.ID)}, []ContinuationClaimCandidate{candidate}, false, at, &out)
 		return mustGetTestBead(t, backing, session.ID)
 	}
 

@@ -74,7 +74,7 @@ func TestBackstopRefundsAttemptOnPendingRefusal(t *testing.T) {
 			for tick := 0; tick < ticks; tick++ {
 				at := now.Add(time.Duration(tick) * (idleClaimNudgeBackoff + time.Second))
 				sp.SetActivity("session-a", at.Add(-time.Hour))
-				nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, at, liveClaimDrain(store, drains.request), &out)
+				nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, at, liveClaimDrain(store, drains.request), &out)
 			}
 			if sp.refused != ticks || sp.CountCalls("Nudge", "session-a") != 0 {
 				t.Fatalf("refused %d delivered %d, want all %d ticks refused and nothing delivered (log %q)", sp.refused, sp.CountCalls("Nudge", "session-a"), ticks, out.String())
@@ -93,7 +93,7 @@ func TestBackstopRefundsAttemptOnPendingRefusal(t *testing.T) {
 			sp.pending = false
 			later := now.Add(time.Duration(ticks) * (idleClaimNudgeBackoff + time.Second))
 			sp.SetActivity("session-a", later.Add(-time.Hour))
-			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, later, liveClaimDrain(store, drains.request), &out)
+			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, later, liveClaimDrain(store, drains.request), &out)
 			if got := mustGetTestBead(t, store, s.ID).Metadata[idleClaimNudgeCountKey]; sp.CountCalls("Nudge", "session-a") != 1 || got != "1" {
 				t.Fatalf("delivered %d count %q, want attempt 1 delivered once the prompt is answered", sp.CountCalls("Nudge", "session-a"), got)
 			}

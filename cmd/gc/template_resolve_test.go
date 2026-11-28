@@ -6,6 +6,7 @@ import (
 	"maps"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -207,6 +208,65 @@ func TestResolveTemplateCarriesNotReadyMarkers(t *testing.T) {
 	cfg := templateParamsToConfig(tp)
 	if want := []string{"policy is still loading"}; !reflect.DeepEqual(cfg.NotReadyMarkers, want) {
 		t.Fatalf("NotReadyMarkers = %q, want %q", cfg.NotReadyMarkers, want)
+	}
+}
+
+// TestResolveTemplateRendersTheNudgeForTheSession pins that a nudge naming
+// the session's values reaches the opener rendered with the ones the
+// session's environment carries, and never reaches the prompt the system
+// prompt carries.
+func TestResolveTemplateRendersTheNudgeForTheSession(t *testing.T) {
+	params := &agentBuildParams{
+		cityName:   "nudge-city",
+		cityPath:   t.TempDir(),
+		workspace:  &config.Workspace{Provider: "copilot"},
+		providers:  builtinProviderAliasesForTest("copilot"),
+		lookPath:   func(name string) (string, error) { return filepath.Join("/usr/bin", name), nil },
+		fs:         fsys.OSFS{},
+		beaconTime: time.Unix(0, 0),
+		beadNames:  make(map[string]string),
+		stderr:     io.Discard,
+	}
+	agentCfg := &config.Agent{Name: "worker", Provider: "copilot", Nudge: "You are {{.Agent}}, session {{.Session}} ({{.SessionID}}) in {{.CityName}}."}
+
+	tp, err := resolveTemplate(params, agentCfg, agentCfg.QualifiedName(), nil)
+	if err != nil {
+		t.Fatalf("resolveTemplate: %v", err)
+	}
+	want := fmt.Sprintf("You are worker, session %s (%s) in nudge-city.", tp.Env["GC_SESSION_NAME"], tp.Env["GC_SESSION_ID"])
+	if tp.Hints.Nudge != want {
+		t.Fatalf("Hints.Nudge = %q, want %q", tp.Hints.Nudge, want)
+	}
+	if strings.Contains(tp.Prompt, "You are worker, session") {
+		t.Fatalf("Prompt carries the rendered nudge:\n%s", tp.Prompt)
+	}
+}
+
+// TestResolveTemplateRefusesANudgeThatFailsToRender pins that a nudge that
+// cannot render fails the agent's resolve, naming the agent and the field, as
+// work_dir does, so no launch types it half-rendered.
+func TestResolveTemplateRefusesANudgeThatFailsToRender(t *testing.T) {
+	params := &agentBuildParams{
+		cityName:   "nudge-city",
+		cityPath:   t.TempDir(),
+		workspace:  &config.Workspace{Provider: "copilot"},
+		providers:  builtinProviderAliasesForTest("copilot"),
+		lookPath:   func(name string) (string, error) { return filepath.Join("/usr/bin", name), nil },
+		fs:         fsys.OSFS{},
+		beaconTime: time.Unix(0, 0),
+		beadNames:  make(map[string]string),
+		stderr:     io.Discard,
+	}
+	agentCfg := &config.Agent{Name: "worker", Provider: "copilot", Nudge: "You hold {{.Bead}}."}
+
+	_, err := resolveTemplate(params, agentCfg, agentCfg.QualifiedName(), nil)
+	if err == nil {
+		t.Fatal("resolveTemplate succeeded, want the nudge's render error")
+	}
+	for _, part := range []string{`agent "worker"`, "nudge"} {
+		if !strings.Contains(err.Error(), part) {
+			t.Fatalf("error %q does not name %q", err, part)
+		}
 	}
 }
 

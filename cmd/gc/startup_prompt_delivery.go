@@ -51,6 +51,11 @@ type startupPromptSource struct {
 	// continues began with the rendered prompt in its system prompt
 	// (session.Info.SystemPromptCarriesPrompt).
 	ConversationHasSystemPrompt bool
+	// CallerWake reports that a resume continues the conversation for a
+	// caller's reasons alone (wakeRestsOnCaller), or is the session Manager's
+	// own start for a caller, with no reason of Gas City's own: no work waits
+	// for the session, and the launch heals nothing.
+	CallerWake bool
 }
 
 // startupOpenerInstruction starts a conversation whose prompt rides the
@@ -58,12 +63,12 @@ type startupPromptSource struct {
 const startupOpenerInstruction = "Follow your Gas City instructions now, starting with the first action they name."
 
 // startupOpener is the first message of a conversation whose rendered prompt
-// rides the system prompt, and the whole turn a wake of it types: the
-// session's beacon line, a blank line, then the agent's nudge, or
-// startupOpenerInstruction when it has none. The beacon keeps the
-// conversation findable in Claude Code's /resume picker; the text after it
-// starts the turn, since a beacon alone gets a reply that acknowledges and
-// waits.
+// rides the system prompt, and the whole turn a wake Gas City has its own
+// reason for types: the session's beacon line, a blank line, then the agent's
+// nudge, rendered with the session's values, or startupOpenerInstruction when
+// it has none. The beacon keeps the conversation findable in Claude Code's
+// /resume picker; the text after it starts the turn, since a beacon alone gets
+// a reply that acknowledges and waits.
 func startupOpener(beacon, nudge string) string {
 	if strings.TrimSpace(nudge) == "" {
 		nudge = startupOpenerInstruction
@@ -101,10 +106,23 @@ func systemPromptFileFlagFor(rp *config.ResolvedProvider, isACP bool, runtimeNam
 // systemPromptFileFlag is systemPromptFileFlagFor for this launch, and also ""
 // for a forked session and for a prompt with nothing past the beacon.
 func (s startupPromptSource) systemPromptFileFlag() string {
-	if s.Fork || strings.TrimSpace(s.Prompt) == "" || s.Prompt == s.Beacon {
+	if s.Fork || strings.TrimSpace(s.roleText()) == "" {
 		return ""
 	}
 	return systemPromptFileFlagFor(s.ResolvedProvider, s.IsACP, s.RuntimeName)
+}
+
+// roleText is what a launch whose prompt rides the system prompt writes to
+// the file: Prompt past the session's beacon line, so every session of one
+// agent passes the same bytes and a second session reads them from the
+// provider's prompt cache. The beacon opens the first message instead
+// (startupOpener). A Prompt that does not start with the beacon, as the CLI
+// and API resumes render it, is the role text whole.
+func (s startupPromptSource) roleText() string {
+	if s.Beacon == "" || !strings.HasPrefix(s.Prompt, s.Beacon) {
+		return s.Prompt
+	}
+	return strings.TrimPrefix(strings.TrimPrefix(s.Prompt, s.Beacon), "\n\n")
 }
 
 // configuredMode names the prompt-delivery mode the source's provider is
@@ -199,7 +217,7 @@ func (s startupPromptSource) systemPromptFreshPlan(flag string) (startupPromptPl
 		PromptSuffix:         first.PromptSuffix,
 		PromptFlag:           first.PromptFlag,
 		Nudge:                first.Nudge,
-		SystemPrompt:         s.Prompt,
+		SystemPrompt:         s.roleText(),
 		SystemPromptFileFlag: flag,
 		MarkDelivered:        true,
 		Delivery: promptDeliveryResult{
@@ -218,18 +236,23 @@ func (s startupPromptSource) systemPromptFreshPlan(flag string) (startupPromptPl
 // the agent's system prompt through flag. The prompt is passed on every
 // launch, resumes included: the agent records a conversation's system prompt
 // at its first request and, once the conversation compacts, renders it again
-// from the flags of the launch that makes the next request. The resume types
-// the opener alone when the conversation began with the prompt in its system
-// prompt; any other conversation's recorded system prompt lacks the prompt, so
-// its resume replays it as resumeStartupPromptPlan does.
+// from the flags of the launch that makes the next request. When the
+// conversation began with the prompt in its system prompt, a resume for a
+// caller (CallerWake) types nothing, so the agent takes no turn until input
+// arrives, and any other resume types the opener alone. Any other
+// conversation's recorded system prompt lacks the prompt, so its resume
+// replays it as resumeStartupPromptPlan does.
 func (s startupPromptSource) systemPromptResumePlan(flag string) startupPromptPlan {
 	nudge := restartPromptNudge(s.Prompt, s.HintNudge)
-	if s.ConversationHasSystemPrompt {
+	switch {
+	case s.ConversationHasSystemPrompt && s.CallerWake:
+		nudge = ""
+	case s.ConversationHasSystemPrompt:
 		nudge = startupOpener(s.Beacon, s.HintNudge)
 	}
 	return startupPromptPlan{
 		Nudge:                nudge,
-		SystemPrompt:         s.Prompt,
+		SystemPrompt:         s.roleText(),
 		SystemPromptFileFlag: flag,
 		MarkDelivered:        true,
 		Delivery:             promptDeliveryResult{Nudge: nudge, Delivered: true, ConfiguredMode: s.configuredMode(), EffectiveMode: "system-prompt"},

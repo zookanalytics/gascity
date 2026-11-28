@@ -656,6 +656,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// agree (#5315).
 	setupCtx := SessionSetupContext{
 		Session:       sessName,
+		SessionID:     sessionBeadID,
 		Agent:         qualifiedName,
 		AgentBase:     agentBase,
 		Rig:           rigName,
@@ -818,16 +819,19 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		}
 	}
 
-	// Step 12: Build startup hints.
-	nudge := cfgAgent.Nudge
+	// Step 12: Build startup hints. The nudge renders with the session's
+	// values (setupCtx), and a nudge that fails to render fails the resolve as
+	// work_dir does.
+	nudge := ""
 	acceptStartupDialogs := resolved.AcceptStartupDialogs
 	if suppressStartupPrompt {
 		// Deterministic control-dispatcher workers are subprocesses, not
 		// interactive model providers. Keep ProcessNames for liveness without
 		// routing startup through prompt, nudge, or trust-dialog handling.
-		nudge = ""
 		accept := false
 		acceptStartupDialogs = &accept
+	} else if nudge, err = renderAgentNudge(cfgAgent.Nudge, setupCtx); err != nil {
+		return TemplateParams{}, fmt.Errorf("agent %q: expand nudge %q: %w", qualifiedName, cfgAgent.Nudge, err)
 	}
 	hints := agent.StartupHints{
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),

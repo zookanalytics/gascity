@@ -192,6 +192,7 @@ const executionStalledLatchRetryAfter = 30 * time.Minute
 func nudgeStalledPoolExecution(
 	sp runtime.Provider,
 	cfg *config.City,
+	cityPath string,
 	store beads.Store,
 	sessionBeads []beads.Bead,
 	work []beads.Bead,
@@ -211,6 +212,7 @@ func nudgeStalledPoolExecution(
 	}
 	runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, executionClaimNudgeLabel, poolExecutionBackstop{
 		cfg:          cfg,
+		cityPath:     cityPath,
 		sp:           sp,
 		now:          now,
 		rec:          rec,
@@ -323,7 +325,10 @@ func (s executionClaimSnapshot) forIdentities(identities []string) []executionCl
 // poolExecutionBackstop is the backstopPredicate for a pool slot that claimed a
 // bead and never executed it.
 type poolExecutionBackstop struct {
-	cfg          *config.City
+	cfg *config.City
+	// cityPath is the city's directory, for rendering the agent's nudge
+	// (configuredClaimNudgeFor).
+	cityPath     string
 	sp           runtime.Provider
 	now          time.Time
 	rec          events.Recorder
@@ -538,9 +543,9 @@ func (p poolExecutionBackstop) state(s beads.Bead, target backstopTarget) (same 
 // executing, as in the stamp-failure case.
 func (p poolExecutionBackstop) content(s beads.Bead) string {
 	if p.markedStarted(s, s.Metadata[executionClaimNudgeWorkKey]) {
-		return heldClaimNudgeFor(p.cfg, s, s.Metadata[executionClaimNudgeWorkKey])
+		return heldClaimNudgeFor(p.cityPath, p.cfg, s, s.Metadata[executionClaimNudgeWorkKey])
 	}
-	return claimNudgeFor(p.cfg, s)
+	return claimNudgeFor(p.cityPath, p.cfg, s)
 }
 
 // revalidate re-reads the claim through the owning store's authoritative live

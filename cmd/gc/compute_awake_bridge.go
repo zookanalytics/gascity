@@ -336,6 +336,34 @@ func shouldProbeAttachmentForAwakeInput(info session.Info, alive bool, cfg *conf
 	return true
 }
 
+// wakeRestsOnCaller reports whether an awake decision that wakes a session
+// rests on a caller's reasons alone, so that resuming the session's
+// conversation types nothing (startupPromptSource.CallerWake). reason is the
+// decision's Reason, assignedWork reports work assigned to the session
+// (HasAssignedWork or an anchor), and explicitWake an explicit wake pending on
+// its row (explicitWakePendingInfo). A caller's reasons are an explicit wake,
+// which gc session wake, the API's wake, an attach and a text to a sleeping
+// session record, a pin, and an attachment. ComputeAwakeSet's reason is its
+// last writer: explicit-wake is written after pending-create and before every
+// reason Gas City wakes a session for of its own, and pin stands only when no
+// other reason wakes the session. attached replaces the reasons written before
+// it, but only a live runtime is probed for an attachment, so it never starts
+// a session. A manual session's reason is manual whatever woke it, so it rests
+// on a caller only with an explicit wake pending. Assigned work is Gas City's
+// reason beside any of them.
+func wakeRestsOnCaller(reason string, assignedWork, explicitWake bool) bool {
+	if assignedWork {
+		return false
+	}
+	switch reason {
+	case "explicit-wake", "pin", "attached":
+		return true
+	case "manual":
+		return explicitWake
+	}
+	return false
+}
+
 // awakeSetToWakeEvals converts ComputeAwakeSet output to wakeEvaluation map
 // for compatibility with advanceSessionDrainsWithSessionsTraced.
 func awakeSetToWakeEvals(decisions map[string]AwakeDecision, sessionBeads []AwakeSessionBead) map[string]wakeEvaluation {

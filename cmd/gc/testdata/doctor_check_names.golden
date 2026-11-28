@@ -54,6 +54,7 @@ codex-hooks-drift
 rig-pack-coverage
 pack-runtimes
 prompt-delivery-budget
+prompt-session-values
 mcp-config
 mcp-shared-target
 mcp-adoption

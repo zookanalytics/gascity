@@ -382,7 +382,7 @@ func TestNudgeBackstopCountsDeliveredUnobserved(t *testing.T) {
 	drains := &drainRecorder{}
 	var out bytes.Buffer
 	fake.SetActivity("session-a", now.Add(-time.Hour))
-	nudgeStalledPoolClaims(unobservedProvider{fake}, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(unobservedProvider{fake}, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, drains.request), &out)
 	if fake.CountCalls("Nudge", "session-a") != 1 {
 		t.Fatalf("nudge calls = %d, want 1 (log %q)", fake.CountCalls("Nudge", "session-a"), out.String())
 	}

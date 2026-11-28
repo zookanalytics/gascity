@@ -3768,10 +3768,11 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		claimWorkStoreRefs := make([]string, len(claimWork))
 		copy(claimWorkStoreRefs, assignedWorkStoreRefs)
 		copy(claimWorkStoreRefs[len(assignedWorkBeads):], result.ReadyUnassignedRoutedWorkStoreRefs)
-		nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain), cr.stdout)
+		nudgeStalledPoolClaims(cr.sp, cr.cfg, cr.cityPath, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain), cr.stdout)
 		nudgeStalledPoolContinuations(
 			cr.sp,
 			cr.cfg,
+			cr.cityPath,
 			sessStore,
 			stalledPoolBeads,
 			result.ContinuationClaimCandidates,
@@ -3793,6 +3794,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		nudgeStalledPoolExecution(
 			cr.sp,
 			cr.cfg,
+			cr.cityPath,
 			sessStore,
 			stalledPoolBeads,
 			result.AssignedWorkBeads,

@@ -320,6 +320,12 @@ func effectiveInjectAssignedSkills(agent *config.Agent) bool {
 // entry so agents see both the name and a one-line purpose. Origin
 // tags identify where a shared skill came from: the city pack, an
 // imported pack binding, or a legacy compatibility bootstrap pack.
+//
+// The fragment names no session: it is part of the prompt every session of
+// the agent shares, which rides Claude's system prompt as the same bytes for
+// each of them (startupPromptSource.roleText). A session learns its own name
+// from the beacon line that opens its first message and from its environment
+// (GC_SESSION_NAME, GC_ALIAS).
 func buildAssignedSkillsPromptFragment(
 	agent *config.Agent,
 	city *materialize.CityCatalog,
@@ -350,8 +356,7 @@ func buildAssignedSkillsPromptFragment(
 
 	var b strings.Builder
 	b.WriteString("## Skills available to this session\n\n")
-	fmt.Fprintf(&b, "You are `%s`. The following skills are materialized in your provider's skill directory and load automatically — you don't need to invoke anything extra.\n\n", //nolint:errcheck // fmt.Fprintf into a strings.Builder never errors
-		agent.QualifiedName())
+	b.WriteString("The following skills are materialized in your provider's skill directory and load automatically — you don't need to invoke anything extra.\n\n")
 
 	if len(agentCat.Entries) > 0 {
 		b.WriteString("### Assigned to you\n\n")

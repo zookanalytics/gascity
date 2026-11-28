@@ -640,7 +640,7 @@ func prepareChosenRow(t *testing.T, r effectReads, w *World, row session.Info, t
 	if err != nil {
 		t.Fatalf("launchWorkDirChoiceOf: %v", err)
 	}
-	prepared, err := prepareRow(r, w, row, tp, launch, sessTranscriptUnknown)
+	prepared, err := prepareRow(r, w, row, tp, launch, sessTranscriptUnknown, false)
 	if err != nil {
 		t.Fatalf("prepareRow: %v", err)
 	}
@@ -671,7 +671,7 @@ func TestPrepareRowLaunchesInTheChosenWorkDir(t *testing.T) {
 	if again, err := launchWorkDirChoiceOf(reads, w, candidate.info, candidate.tp); err != nil || again.dir != f.ownHome {
 		t.Fatalf("a second choice = %+v (err %v), want the own work dir %q", again, err, f.ownHome)
 	}
-	prepared, err := prepareRow(reads, w, candidate.info, candidate.tp, chosen, sessTranscriptUnknown)
+	prepared, err := prepareRow(reads, w, candidate.info, candidate.tp, chosen, sessTranscriptUnknown, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -796,4 +796,43 @@ func stubTranscript(t *testing.T, present bool) {
 	old := staleResumeKeyProbe
 	staleResumeKeyProbe = func([]string, string, string, string) (bool, bool) { return present, true }
 	t.Cleanup(func() { staleResumeKeyProbe = old })
+}
+
+// TestStartRestsOnCaller pins the v2 start's verdict: the allocation's start
+// of a row it wakes for a caller's reason alone rests on the caller, read off
+// the row's entry; a heal's start, a heartbeat respawn and a wake with work
+// assigned do not.
+func TestStartRestsOnCaller(t *testing.T) {
+	key := rowKey{Leg: "city", ID: "s-1"}
+	view := func(it intent, e *selectionEntry) txView {
+		it.Key = key
+		return txView{It: it, Alloc: &allocDecision{Snapshot: &selectionSnapshot{Entries: map[rowKey]*selectionEntry{key: e}}}}
+	}
+	wake := func(reason string) *selectionEntry {
+		return &selectionEntry{Key: key, Desired: desireWake, Reason: reason}
+	}
+	honored := func(e *selectionEntry) *selectionEntry { e.WakeHonored = true; return e }
+	withWork := func(e *selectionEntry) *selectionEntry { e.AssignedWork = &assignedWorkView{BeadID: "w-1"}; return e }
+	start := intent{Kind: intentStart, Reason: decideStart}
+	for _, tc := range []struct {
+		name string
+		v    txView
+		want bool
+	}{
+		{name: "an explicit wake", v: view(start, wake("explicit-wake")), want: true},
+		{name: "a pin", v: view(start, wake("pin")), want: true},
+		{name: "a manual session's explicit wake", v: view(start, honored(wake("manual"))), want: true},
+		{name: "a manual session with no wake pending", v: view(start, wake("manual"))},
+		{name: "an explicit wake with work assigned", v: view(start, withWork(wake("explicit-wake")))},
+		{name: "work demand", v: view(start, wake("work-query"))},
+		{name: "a named session kept up", v: view(start, wake("named-always"))},
+		{name: "a heal's start", v: view(intent{Kind: intentStart, Reason: decideStart, Heal: &intent{Reason: decideDeadRuntimeHeal}}, wake("pin"))},
+		{name: "a heartbeat respawn", v: view(intent{Kind: intentStart, Reason: decideHeartbeatRespawn}, wake("explicit-wake"))},
+		{name: "no entry", v: view(start, nil)},
+		{name: "no allocation", v: txView{It: start}},
+	} {
+		if got := startRestsOnCaller(tc.v); got != tc.want {
+			t.Errorf("%s: startRestsOnCaller = %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }

@@ -1004,7 +1004,7 @@ func ladderDeliver(sp runtime.Provider, name, text string) error {
 // or the pool default; a continuation's and an unstarted claim's the
 // configured nudge or the claim line; a started claim's is built in.
 func (p *ladderPass) nudgeText(row beads.Bead, n workladder.Nudge) string {
-	configured := strings.TrimSpace(claimNudgeFor(p.cfg, row))
+	configured := strings.TrimSpace(claimNudgeFor(p.env.CityPath, p.cfg, row))
 	switch {
 	case n.Kind == workladder.KindClaim && n.Rung >= workladder.RungStarted:
 		return fmt.Sprintf(ladderStartedNudge, n.Key.Bead)
