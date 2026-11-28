@@ -12,6 +12,7 @@ the rest are task-oriented.
 - [Coming from Coding Agents](/guides/capabilities-for-coding-agent-users) — maps context, state, skills, history, messaging, roles, and identity from single-agent coding tools onto Gas City's shared infrastructure.
 - [Understanding Packs](/guides/understanding-packs) — what a pack is, where its definitions live, and how imports become city behavior.
 - [Understanding Formulas](/guides/understanding-formulas) — how to think about formulas, choose a contract, and apply the major patterns.
+- [What an Agent Reads](/guides/what-an-agent-reads) — how a role's instructions, a session's own details and a caller's messages each reach an agent, and the command for each.
 
 ## How-to
 
