@@ -84,15 +84,9 @@ How they work together:
   each runtime reports, sessions decide each session's next lifecycle
   change, and the controller carries it out. Health patrol's restarts,
   quarantines and idle stops are among those changes.
-- A session starts from a start config built from its agent's resolved
-  configuration, and its runtime provider launches the process from it. The
-  config carries the prompt that prompt templates render, by a route the
-  agent's provider takes, such as the system prompt or the first message.
-- A session's provider hooks call `gc` at the session's lifecycle points.
-  At its start, the call brings in the prompt when the launch did not carry
-  it. Where the provider wires them, a call before a compaction hands off,
-  and a call at each submitted prompt brings in the session's mail and
-  queued nudges.
+- A session starts from its agent's resolved configuration, and the prompt
+  that prompt templates render reaches it in the launch its runtime provider
+  makes or through a `gc` call its provider hooks make.
 - The controller starts or wakes a session for the work routed to it, and
   sizes each pool to the ready work routed to that pool. An agent claims its
   work through `gc hook`, which finds pool work by the predicate the
