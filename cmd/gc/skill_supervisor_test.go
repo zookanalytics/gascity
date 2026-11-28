@@ -170,6 +170,49 @@ func TestRunStage1SkipsIneligibleRuntimes(t *testing.T) {
 	}
 }
 
+// TestRunStage1ReadsTheRuntimeGCSessionSelects pins stage 1 to the runtime
+// the session provider is built from (effectiveProviderName): GC_SESSION
+// naming k8s over an empty [session] provider writes nothing into the scope
+// root, and GC_SESSION=tmux over a k8s [session] provider writes the skill.
+func TestRunStage1ReadsTheRuntimeGCSessionSelects(t *testing.T) {
+	cases := []struct {
+		name        string
+		citySession string
+		gcSession   string
+		want        bool
+	}{
+		{"GC_SESSION k8s over an empty [session] provider", "", "k8s", false},
+		{"GC_SESSION tmux over a k8s [session] provider", "k8s", "tmux", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			clearGCEnv(t)
+			t.Setenv("GC_SESSION", c.gcSession)
+			cityPath := t.TempDir()
+			writeSkillSource(t, filepath.Join(cityPath, "skills", "plan"))
+
+			cfg := &config.City{
+				PackSkillsDir: filepath.Join(cityPath, "skills"),
+				Session:       config.SessionConfig{Provider: c.citySession},
+				Agents: []config.Agent{
+					{Name: "mayor", Scope: "city", Provider: "claude"},
+				},
+			}
+
+			var stderr bytes.Buffer
+			if err := runStage1SkillMaterialization(cityPath, cfg, &stderr); err != nil {
+				t.Fatalf("runStage1SkillMaterialization: %v", err)
+			}
+
+			link := filepath.Join(cityPath, ".claude", "skills", "plan")
+			_, err := os.Lstat(link)
+			if got := err == nil; got != c.want {
+				t.Fatalf("skill sink %q exists = %v, want %v (lstat: %v; stderr: %s)", link, got, c.want, err, stderr.String())
+			}
+		})
+	}
+}
+
 // TestRunStage1SkipsUnsupportedProvider confirms agents with no vendor
 // sink (e.g., copilot) don't generate sink directories.
 func TestRunStage1SkipsUnsupportedProvider(t *testing.T) {
