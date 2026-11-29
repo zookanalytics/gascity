@@ -12,11 +12,6 @@ import "strings"
 // bead, not to the session launched in it.
 const LaunchTaskWorkDirMetadataKey = "launch_task_work_dir"
 
-// PruneWorkerDirMetadataKey is the session row key gc session new
-// --prune-worker-dir writes. No close reads it: a session's agent decides
-// whether its close removes its worker_dir.
-const PruneWorkerDirMetadataKey = "prune_worker_dir"
-
 // LaunchTaskWorkDirPatch is the patch recording dir as the task work_dir a
 // start launches info in, "" for a start in the session's own work dir. It is
 // empty when info already records dir, so a start that leaves the session

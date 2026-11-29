@@ -3140,9 +3140,8 @@ type DaemonConfig struct {
 	TickDebounce string `toml:"tick_debounce,omitempty"`
 	// AutoPruneWorkerDir is the city-wide switch for removing a session's
 	// worker_dir (agent worktree) when the session's record closes. Which
-	// sessions remove theirs is each agent's prune_worker_dir, or a
-	// session's own prune_worker_dir record; unset, only a pool-managed
-	// session's folder goes.
+	// sessions remove theirs is each agent's prune_worker_dir; unset, only a
+	// pool-managed session's folder goes.
 	// Removal is gated on: path lives under the city's .gc/worktrees/ tree,
 	// not a managed worktree (one gc worktree ensure provisioned, which only
 	// its owner removes), no live process working in it, clean working tree,
@@ -3207,7 +3206,7 @@ func (d *DaemonConfig) AutoReapClosedBeadWorktreesMinAge() time.Duration {
 }
 
 // AutoPruneWorkerDirEnabled reports whether gc may remove a session's
-// worker_dir when the session's record closes; the session's recorded
+// worker_dir when the session's record closes; its agent's
 // prune_worker_dir decides whether it does. The default is true: pool
 // worktrees are transient by design and accumulate without bound otherwise.
 // Removal is still gated on per-worktree safety probes (not a managed
@@ -3750,14 +3749,12 @@ type Agent struct {
 	// PruneWorkerDir controls whether gc removes a session's worker_dir, the
 	// working directory work_dir gives it, when the session's record closes.
 	// Nil (unset) removes the folder of a pool-managed session and keeps any
-	// other session's, such as one gc session new starts. A session's own
-	// prune_worker_dir record overrides it for that session, and the close
-	// reads the record first: gc session new --prune-worker-dir writes it at
-	// creation, and
-	// `gc bd update <session-id> --set-metadata prune_worker_dir=false` keeps
-	// a running session's folder for later triage. Removal keeps the safety
-	// gates [daemon] auto_prune_worker_dir lists, and
-	// auto_prune_worker_dir = false keeps every session's folder.
+	// other session's, such as one gc session new starts. The controller
+	// removes it when it sees the record close, whichever command, API call
+	// or reconciler closed it, so a session that closes while no controller
+	// runs keeps its folder. Removal keeps the safety gates
+	// [daemon] auto_prune_worker_dir lists, and auto_prune_worker_dir = false
+	// keeps every session's folder.
 	PruneWorkerDir *bool `toml:"prune_worker_dir,omitempty"`
 	// TmuxAlias overrides the tmux session_name for pool and factory-created
 	// manual sessions of this agent. When unset, sessions fall back to the
