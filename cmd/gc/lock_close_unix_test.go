@@ -9,17 +9,19 @@ package main
 import (
 	"syscall"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // closeReleasesWhileADescriptorCopyIsOpen takes a lock with acquire, copies its
 // descriptor, closes the lock, and takes it again with the copy still open.
-func closeReleasesWhileADescriptorCopyIsOpen(t *testing.T, acquire func() (*lockedFile, error)) {
+func closeReleasesWhileADescriptorCopyIsOpen(t *testing.T, acquire func() (*filelock.File, error)) {
 	t.Helper()
 	held, err := acquire()
 	if err != nil {
 		t.Fatalf("acquiring the lock: %v", err)
 	}
-	child, err := syscall.Dup(int(held.file.Fd()))
+	child, err := syscall.Dup(int(held.Fd()))
 	if err != nil {
 		t.Fatalf("copying the lock's descriptor: %v", err)
 	}
@@ -41,7 +43,7 @@ func closeReleasesWhileADescriptorCopyIsOpen(t *testing.T, acquire func() (*lock
 // meanwhile still holds a copy of the descriptor.
 func TestControllerLockCloseReleasesWhileADescriptorCopyIsOpen(t *testing.T) {
 	cityPath := recoveryCityPath(t)
-	closeReleasesWhileADescriptorCopyIsOpen(t, func() (*lockedFile, error) { return acquireControllerLock(cityPath) })
+	closeReleasesWhileADescriptorCopyIsOpen(t, func() (*filelock.File, error) { return acquireControllerLock(cityPath) })
 }
 
 func TestSupervisorLockCloseReleasesWhileADescriptorCopyIsOpen(t *testing.T) {
@@ -52,5 +54,5 @@ func TestSupervisorLockCloseReleasesWhileADescriptorCopyIsOpen(t *testing.T) {
 
 func TestSnapshotDirLockCloseReleasesWhileADescriptorCopyIsOpen(t *testing.T) {
 	to := t.TempDir()
-	closeReleasesWhileADescriptorCopyIsOpen(t, func() (*lockedFile, error) { return lockSnapshotDir(to) })
+	closeReleasesWhileADescriptorCopyIsOpen(t, func() (*filelock.File, error) { return lockSnapshotDir(to) })
 }

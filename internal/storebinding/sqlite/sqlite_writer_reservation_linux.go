@@ -235,6 +235,15 @@ var lockSQLiteOFD = func(file *os.File, lockType int, start, length int64) error
 	})
 }
 
+// unlockSQLiteOFD releases every OFD lock file's open file description holds
+// on it.
+func unlockSQLiteOFD(file *os.File) error {
+	return unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{
+		Type:   int16(unix.F_UNLCK),
+		Whence: int16(unix.SEEK_SET),
+	})
+}
+
 var probeSQLiteOFD = func(file *os.File) error {
 	return unix.FcntlFlock(file.Fd(), unix.F_OFD_GETLK, &unix.Flock_t{
 		Type:   int16(unix.F_RDLCK),
@@ -312,21 +321,30 @@ func (r *linuxSQLiteWriterReservation) Release() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var errs []error
-	r.closeFile(&r.shm, "shm", "SQLite WAL-index writer lock", &errs)
-	r.closeFile(&r.pending, "pending", "SQLite pending writer lock", &errs)
-	r.closeFile(&r.sequenceFloor, "sequence-floor", "SQLite sequence-floor snapshot source", &errs)
-	r.closeFile(&r.journal, "journal", "SQLite rollback-journal snapshot source", &errs)
-	r.closeFile(&r.wal, "wal", "SQLite WAL snapshot source", &errs)
-	r.closeFile(&r.database, "database", "SQLite rollback writer lock", &errs)
-	r.closeFile(&r.directory, "directory", "SQLite source directory pin", &errs)
+	r.closeFile(&r.shm, true, "shm", "SQLite WAL-index writer lock", &errs)
+	r.closeFile(&r.pending, true, "pending", "SQLite pending writer lock", &errs)
+	r.closeFile(&r.sequenceFloor, false, "sequence-floor", "SQLite sequence-floor snapshot source", &errs)
+	r.closeFile(&r.journal, false, "journal", "SQLite rollback-journal snapshot source", &errs)
+	r.closeFile(&r.wal, false, "wal", "SQLite WAL snapshot source", &errs)
+	r.closeFile(&r.database, true, "database", "SQLite rollback writer lock", &errs)
+	r.closeFile(&r.directory, false, "directory", "SQLite source directory pin", &errs)
 	return errors.Join(errs...)
 }
 
-func (r *linuxSQLiteWriterReservation) closeFile(file **os.File, boundary, label string, errs *[]error) {
+// closeFile closes *file and clears it, first releasing its OFD locks when
+// it holds them (locked). Closing alone would leave those locks held while a
+// child this process forked has yet to exec, because they belong to the open
+// file description the child's copy of the descriptor shares. The close
+// releases them too, so an unlock error is not reported; a close that fails
+// keeps *file for a retried Release.
+func (r *linuxSQLiteWriterReservation) closeFile(file **os.File, locked bool, boundary, label string, errs *[]error) {
 	if *file == nil {
 		return
 	}
 	observeSQLiteBoundary("reservation-release-" + boundary + "-before")
+	if locked {
+		_ = unlockSQLiteOFD(*file)
+	}
 	if err := closeSQLiteReservationFile(*file); err != nil {
 		*errs = append(*errs, fmt.Errorf("closing %s: %w", label, err))
 		return

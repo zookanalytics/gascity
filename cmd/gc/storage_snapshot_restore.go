@@ -66,6 +66,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/dispatch"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // infraRestoreRecordName is the record a restore writes beside the marker
@@ -461,7 +462,7 @@ func doStorageSnapshotRestore(ctx context.Context, request storageOperatorReques
 // id. An id with no directory in to is refused first, by name: a snapshot
 // looked for in the wrong place is missing, not a lock on a directory that
 // does not exist or a damaged snapshot.
-func lockSnapshotForRestore(to, id string) (*lockedFile, error) {
+func lockSnapshotForRestore(to, id string) (*filelock.File, error) {
 	if err := snapshotPresent(to, id); err != nil {
 		return nil, err
 	}
@@ -474,7 +475,7 @@ func lockSnapshotForRestore(to, id string) (*lockedFile, error) {
 type snapshotRestoreEnv struct {
 	request   storageOperatorRequest
 	target    infraBindingTarget
-	lock      *lockedFile
+	lock      *filelock.File
 	logPrefix string
 	stderr    io.Writer
 }

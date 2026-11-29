@@ -7,10 +7,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/storebinding"
+	"golang.org/x/sys/unix"
 )
 
 func TestGraphFenceReleaseRetainsCityClaimUntilComponentReleaseSucceeds(t *testing.T) {
@@ -465,4 +467,68 @@ func (r *retrySQLiteWriterReservation) Release() error {
 
 func (*retrySQLiteWriterReservation) snapshotFiles() sqliteSnapshotFiles {
 	return sqliteSnapshotFiles{}
+}
+
+// TestLinuxSQLiteWriterReservationReleaseUnlocksWhileADescriptorCopyIsOpen
+// covers a child this process forks while the reservation holds its locks:
+// until the child's exec closes its copies of the descriptors, the copies
+// share the open file descriptions the OFD locks belong to. syscall.Dup makes
+// those copies without a fork. Release must free every lock with the copies
+// still open, or a SQLite writer finds the source fenced after the
+// reservation is gone.
+func TestLinuxSQLiteWriterReservationReleaseUnlocksWhileADescriptorCopyIsOpen(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), graphFilename)
+	shmPath := databasePath + "-shm"
+	if err := os.WriteFile(databasePath, sqliteHeaderForTest(1, 1), 0o600); err != nil {
+		t.Fatalf("writing SQLite source: %v", err)
+	}
+	if err := os.WriteFile(shmPath, nil, 0o600); err != nil {
+		t.Fatalf("writing SQLite WAL-index: %v", err)
+	}
+	openWritable := func(path string) *os.File {
+		t.Helper()
+		file, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("opening %s: %v", path, err)
+		}
+		return file
+	}
+	reservation := &linuxSQLiteWriterReservation{
+		database: openWritable(databasePath),
+		pending:  openWritable(databasePath),
+		shm:      openWritable(shmPath),
+	}
+	t.Cleanup(func() { _ = reservation.Release() })
+	locks := []struct {
+		label         string
+		file          *os.File
+		path          string
+		start, length int64
+	}{
+		{label: "rollback writer", file: reservation.database, path: databasePath, start: sqliteReservedLockByte, length: 1},
+		{label: "pending writer", file: reservation.pending, path: databasePath, start: sqlitePendingLockByte, length: 1},
+		{label: "WAL writer", file: reservation.shm, path: shmPath, start: sqliteWALWriteLockByte, length: sqliteWALLockCount},
+	}
+	for _, lock := range locks {
+		if err := lockSQLiteOFD(lock.file, unix.F_WRLCK, lock.start, lock.length); err != nil {
+			t.Fatalf("taking the %s lock: %v", lock.label, err)
+		}
+		child, err := syscall.Dup(int(lock.file.Fd()))
+		if err != nil {
+			t.Fatalf("copying the %s lock's descriptor: %v", lock.label, err)
+		}
+		t.Cleanup(func() { _ = syscall.Close(child) })
+	}
+
+	if err := reservation.Release(); err != nil {
+		t.Fatalf("releasing the reservation: %v", err)
+	}
+	for _, lock := range locks {
+		writer := openWritable(lock.path)
+		err := lockSQLiteOFD(writer, unix.F_WRLCK, lock.start, lock.length)
+		_ = writer.Close()
+		if err != nil {
+			t.Fatalf("taking the %s lock after Release, with a copy of the reservation's descriptor still open: %v", lock.label, err)
+		}
+	}
 }

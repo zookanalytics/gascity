@@ -23,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionhybrid "github.com/gastownhall/gascity/internal/runtime/hybrid"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -1014,7 +1015,7 @@ func TestCmdStopSupervisorManagedCityFailsClosedWhenControllerRestartsBeforeClai
 		20*time.Millisecond,
 		time.Millisecond,
 	)
-	var restarted *lockedFile
+	var restarted *filelock.File
 	t.Cleanup(func() {
 		if restarted != nil {
 			_ = restarted.Close()

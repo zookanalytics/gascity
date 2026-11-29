@@ -24,6 +24,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/hooks"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 	"github.com/gastownhall/gascity/internal/processenv"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
@@ -803,7 +804,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	// that provider first. The lock is held from here through the whole
 	// controller run and released when this function returns. A dry run
 	// never becomes the controller, so it previews without the lock.
-	var controllerLock *lockedFile
+	var controllerLock *filelock.File
 	if controllerMode && !dryRunMode {
 		controllerLock, err = acquireControllerLock(cityPath)
 		if err != nil {
@@ -1275,7 +1276,7 @@ func loadStartCityConfig(cityPath string) (*config.City, *config.Provenance, err
 // runStartWarmup runs the warm-up doctor scan of a standalone start. It is
 // fail-open: the start continues regardless of check, mail, or runner
 // failures. controllerLock is the lock this start holds, or nil.
-func runStartWarmup(cityPath string, cfg *config.City, controllerLock *lockedFile, stderr io.Writer) {
+func runStartWarmup(cityPath string, cfg *config.City, controllerLock *filelock.File, stderr io.Writer) {
 	warmupCityPath := cityPath
 	if absCityPath, pathErr := filepath.Abs(warmupCityPath); pathErr == nil {
 		warmupCityPath = absCityPath

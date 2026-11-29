@@ -141,6 +141,49 @@ func (l *Lock) Release() error {
 	return l.release()
 }
 
+// File is an open file this process holds a lock on, taken by [AcquireFile].
+// Its Close is its release: it unlocks the file and then closes it, so the
+// lock is free once Close returns.
+//
+// Closing the file alone would leave the lock held while any child this
+// process forked has yet to exec. On unix the lock belongs to the open file
+// description, which the child's copy of the descriptor shares until its exec
+// closes that copy, so the next acquire, in this process or another, would
+// find the free lock held.
+//
+// A File does not expose its *os.File, so code handed a File can close the
+// file only through Close.
+type File struct {
+	file *os.File
+	lock *Lock
+}
+
+// AcquireFile takes a lock on f, as [Acquire] does, and returns f as a File,
+// whose Close releases the lock and closes f. When it returns an error, f is
+// left open: the caller closes it, or tries again.
+func AcquireFile(f *os.File, opts Options) (*File, error) {
+	lock, err := Acquire(f, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &File{file: f, lock: lock}, nil
+}
+
+// Fd returns the file's descriptor, as [os.File.Fd] does.
+func (f *File) Fd() uintptr {
+	return f.file.Fd()
+}
+
+// Close releases the lock and then closes the file. A second Close returns
+// the file's error for closing it twice, and Close on a nil File returns
+// [os.ErrInvalid], as [os.File.Close] does.
+func (f *File) Close() error {
+	if f == nil {
+		return os.ErrInvalid
+	}
+	return errors.Join(f.lock.Release(), f.file.Close())
+}
+
 // With acquires a lock for fn and releases it before returning.
 func With(f *os.File, opts Options, fn func() error) (returnErr error) {
 	lock, err := Acquire(f, opts)

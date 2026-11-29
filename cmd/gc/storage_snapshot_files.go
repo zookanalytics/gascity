@@ -485,18 +485,18 @@ func newSnapshotID(to string, now time.Time) (string, error) {
 
 // lockSnapshotDir takes the directory's snapshot flock, refusing when another
 // snapshot or a restore holds it.
-func lockSnapshotDir(to string) (*lockedFile, error) {
+func lockSnapshotDir(to string) (*filelock.File, error) {
 	path := filepath.Join(to, storageSnapshotLockName)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
 	if err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("another snapshot or restore is using %s; run this again when it is done", to)
 	}
-	return &lockedFile{file: f, lock: lock}, nil
+	return held, nil
 }
 
 // snapshotIDs lists the snapshot directories in to and whether each is
