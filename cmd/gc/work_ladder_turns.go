@@ -186,15 +186,18 @@ func (c *ladderTurns) keep(ids map[string]bool) {
 }
 
 // turns is the seat's reading on this pass, when the ladder may act on it:
-// a turn source, a running, quiet seat whose gate is open, with work
+// a turn source, a running, quiet pool seat whose gate is open, with work
 // outstanding. Otherwise, and when its turns cannot be read, it is no
 // reading: the ladder judges progress on the activity clock, and no
-// rate-limit episode moves on it. A read that fails is logged once per
+// rate-limit episode moves on it. A named seat's turns are never read, so no
+// episode opens on it and the ladder never restarts it fresh
+// (work_ladder_named.go). A read that fails is logged once per
 // seat, conversation and error, unless the family records no turns at all.
 // delivered is the seat's last nudge it took (Record.Delivered): a reading
 // taken before it is read again.
 func (p *ladderPass) turns(row beads.Bead, rt ladderRuntime, gate workladder.Gate, targets []ladderTarget, delivered time.Time) ladderTurnsEntry {
-	if p.turnReader == nil || rt.running != workladder.TriTrue || rt.quiet.State != workladder.Quiescent || gate.Held || len(targets) == 0 {
+	if p.turnReader == nil || rt.running != workladder.TriTrue || rt.quiet.State != workladder.Quiescent || gate.Held || len(targets) == 0 ||
+		ladderNamedSeat(p.cfg, row) {
 		return ladderTurnsEntry{}
 	}
 	key := ladderTurnsKey{gen: rowGeneration(row.Metadata), conv: rowConversation(row.Metadata), activity: rt.activity, delivered: delivered}

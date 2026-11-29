@@ -52,6 +52,7 @@ func TestLadderRoundTrip(t *testing.T) {
 	r := Record{V: 1, Gen: 9, Entries: []Entry{
 		{Key: key("b"), Kind: KindTrigger, Rung: RungAssigned, Since: t0, Attempts: 3, Paused: 2, Last: t0.Add(time.Minute), Next: t0.Add(time.Hour), RecycleAt: t0.Add(2 * time.Minute)},
 		{Key: key("a"), Kind: KindContinuation, Rung: RungAssigned, Since: t0, Escalated: true},
+		{Key: key("g"), Kind: KindReady, Rung: RungAssigned, Since: t0, Attempts: 4, Last: t0.Add(22 * time.Minute), Escalated: true},
 		{Key: ClaimKey{Store: "", Bead: "c"}, Kind: KindClaim, Rung: RungEscalated, Since: t0, Recycles: 1, Seed: SrcCurrentlyProcessing},
 		{Key: key("d"), Kind: KindClaim, Rung: RungClaimed, Since: t0.Add(123456789 * time.Nanosecond), Unreleased: true, Refused: 2},
 		{Key: key("e"), Kind: KindClaim, Rung: RungStarted, Since: t0, Seed: SrcClaimSession},

@@ -126,7 +126,7 @@ func (s *sim) step() Observation {
 		kind, ok := s.kinds[k]
 		switch {
 		case !ok && s.chance(15):
-			s.kinds[k] = Kind(1 + s.rng.IntN(3))
+			s.kinds[k] = Kind(1 + s.rng.IntN(4))
 			if s.kinds[k] == KindClaim && s.chance(30) {
 				s.seeds[k] = StartSource(2 + s.rng.IntN(3))
 			}
@@ -408,6 +408,9 @@ func (s *sim) run() error {
 				if o.Provider.Degraded {
 					return fail("WL4: recycle while degraded")
 				}
+				if entryKind(prev, a.Key) == KindReady || entryKind(d.Next, a.Key) == KindReady {
+					return fail("recycle of %v, a named seat's ready work, which is only ever nudged", a.Key)
+				}
 				if a.KeepClaim {
 					if recycles[a.Key]++; recycles[a.Key] > DefaultMaxRecycles {
 						return fail("WL3: %d recycles of started %v", recycles[a.Key], a.Key)
@@ -419,6 +422,9 @@ func (s *sim) run() error {
 					lastTrigger[a.Key] = o.Now
 				}
 			case Release:
+				if entryKind(prev, a.Key) == KindReady || entryKind(d.Next, a.Key) == KindReady {
+					return fail("release of %v, a named seat's ready work, which is only ever nudged", a.Key)
+				}
 				// WL2: never release started work.
 				if !o.StartedRead || o.Started[a.Key] != 0 || s.started[a.Key] {
 					return fail("WL2: release of started %v", a.Key)

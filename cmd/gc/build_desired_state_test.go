@@ -14971,3 +14971,33 @@ func TestRealizePoolDesiredSessionsSeatShellCarriesNoTriggerBeadID(t *testing.T)
 		})
 	}
 }
+
+// The ready work routed to a named session's template is what its hook would
+// serve it: an unassigned row routed to the template, kept once however many
+// targets read its store, and nothing assigned, routed elsewhere or a type
+// the hook never serves.
+func TestNamedRoutedReadyWorkKeepsWhatTheNamedHookServes(t *testing.T) {
+	store := beads.NewMemStore()
+	create := func(title, assignee, route, typ string) string {
+		t.Helper()
+		b, err := store.Create(beads.Bead{Title: title, Type: typ, Assignee: assignee, Metadata: map[string]string{beadmeta.RoutedToMetadataKey: route}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.ID
+	}
+	routed := create("routed", "", "lead", "task")
+	create("assigned", "someone", "lead", "task")
+	create("elsewhere", "", "worker", "task")
+	create("epic", "", "lead", "epic")
+	cfg := &config.City{
+		Workspace:     config.Workspace{Name: "test-city"},
+		Agents:        []config.Agent{{Name: "lead"}, {Name: "worker"}},
+		NamedSessions: []config.NamedSession{{Template: "lead", Mode: "always"}},
+	}
+	target := defaultScaleCheckTarget{template: "lead", storeKey: "city", store: store}
+	got := namedRoutedReadyWork(cfg, []defaultScaleCheckTarget{target, target}, newReadyDemandCache())
+	if len(got) != 1 || got[0].Bead.ID != routed || got[0].StoreRef != "city" || got[0].Template != "lead" {
+		t.Fatalf("namedRoutedReadyWork = %+v, want only %s, under city, for lead", got, routed)
+	}
+}

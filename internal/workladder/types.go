@@ -33,6 +33,11 @@ const (
 	KindTrigger      Kind = iota + 1 // an open, unclaimed trigger bead routed to the seat
 	KindContinuation                 // one ready graph.v2 successor pinned to the seat
 	KindClaim                        // an in_progress bead the seat holds
+	// KindReady is a ready bead assigned or routed to a configured named
+	// session's seat that it has not claimed. Its entry is only ever nudged,
+	// never recycled or released: the named session is not the controller's
+	// to restart, and the work is not the controller's to take back.
+	KindReady
 )
 
 // Rung is how far an entry has come; it only rises while the entry lives.
@@ -314,6 +319,11 @@ const (
 	AlertReleaseUnfinished      = "release_unfinished"
 	AlertReleaseRacedStart      = "release_raced_start"
 	AlertNudgeRefused           = "nudge_refused"
+
+	// AlertReadyUnanswered: a named seat took its threshold of counted
+	// nudges about ready work handed to it and still has not claimed it. It
+	// is raised once per entry; the nudges go on at Cap.
+	AlertReadyUnanswered = "ready_unanswered"
 
 	// AlertRateLimitedFreshRefused: the seat's fresh restart did not get it
 	// served (its new conversation was refused too, or the restart did not
