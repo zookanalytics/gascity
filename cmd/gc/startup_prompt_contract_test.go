@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/gastownhall/gascity/internal/agentutil"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
@@ -303,6 +305,85 @@ func TestStartupPromptContractSystemPromptRidesEveryLaunch(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestStartupPromptContractSystemPromptIsTheSameAtEveryStart pins that a
+// launch's system prompt carries no start time. Two fresh starts of the
+// contract city's worker, resolved a minute apart, pass byte-identical system
+// prompts with no beacon in them, while each start's first message still
+// opens with its own beacon line. A resume of a conversation that began with
+// the prompt in its system prompt passes the system prompt the fresh start
+// passed.
+func TestStartupPromptContractSystemPromptIsTheSameAtEveryStart(t *testing.T) {
+	prevProbe := staleResumeKeyProbe
+	staleResumeKeyProbe = func([]string, string, string, string) (present, probeable bool) { return true, true }
+	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
+	t.Setenv("GC_SESSION", "")
+
+	city := newContractCity(t, contractPromptBody)
+	agent := &city.cfg.Agents[0]
+	resolveAt := func(at time.Time) TemplateParams {
+		t.Helper()
+		bp := &agentBuildParams{
+			fs:         fsys.OSFS{},
+			cityName:   city.cfg.Workspace.Name,
+			cityPath:   city.path,
+			city:       city.cfg,
+			workspace:  &city.cfg.Workspace,
+			providers:  city.cfg.Providers,
+			lookPath:   func(name string) (string, error) { return name, nil },
+			beaconTime: at,
+			beadNames:  make(map[string]string),
+			stderr:     io.Discard,
+		}
+		tp, err := resolveTemplate(bp, agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate: %v", err)
+		}
+		if !strings.HasPrefix(tp.Prompt, tp.Beacon+"\n\n") || !strings.Contains(tp.Prompt, contractPromptBody) {
+			t.Fatalf("test setup: startup prompt = %q, want the beacon %q, a blank line and the rendered prompt", abbreviate(tp.Prompt), tp.Beacon)
+		}
+		return tp
+	}
+	at := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	starts := []struct {
+		tp  TemplateParams
+		cfg runtime.Config
+	}{{tp: resolveAt(at)}, {tp: resolveAt(at.Add(time.Minute))}}
+	if starts[0].tp.Beacon == starts[1].tp.Beacon {
+		t.Fatalf("test setup: both starts render the beacon %q, want two start times", starts[0].tp.Beacon)
+	}
+	firstTurn := func(cfg runtime.Config) string {
+		if cfg.PromptSuffix != "" {
+			return shellquote.Split(cfg.PromptSuffix)[0]
+		}
+		return cfg.Nudge
+	}
+	for i := range starts {
+		s := &starts[i]
+		s.cfg = reconcilerLaunchOf(t, s.tp, launchModes[0])
+		if !strings.Contains(s.cfg.SystemPrompt, contractPromptBody) || s.cfg.SystemPromptFileFlag != "--append-system-prompt-file" {
+			t.Fatalf("start at %q: system prompt = %q via %q, want the prompt via Claude's flag", s.tp.Beacon, abbreviate(s.cfg.SystemPrompt), s.cfg.SystemPromptFileFlag)
+		}
+		if strings.Contains(s.cfg.SystemPrompt, s.tp.Beacon) {
+			t.Errorf("start at %q: system prompt = %q, want no beacon in it", s.tp.Beacon, abbreviate(s.cfg.SystemPrompt))
+		}
+		if turn := firstTurn(s.cfg); !strings.HasPrefix(turn, s.tp.Beacon+"\n\n") {
+			t.Errorf("start at %q: first message = %q, want the opener, opening with this start's beacon", s.tp.Beacon, abbreviate(turn))
+		}
+	}
+	if starts[0].cfg.SystemPrompt != starts[1].cfg.SystemPrompt {
+		t.Errorf("two starts of one template pass different system prompts:\n%q\n%q", abbreviate(starts[0].cfg.SystemPrompt), abbreviate(starts[1].cfg.SystemPrompt))
+	}
+
+	later := starts[1]
+	resume := reconcilerLaunchOf(t, later.tp, launchMode{name: "resume of a system-prompt conversation", startedHash: "cfg", sessionKey: "warm", systemPromptKey: "warm"})
+	if resume.SystemPrompt != later.cfg.SystemPrompt || resume.SystemPromptFileFlag != "--append-system-prompt-file" {
+		t.Errorf("resume system prompt = %q via %q, want the fresh start's %q", abbreviate(resume.SystemPrompt), resume.SystemPromptFileFlag, abbreviate(later.cfg.SystemPrompt))
+	}
+	if turn := firstTurn(resume); !strings.HasPrefix(turn, later.tp.Beacon+"\n\n") || strings.Contains(turn, contractPromptBody) {
+		t.Errorf("resume first message = %q, want the opener alone, opening with the beacon", abbreviate(turn))
 	}
 }
 
