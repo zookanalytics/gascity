@@ -4,7 +4,9 @@ import (
 	"context"
 	"io"
 	"maps"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -292,4 +294,64 @@ func TestWorktreeRereadBlocksPrune(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSessionCloseKeepsAWorkerDirThatHoldsWork pins the step's safety rules
+// over real git on a hand-started session whose agent prunes: its folder goes
+// when it holds nothing to lose, and stays when it holds a registered worktree
+// with uncommitted changes, a repository with a commit no other repository
+// has, whether a bare clone or a checkout whose git directory sits beside it
+// under another name, or when an open session records it as its own work dir.
+// An agent that sets nothing keeps a hand-started session's folder.
+func TestSessionCloseKeepsAWorkerDirThatHoldsWork(t *testing.T) {
+	yes := true
+	c := newClosedWorkerDirCity(t)
+	dirty := c.worktree(filepath.Join(c.helperWT, "holds-a-change"))
+	change := c.worktree(filepath.Join(dirty, "worktrees", "gc-change"))
+	if err := os.WriteFile(filepath.Join(change, "draft.txt"), []byte("unsaved\n"), 0o644); err != nil {
+		t.Fatalf("write draft: %v", err)
+	}
+	commitAs := []string{"-c", "user.email=test@test.com", "-c", "user.name=Test"}
+	bare := c.worktree(filepath.Join(c.helperWT, "holds-a-bare-clone"))
+	saved := filepath.Join(bare, "worktrees", "saved.git")
+	runGit(t, c.rigRoot, "clone", "--bare", c.rigRoot, saved)
+	tree := strings.TrimSpace(runGit(t, saved, "rev-parse", "HEAD^{tree}"))
+	savedCommit := strings.TrimSpace(runGit(t, saved, append(commitAs, "commit-tree", tree, "-p", "HEAD", "-m", "kept only here")...))
+	runGit(t, saved, "update-ref", "refs/heads/saved", savedCommit)
+	separate := c.worktree(filepath.Join(c.helperWT, "holds-a-git-dir"))
+	scratch := filepath.Join(separate, "worktrees", "scratch")
+	runGit(t, c.rigRoot, "init", "--separate-git-dir", filepath.Join(separate, "worktrees", "scratch-store"), scratch)
+	runGit(t, scratch, append(commitAs, "commit", "--allow-empty", "-m", "kept only here")...)
+	scratchCommit := strings.TrimSpace(runGit(t, scratch, "rev-parse", "HEAD"))
+	for _, tc := range []struct {
+		name   string
+		dir    string
+		agent  *bool
+		shared bool // an open successor session records the same folder
+		stays  bool
+	}{
+		{"an agent that prunes", c.worktree(filepath.Join(c.helperWT, "asks")), &yes, false, false},
+		{"an agent that sets nothing", c.worktree(filepath.Join(c.helperWT, "unset")), nil, false, true},
+		{"a dirty nested worktree", dirty, &yes, false, true},
+		{"a bare clone holding a commit only it has", bare, &yes, false, true},
+		{"a checkout's git directory under another name", separate, &yes, false, true},
+		{"a folder an open session works in", c.worktree(filepath.Join(c.helperWT, "shared")), &yes, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.helperPrunes(tc.agent)
+			b := c.sessionIn(c.feed.cache, "helper-"+filepath.Base(tc.dir), tc.dir, nil)
+			if tc.shared {
+				c.sessionIn(c.feed.cache, "helper-"+filepath.Base(tc.dir)+"-successor", tc.dir, nil)
+			}
+			c.feed.deliver()
+			if err := c.feed.cache.Close(b.ID); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			c.feed.deliver()
+			assertFolder(t, tc.dir, tc.stays, "")
+		})
+	}
+	assertFolder(t, change, true, "")
+	runGit(t, saved, "cat-file", "-e", savedCommit+"^{commit}")
+	runGit(t, scratch, "cat-file", "-e", scratchCommit+"^{commit}")
 }

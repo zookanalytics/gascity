@@ -2631,16 +2631,12 @@ func cmdSessionPrune(beforeStr, statesStr string, stdout, stderr io.Writer, json
 
 	// The session catalog and prune are session-class, so route through the
 	// session coordination-class store for relocation-safety. cityPath/cfg are
-	// resolved here (best-effort, no pack refresh) to key the class store and the
-	// catalog, whose prune removes each closed session's worker_dir its record
-	// asks for (closedSessionWorkerDirReclaim), and are reused below to withdraw
-	// queued wait nudges after the prune.
+	// resolved here (best-effort, no pack refresh) to key the class store and are
+	// reused below to withdraw queued wait nudges after the prune.
 	cityPath, cityErr := resolveCity()
 	var cfg *config.City
-	catalogCity := ""
 	if cityErr == nil {
 		cfg, _ = loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
-		catalogCity = cityPath
 	}
 	sessStore := cliSessionStore(store, cfg, cityPath)
 
@@ -2649,7 +2645,7 @@ func cmdSessionPrune(beforeStr, statesStr string, stdout, stderr io.Writer, json
 		fmt.Fprintf(stderr, "gc session prune: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	catalog, err := workerSessionCatalogWithConfig(catalogCity, sessStore, sp, cfg)
+	catalog, err := workerSessionCatalogWithConfig("", sessStore, sp, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session prune: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1

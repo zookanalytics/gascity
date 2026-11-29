@@ -2570,7 +2570,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// the Step-6d front-door cutover. Guarded by
 						// TestReconcileSessionBeads_MinFloorCountReflectsMidTickClose.
 						tick.markClosed(id)
-						pruneClosedRowWorkerDir(sessFront, id, cityPath, cfg, pruneLiveness, stderr)
 					}
 					if trace != nil {
 						outcome := TraceOutcomeClosed
@@ -3016,7 +3015,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 						if closeSeat(store, sw, infoByID[id], closeWhy{reason: reason, gate: closeReleasing, preserve: preserve}, clk.Now().UTC(), stderr) {
 							tick.markClosed(id)
-							pruneClosedRowWorkerDir(sessFront, id, cityPath, cfg, pruneLiveness, stderr)
 							fmt.Fprintf(stdout, "Recycled dead named-session phantom '%s' (squats configured identity %q; process gone)\n", name, identity) //nolint:errcheck
 							if trace != nil {
 								trace.RecordDecision(TraceSiteReconcilerRecycleNamedPhantom, TraceReasonCode(reason), TraceOutcomeRecycled, template, name, traceRecordPayload{
@@ -3069,7 +3067,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// pre-close Info. Guarded by
 						// TestReconcileSessionBeads_MinFloorCountReflectsMidTickCloseOrphan.
 						tick.markClosed(id)
-						pruneClosedRowWorkerDir(sessFront, id, cityPath, cfg, pruneLiveness, stderr)
 					}
 					if trace != nil {
 						outcome := TraceOutcomeClosed

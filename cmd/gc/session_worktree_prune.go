@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
@@ -504,10 +503,8 @@ func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg
 	fmt.Fprintf(stderr, "session reconciler: pruned worker_dir %s (session %s)\n", workerDir, info.SessionNameMetadata) //nolint:errcheck
 }
 
-// pruneClosedRowWorkerDir is the worker_dir prune a close path runs once it
-// has closed the session row id: the legacy reconciler's closes, and the
-// session manager's after a session close or prune
-// (pruneClosedSessionWorkerDirs). It reads the row again, so the removal
+// pruneClosedRowWorkerDir is the worker_dir prune a legacy pool-slot close
+// runs once it has closed the session row id. It reads the row again, so the removal
 // follows the record the closed row holds, a prune_worker_dir written after
 // the caller's snapshot included, and hands that row to pruneWorktree
 // (pruneAgentHomeWorktreeIfSafeInfo), which decides the removal and every
@@ -528,43 +525,6 @@ func pruneClosedRowWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cf
 		return
 	}
 	pruneWorktree(info, cityPath, cfg, liveness(), stderr)
-}
-
-// closedSessionWorkerDirReclaim is the cleanup a worker factory's session
-// manager runs after it closes rows (worker.FactoryConfig.AfterClose), as a
-// session close or prune does: pruneClosedSessionWorkerDirs over the closed
-// rows, saying on stderr what it keeps and what it removes. Nil without a city
-// path, its config or a session store, with which no removal can be judged.
-func closedSessionWorkerDirReclaim(cityPath string, cfg *config.City, sessions *sessionpkg.Store, stderr io.Writer) func(ids []string) {
-	if cityPath == "" || cfg == nil || sessions == nil {
-		return nil
-	}
-	return func(ids []string) { pruneClosedSessionWorkerDirs(cityPath, cfg, sessions, ids, stderr) }
-}
-
-// pruneClosedSessionWorkerDirs prunes the worker worktree of each session row
-// in ids that a session manager closed (closedSessionWorkerDirReclaim), as
-// pruneClosedRowWorkerDir does for one row, so a row's worktree goes only when
-// its closed record asks for it and every safety gate passes. A worktree an
-// open row records, such as a successor seat's in the same pool slot, stays.
-// The liveness inputs, the process-table walk and the worktree dirs every open
-// row records, are gathered once, on the first closed row that records a
-// worker_dir. The open rows are every open session row (session.Store.ListAll),
-// a row that lost its session label included. An open-row list that cannot be
-// read, or reads only in part, leaves the inputs unscanned, which keeps every
-// worktree, and says so on stderr.
-func pruneClosedSessionWorkerDirs(cityPath string, cfg *config.City, sessions *sessionpkg.Store, ids []string, stderr io.Writer) {
-	liveness := sync.OnceValue(func() worktreeLivenessInputs {
-		open, err := sessions.ListAll(sessionpkg.ListAllOptions{})
-		if err != nil {
-			fmt.Fprintf(stderr, "worker_dir prune: listing open sessions: %v\n", err) //nolint:errcheck
-			return worktreeLivenessInputs{}
-		}
-		return worktreeLivenessInputs{live: collectLiveWorktreeStateFn(), sessionDirs: openSessionWorkDirs(open)}
-	})
-	for _, id := range ids {
-		pruneClosedRowWorkerDir(sessions, id, cityPath, cfg, liveness, stderr)
-	}
 }
 
 // worktreeRemovalRoot returns the directory the prune runs

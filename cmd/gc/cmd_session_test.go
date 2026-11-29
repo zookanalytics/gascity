@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -4285,30 +4284,4 @@ func TestCmdSessionNew_RecordsTheFlagOverTheAgentsSetting(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestCmdSessionPruneRemovesTheWorkerDirsItsRecordsAskFor pins the worker_dir
-// prune gc session prune runs on the rows it closes: a pruned session whose
-// record asks loses its folder, and one whose record keeps it keeps it.
-func TestCmdSessionPruneRemovesTheWorkerDirsItsRecordsAskFor(t *testing.T) {
-	c := newCLIPruneCity(t)
-	old := time.Now().Add(-10 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	drained := map[string]string{"state": string(session.StateDrained), "drain_at": old}
-	asks, keeps := c.worktree(filepath.Join(c.helperWT, "asks")), c.worktree(filepath.Join(c.helperWT, "keeps"))
-	asksMeta := maps.Clone(drained)
-	asksMeta[session.PruneWorkerDirMetadataKey] = "true"
-	keepsMeta := maps.Clone(drained)
-	keepsMeta[session.PruneWorkerDirMetadataKey] = "false"
-	c.session("helper-asks", asks, asksMeta)
-	c.session("helper-keeps", keeps, keepsMeta)
-
-	var stdout, stderr bytes.Buffer
-	if code := cmdSessionPrune("7d", "drained", &stdout, &stderr); code != 0 {
-		t.Fatalf("cmdSessionPrune = %d, want 0; stderr=%s", code, stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "Pruned 2 session(s).") {
-		t.Fatalf("stdout = %q, want both sessions pruned", stdout.String())
-	}
-	assertFolder(t, asks, false, stderr.String())
-	assertFolder(t, keeps, true, stderr.String())
 }

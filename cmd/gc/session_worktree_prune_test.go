@@ -1022,54 +1022,14 @@ func TestPruneClosedRowWorkerDirKeepsAFolderAnotherOpenSessionRecords(t *testing
 	}
 }
 
-// TestControllerStateReclaimClosedSessionsPrunesAsTheCLIDoes pins the API's
-// side of the worker_dir prune: the API's worker factories hand the rows an API
-// close closed to controllerState.ReclaimClosedSessions, which runs the prune
-// gc session close's session manager runs (closedSessionWorkerDirReclaim). A
-// closed session whose record asks for it loses its clean folder, one whose
-// folder holds uncommitted changes keeps it, and so does one whose agent sets
-// nothing. The sessions are written through the controller's sessions store,
-// where the API's closes write them.
-func TestControllerStateReclaimClosedSessionsPrunesAsTheCLIDoes(t *testing.T) {
-	c := newCLIPruneCity(t)
-	cfg, err := loadCityConfig(c.cityDir)
-	if err != nil {
-		t.Fatalf("loadCityConfig: %v", err)
-	}
-	cs := &controllerState{cityPath: c.cityDir, cityBeadStore: c.store, cfg: cfg}
-	sessions := cs.Stores().Sessions().Store
-	asks := map[string]string{sessionpkg.PruneWorkerDirMetadataKey: "true"}
-	clean := c.worktree(filepath.Join(c.helperWT, "clean"))
-	dirty := c.worktree(filepath.Join(c.helperWT, "dirty"))
-	if err := os.WriteFile(filepath.Join(dirty, "draft.txt"), []byte("unsaved\n"), 0o644); err != nil {
-		t.Fatalf("write draft: %v", err)
-	}
-	unset := c.worktree(filepath.Join(c.helperWT, "unset"))
-	var ids []string
-	for _, s := range []struct {
-		dir  string
-		meta map[string]string
-	}{{clean, asks}, {dirty, asks}, {unset, nil}} {
-		b := c.sessionIn(sessions, "helper-"+filepath.Base(s.dir), s.dir, s.meta)
-		if err := sessions.Close(b.ID); err != nil {
-			t.Fatalf("Close(%s): %v", b.ID, err)
-		}
-		ids = append(ids, b.ID)
-	}
-	cs.ReclaimClosedSessions(ids)
-	assertFolder(t, clean, false, "")
-	assertFolder(t, dirty, true, "")
-	assertFolder(t, unset, true, "")
-}
-
-// TestPruneClosedSessionWorkerDirsKeepsAnotherRepositorysDirtyWorktree runs
+// TestReclaimClosedWorkerDirKeepsAnotherRepositorysDirtyWorktree runs
 // the prune over a real clean and pushed worktree of the rig whose ignored
 // worktrees/ folder holds a worktree of another repository, which the rig's
 // repository does not list: with uncommitted changes in it, the folder stays
 // and so do the changes, clean, the folder goes, and clean but provisioned by
 // gc worktree ensure, whose path check reads only its own repository's
 // worktrees, the folder stays and the provisioned worktree stays intact.
-func TestPruneClosedSessionWorkerDirsKeepsAnotherRepositorysDirtyWorktree(t *testing.T) {
+func TestReclaimClosedWorkerDirKeepsAnotherRepositorysDirtyWorktree(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		dirty   bool
@@ -1118,7 +1078,7 @@ func TestPruneClosedSessionWorkerDirsKeepsAnotherRepositorysDirtyWorktree(t *tes
 					t.Fatalf("write draft: %v", err)
 				}
 			}
-			row := c.session("helper-outer", dir, map[string]string{sessionpkg.PruneWorkerDirMetadataKey: "true"})
+			row := c.session("helper-outer", dir, nil)
 			if err := c.store.Close(row.ID); err != nil {
 				t.Fatalf("Close(%s): %v", row.ID, err)
 			}
@@ -1128,7 +1088,8 @@ func TestPruneClosedSessionWorkerDirsKeepsAnotherRepositorysDirtyWorktree(t *tes
 			}
 
 			var stderr bytes.Buffer
-			pruneClosedSessionWorkerDirs(c.cityDir, cfg, sessionFrontDoor(c.store), []string{row.ID}, &stderr)
+			helperPrunes(t, cfg)
+			reclaimClosedWorkerDir(sessionFrontDoor(c.store), row.ID, c.cityDir, cfg, &stderr)
 			assertFolder(t, dir, tc.stays, stderr.String())
 			if tc.dirty {
 				if data, err := os.ReadFile(draft); err != nil || string(data) != "unsaved\n" {
@@ -1142,12 +1103,12 @@ func TestPruneClosedSessionWorkerDirsKeepsAnotherRepositorysDirtyWorktree(t *tes
 	}
 }
 
-// TestPruneClosedSessionWorkerDirsKeepsAFolderALabelLostSessionRecords runs
+// TestReclaimClosedWorkerDirKeepsAFolderALabelLostSessionRecords runs
 // the prune of a closed session whose record asks for it over a real clean and
 // pushed worktree: an open session row that records the same folder keeps it,
 // a suspended row that lost its session label included, and with no such row
 // the folder goes.
-func TestPruneClosedSessionWorkerDirsKeepsAFolderALabelLostSessionRecords(t *testing.T) {
+func TestReclaimClosedWorkerDirKeepsAFolderALabelLostSessionRecords(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		shared bool
@@ -1158,7 +1119,7 @@ func TestPruneClosedSessionWorkerDirsKeepsAFolderALabelLostSessionRecords(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCLIPruneCity(t)
 			dir := c.worktree(filepath.Join(c.helperWT, "shared"))
-			row := c.session("helper-old", dir, map[string]string{sessionpkg.PruneWorkerDirMetadataKey: "true"})
+			row := c.session("helper-old", dir, nil)
 			if tc.shared {
 				if _, err := c.store.Create(beads.Bead{Title: "helper-new", Type: sessionpkg.BeadType, Metadata: map[string]string{
 					"session_name": "helper-new", "template": "demo/helper", "state": "suspended", "work_dir": dir,
@@ -1175,21 +1136,22 @@ func TestPruneClosedSessionWorkerDirsKeepsAFolderALabelLostSessionRecords(t *tes
 			}
 
 			var stderr bytes.Buffer
-			pruneClosedSessionWorkerDirs(c.cityDir, cfg, sessionFrontDoor(c.store), []string{row.ID}, &stderr)
+			helperPrunes(t, cfg)
+			reclaimClosedWorkerDir(sessionFrontDoor(c.store), row.ID, c.cityDir, cfg, &stderr)
 			assertFolder(t, dir, tc.shared, stderr.String())
 		})
 	}
 }
 
-// TestPruneClosedSessionWorkerDirsRemovesACityScopedSessionsFolder runs the
+// TestReclaimClosedWorkerDirRemovesACityScopedSessionsFolder runs the
 // prune of a closed session of a city-scoped agent, whose template names no
 // rig, over a real clean and pushed worktree whose record asks for the
 // removal: the folder goes, through the repository the worktree belongs to,
 // which no longer lists it.
-func TestPruneClosedSessionWorkerDirsRemovesACityScopedSessionsFolder(t *testing.T) {
+func TestReclaimClosedWorkerDirRemovesACityScopedSessionsFolder(t *testing.T) {
 	c := newCLIPruneCity(t)
 	dir := c.worktree(filepath.Join(c.helperWT, "city-helper"))
-	row := c.session("city-helper", dir, map[string]string{"template": "helper", sessionpkg.PruneWorkerDirMetadataKey: "true"})
+	row := c.session("city-helper", dir, map[string]string{"template": "helper"})
 	if err := c.store.Close(row.ID); err != nil {
 		t.Fatalf("Close(%s): %v", row.ID, err)
 	}
@@ -1197,12 +1159,27 @@ func TestPruneClosedSessionWorkerDirsRemovesACityScopedSessionsFolder(t *testing
 	if err != nil {
 		t.Fatalf("loadCityConfig: %v", err)
 	}
-	cfg.Agents = []config.Agent{{Name: "helper"}}
+	yes := true
+	cfg.Agents = []config.Agent{{Name: "helper", PruneWorkerDir: &yes}}
 
 	var stderr bytes.Buffer
-	pruneClosedSessionWorkerDirs(c.cityDir, cfg, sessionFrontDoor(c.store), []string{row.ID}, &stderr)
+	reclaimClosedWorkerDir(sessionFrontDoor(c.store), row.ID, c.cityDir, cfg, &stderr)
 	assertFolder(t, dir, false, stderr.String())
 	if list := runGit(t, c.rigRoot, "worktree", "list", "--porcelain"); strings.Contains(list, filepath.Base(dir)) {
 		t.Fatalf("the repository still lists the removed worktree:\n%s", list)
 	}
+}
+
+// helperPrunes sets the rig's helper agent's prune_worker_dir in cfg, as a
+// pack that turns the removal on for a hand-started agent does.
+func helperPrunes(t *testing.T, cfg *config.City) {
+	t.Helper()
+	yes := true
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "helper" {
+			cfg.Agents[i].PruneWorkerDir = &yes
+			return
+		}
+	}
+	t.Fatal("the city has no helper agent")
 }
