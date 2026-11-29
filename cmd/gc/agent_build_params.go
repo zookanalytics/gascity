@@ -180,8 +180,9 @@ type agentBuildParams struct {
 
 	// sessionProvider is cfg.Session.Provider (the city-level session
 	// runtime selector: "" / "tmux" / "subprocess" / "acp" / "k8s" /
-	// etc.). Used by the skill materialization integration to decide
-	// stage-2 eligibility.
+	// etc.). resolveTemplate reads the runtime sessions run on from it
+	// through effectiveMaterializationRuntime and effectiveSessionProvider,
+	// which let GC_SESSION override it.
 	sessionProvider string
 }
 

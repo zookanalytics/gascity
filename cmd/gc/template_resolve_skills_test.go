@@ -28,6 +28,9 @@ import (
 //     materialize-skills command.
 //  3. ACP agent → FPExtra has no skills:*; no PreStart materialize-skills.
 //  4. K8s session → FPExtra has no skills:*; no PreStart materialize-skills.
+//  5. GC_SESSION naming k8s over an empty [session] provider → as 4, and
+//     GC_SESSION=tmux over a k8s [session] provider → as 2: the gate reads
+//     the runtime the session provider is built from (effectiveProviderName).
 //
 // Without this test, a refactor could drop or invert step 11b and the
 // helper-level tests would still pass.
@@ -83,6 +86,7 @@ func TestResolveTemplateSkillsIntegration(t *testing.T) {
 	cases := []struct {
 		name               string
 		sessionProvider    string
+		gcSession          string
 		agent              *config.Agent
 		wantSkillsKey      bool // expect FPExtra["skills:plan"] populated
 		wantMaterializeCmd bool // expect PreStart ends with materialize-skills invocation
@@ -125,11 +129,37 @@ func TestResolveTemplateSkillsIntegration(t *testing.T) {
 			wantSkillsKey:      false,
 			wantMaterializeCmd: false,
 		},
+		{
+			name:      "GC_SESSION k8s over an empty [session] provider ineligible",
+			gcSession: "k8s",
+			agent: &config.Agent{
+				Name:     "pod-polecat",
+				Scope:    "city",
+				Provider: "claude",
+				WorkDir:  ".gc/worktrees/pod-polecat-1",
+			},
+			wantSkillsKey:      false,
+			wantMaterializeCmd: false,
+		},
+		{
+			name:            "GC_SESSION tmux over a k8s [session] provider eligible",
+			sessionProvider: "k8s",
+			gcSession:       "tmux",
+			agent: &config.Agent{
+				Name:     "host-polecat",
+				Scope:    "city",
+				Provider: "claude",
+				WorkDir:  ".gc/worktrees/host-polecat-1",
+			},
+			wantSkillsKey:      true,
+			wantMaterializeCmd: true,
+		},
 	}
 
 	for _, c := range cases {
 		c := c
 		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("GC_SESSION", c.gcSession)
 			params := makeParams(c.sessionProvider)
 			tp, err := resolveTemplate(params, c.agent, c.agent.QualifiedName(), nil)
 			if err != nil {
