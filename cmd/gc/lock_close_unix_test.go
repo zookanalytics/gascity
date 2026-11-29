@@ -7,6 +7,7 @@ package main
 // belongs to. syscall.Dup makes that copy without a fork, so these tests hold it
 // for as long as they need instead of racing a real child's exec.
 import (
+	"errors"
 	"syscall"
 	"testing"
 
@@ -55,4 +56,24 @@ func TestSupervisorLockCloseReleasesWhileADescriptorCopyIsOpen(t *testing.T) {
 func TestSnapshotDirLockCloseReleasesWhileADescriptorCopyIsOpen(t *testing.T) {
 	to := t.TempDir()
 	closeReleasesWhileADescriptorCopyIsOpen(t, func() (*filelock.File, error) { return lockSnapshotDir(to) })
+}
+
+// A managed Dolt start or recovery that forks while it holds the lifecycle
+// lock: the next lifecycle operation must find the lock its holder released.
+func TestManagedDoltLifecycleLockCloseReleasesWhileADescriptorCopyIsOpen(t *testing.T) {
+	cityPath := recoveryCityPath(t)
+	closeReleasesWhileADescriptorCopyIsOpen(t, func() (*filelock.File, error) {
+		lockFile, _, err := openManagedDoltLifecycleLock(cityPath)
+		if err != nil {
+			return nil, err
+		}
+		held, err := tryManagedDoltLifecycleLock(lockFile)
+		if err == nil && held == nil {
+			err = errors.New("the managed dolt lifecycle lock is busy")
+		}
+		if err != nil {
+			return nil, errors.Join(err, lockFile.Close())
+		}
+		return held, nil
+	})
 }

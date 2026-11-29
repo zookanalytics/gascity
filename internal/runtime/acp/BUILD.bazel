@@ -59,6 +59,7 @@ go_test(
         "fixture_windows_test.go",
         "interrupt_test.go",
         "lifecycle_lock_open_windows_test.go",
+        "lifecycle_lock_unix_test.go",
         "meta_privacy_test.go",
         "permission_test.go",
         "pipe_error_test.go",

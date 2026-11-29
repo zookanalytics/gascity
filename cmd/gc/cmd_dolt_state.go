@@ -445,14 +445,14 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", guardErr) //nolint:errcheck
 				return errExit
 			}
-			lock, _, lockErr := openManagedDoltLifecycleLock(cityPath)
+			lockFile, _, lockErr := openManagedDoltLifecycleLock(cityPath)
 			if lockErr != nil {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", lockErr) //nolint:errcheck
 				return errExit
 			}
-			locked, lockErr := tryManagedDoltLifecycleLock(lock)
-			if lockErr != nil || !locked {
-				releaseManagedDoltLifecycleLock(lock)
+			lock, lockErr := tryManagedDoltLifecycleLock(lockFile)
+			if lockErr != nil || lock == nil {
+				_ = lockFile.Close()
 				if lockErr == nil {
 					lockErr = fmt.Errorf("managed dolt lifecycle is busy")
 				}
