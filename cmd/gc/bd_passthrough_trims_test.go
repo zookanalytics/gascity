@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/builtinpacks"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/featureflags"
@@ -183,6 +184,17 @@ func TestGcBdPassthroughRunsNoFullConfigLoad(t *testing.T) {
 				// env builders take the recovery path, which loads the city to
 				// enumerate the scopes a health check visits.
 				writeReachableManagedDoltState(t, cityDir)
+				// The canonical endpoint config gc writes for a managed city. With
+				// it the env builders resolve the Dolt target from the published
+				// state, as on a running city. Without it they validate that state
+				// with validDoltRuntimeState, whose ownership probe cannot place
+				// the stand-in server (this test process): it polls for half a
+				// second each time, forking ps and lsof every round on darwin.
+				writeCanonicalScopeConfig(t, cityDir, contract.ConfigState{
+					IssuePrefix:    "demo",
+					EndpointOrigin: contract.EndpointOriginManagedCity,
+					EndpointStatus: contract.EndpointStatusVerified,
+				})
 				args := append(shape.setup(t, cityDir), argv.args...)
 				before := snapBdTrimCounters()
 				var stdout, stderr bytes.Buffer
