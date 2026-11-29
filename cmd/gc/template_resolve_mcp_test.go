@@ -122,6 +122,18 @@ args = ["notes-mcp"]
 		}
 	})
 
+	t.Run("GC_SESSION runtime that cannot deliver hard errors naming it", func(t *testing.T) {
+		t.Setenv("GC_SESSION", "k8s")
+		agent := &config.Agent{Name: "mayor", Scope: "city", Provider: "gemini"}
+		_, err := resolveTemplate(buildParams(""), agent, agent.QualifiedName(), nil)
+		if err == nil {
+			t.Fatal("expected undeliverable MCP error, got nil")
+		}
+		if !strings.Contains(err.Error(), "effective MCP cannot be delivered") || !strings.Contains(err.Error(), `session provider "k8s"`) {
+			t.Fatalf("error = %v, want the undeliverable MCP error naming k8s", err)
+		}
+	})
+
 	t.Run("unsupported provider starts without shared MCP", func(t *testing.T) {
 		agent := &config.Agent{Name: "worker", Scope: "city", Provider: "copilot"}
 		tp, err := resolveTemplate(buildParams("tmux"), agent, agent.QualifiedName(), nil)
