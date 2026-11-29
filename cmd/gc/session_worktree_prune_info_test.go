@@ -639,6 +639,8 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderHoldingADirtyWorktree(t *t
 	for _, tc := range []struct {
 		name       string
 		dirty      bool // the nested worktree has uncommitted changes
+		detached   bool // the nested worktree's HEAD holds a commit no ref reaches
+		reachErr   bool // whether its HEAD is reachable cannot be read
 		gitDirErr  bool // the nested worktree's private git directory cannot be read
 		clone      bool // the nested checkout is a clone, not a worktree
 		bare       bool // the nested directory is a bare repository, not a checkout
@@ -648,6 +650,8 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderHoldingADirtyWorktree(t *t
 	}{
 		{name: "a nested worktree with uncommitted changes", dirty: true, wantLog: "has uncommitted changes"},
 		{name: "a clean nested worktree", wantPrune: true},
+		{name: "a nested worktree whose HEAD holds a commit no ref reaches", detached: true, wantLog: "holds commits no branch, tag or remote-tracking ref reaches"},
+		{name: "a nested worktree whose reachability cannot be read", reachErr: true, wantLog: "cannot read whether checkout"},
 		{name: "a nested worktree whose provenance cannot be read", gitDirErr: true, wantLog: "cannot read its worktree provenance"},
 		{name: "a nested clone", clone: true, wantLog: "would be deleted with every commit in it"},
 		{name: "a bare repository", bare: true, wantLog: "would be deleted with every commit in it"},
@@ -686,7 +690,10 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderHoldingADirtyWorktree(t *t
 				}
 				t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
 			}
-			nestedProbe := &fakeGitProbe{isRepo: true, hasUncommitted: tc.dirty}
+			nestedProbe := &fakeGitProbe{isRepo: true, hasUncommitted: tc.dirty, hasUnreachable: tc.detached}
+			if tc.reachErr {
+				nestedProbe.unreachableErr = errors.New("git log failed")
+			}
 			if tc.gitDirErr {
 				nestedProbe.gitDirErr = errors.New("git rev-parse --git-dir failed")
 			}

@@ -29,6 +29,7 @@ type gitProbe interface {
 	CurrentBranch() (string, error)
 	HasUncommittedWork() bool
 	HasUnpushedCommitsResult() (bool, error)
+	HasUnreachableCommitsResult() (bool, error)
 	WorktreeList() ([]git.Worktree, error)
 	WorktreeRemove(path string, force bool) error
 }
@@ -208,8 +209,11 @@ func closedSessionPrunesWorkerDir(info sessionpkg.Info, cfg *config.City) bool {
 // points at.
 //
 // A worktree (a `.git` file) keeps the folder while it has uncommitted
-// changes, or while its state cannot be read. Its commits live in its
-// repository, which keeps the folder itself when it is stored beneath it. A
+// changes, while its HEAD holds a commit no branch, tag or remote-tracking ref
+// reaches, or while either cannot be read. Its commits live in its
+// repository, which keeps the folder itself when it is stored beneath it, but
+// a commit only a detached HEAD reaches goes once git prunes the removed
+// worktree and collects what nothing reaches. A
 // worktree `gc worktree ensure` provisioned keeps the folder too, as
 // managedWorktreeRefusal keeps the folder itself, because only its owner
 // removes it, and the provisioner refuses a path inside a registered worktree
@@ -253,6 +257,15 @@ func nestedCheckoutRefusal(workerDir string) string {
 		}
 		if gp.HasUncommittedWork() {
 			refusal = fmt.Sprintf("checkout %s beneath it has uncommitted changes, or its state cannot be read", checkout)
+			return fs.SkipAll
+		}
+		unreachable, err := gp.HasUnreachableCommitsResult()
+		switch {
+		case err != nil:
+			refusal = fmt.Sprintf("cannot read whether checkout %s beneath it holds commits no ref reaches: %v", checkout, err)
+			return fs.SkipAll
+		case unreachable:
+			refusal = fmt.Sprintf("checkout %s beneath it holds commits no branch, tag or remote-tracking ref reaches", checkout)
 			return fs.SkipAll
 		}
 		return nil

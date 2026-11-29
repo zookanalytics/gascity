@@ -70,6 +70,8 @@ type fakeGitProbe struct {
 	hasUncommitted   bool
 	hasUnpushed      bool
 	unpushedErr      error
+	hasUnreachable   bool
+	unreachableErr   error
 	worktrees        []git.Worktree
 	worktreeListErr  error
 	worktreeRemove   func(path string, force bool) error
@@ -81,6 +83,10 @@ type fakeGitProbe struct {
 func (f *fakeGitProbe) IsRepo() bool { return f.isRepo }
 func (f *fakeGitProbe) GitDir() (string, error) {
 	return f.gitDir, f.gitDirErr
+}
+
+func (f *fakeGitProbe) HasUnreachableCommitsResult() (bool, error) {
+	return f.hasUnreachable, f.unreachableErr
 }
 
 func (f *fakeGitProbe) CurrentBranch() (string, error) {

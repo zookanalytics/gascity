@@ -308,9 +308,10 @@ func TestWorktreeRereadBlocksPrune(t *testing.T) {
 // TestSessionCloseKeepsAWorkerDirThatHoldsWork pins the step's safety rules
 // over real git on a hand-started session whose agent prunes: its folder goes
 // when it holds nothing to lose, and stays when it holds a registered worktree
-// with uncommitted changes, a repository with a commit no other repository
-// has, whether a bare clone or a checkout whose git directory sits beside it
-// under another name, or when an open session records it as its own work dir.
+// with uncommitted changes, a nested checkout whose detached HEAD alone
+// reaches a commit, a repository with a commit no other repository has,
+// whether a bare clone or a checkout whose git directory sits beside it under
+// another name, or when an open session records it as its own work dir.
 // An agent that sets nothing keeps a hand-started session's folder.
 func TestSessionCloseKeepsAWorkerDirThatHoldsWork(t *testing.T) {
 	yes := true
@@ -332,6 +333,10 @@ func TestSessionCloseKeepsAWorkerDirThatHoldsWork(t *testing.T) {
 	runGit(t, c.rigRoot, "init", "--separate-git-dir", filepath.Join(separate, "worktrees", "scratch-store"), scratch)
 	runGit(t, scratch, append(commitAs, "commit", "--allow-empty", "-m", "kept only here")...)
 	scratchCommit := strings.TrimSpace(runGit(t, scratch, "rev-parse", "HEAD"))
+	detached := c.worktree(filepath.Join(c.helperWT, "holds-a-detached-commit"))
+	review := c.worktree(filepath.Join(detached, "worktrees", "review"))
+	runGit(t, review, append(commitAs, "commit", "--allow-empty", "-m", "only its HEAD reaches this")...)
+	detachedCommit := strings.TrimSpace(runGit(t, review, "rev-parse", "HEAD"))
 	for _, tc := range []struct {
 		name   string
 		dir    string
@@ -344,6 +349,7 @@ func TestSessionCloseKeepsAWorkerDirThatHoldsWork(t *testing.T) {
 		{"a dirty nested worktree", dirty, &yes, false, true},
 		{"a bare clone holding a commit only it has", bare, &yes, false, true},
 		{"a checkout's git directory under another name", separate, &yes, false, true},
+		{"a nested checkout whose detached HEAD alone reaches a commit", detached, &yes, false, true},
 		{"a folder an open session works in", c.worktree(filepath.Join(c.helperWT, "shared")), &yes, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -363,6 +369,9 @@ func TestSessionCloseKeepsAWorkerDirThatHoldsWork(t *testing.T) {
 	assertFolder(t, change, true, "")
 	runGit(t, saved, "cat-file", "-e", savedCommit+"^{commit}")
 	runGit(t, scratch, "cat-file", "-e", scratchCommit+"^{commit}")
+	if head := strings.TrimSpace(runGit(t, review, "rev-parse", "HEAD")); head != detachedCommit {
+		t.Fatalf("the nested checkout's HEAD = %s, want %s kept", head, detachedCommit)
+	}
 }
 
 // TestSessionCloseKeepsAFolderTheNextSessionRecordsUnderAnyKey pins that the
