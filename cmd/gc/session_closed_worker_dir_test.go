@@ -1,0 +1,295 @@
+package main
+
+import (
+	"context"
+	"io"
+	"maps"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
+)
+
+// closedWorkerDirCity is a city whose controller folds a bead event feed into
+// session list transitions (sessionListFeed), over a rig with real git
+// worktrees (cliPruneCity), and runs each closed session's worker_dir reclaim
+// synchronously in place of closedWorkerDirDispatch's goroutine.
+type closedWorkerDirCity struct {
+	*cliPruneCity
+	feed *sessionListFeed
+	cfg  *config.City
+}
+
+func newClosedWorkerDirCity(t *testing.T) *closedWorkerDirCity {
+	t.Helper()
+	return newClosedWorkerDirCityOver(t, newSessionListFeedOver(t, sessionListTestBacking(t)))
+}
+
+// newAtomicClosedWorkerDirCity is newClosedWorkerDirCity over a backing with
+// the atomic terminal close the v2 close's row writer requires. Its feed has
+// no MemStore backing to close in as another process.
+func newAtomicClosedWorkerDirCity(t *testing.T) *closedWorkerDirCity {
+	t.Helper()
+	countBeadCloseAutocloseDispatches(t)
+	ep := events.NewFake()
+	cache := beads.NewCachingStore(beads.NewAtomicCloseMemStore(), cacheChangeRecorder(ep))
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	cs := &controllerState{cityBeadStore: cache, eventProv: ep, pokeCh: make(chan struct{}, 1)}
+	return newClosedWorkerDirCityOver(t, &sessionListFeed{t: t, cs: cs, ep: ep, cache: cache})
+}
+
+func newClosedWorkerDirCityOver(t *testing.T, feed *sessionListFeed) *closedWorkerDirCity {
+	t.Helper()
+	c := newCLIPruneCity(t)
+	cfg, err := loadCityConfig(c.cityDir)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	feed.cs.cityPath = c.cityDir
+	feed.cs.cfg = cfg
+	orig := closedWorkerDirDispatch
+	closedWorkerDirDispatch = func(fn func()) { fn() }
+	t.Cleanup(func() { closedWorkerDirDispatch = orig })
+	return &closedWorkerDirCity{cliPruneCity: c, feed: feed, cfg: cfg}
+}
+
+// helperPrunes sets the helper agent's prune_worker_dir.
+func (c *closedWorkerDirCity) helperPrunes(prune *bool) {
+	c.t.Helper()
+	for i := range c.cfg.Agents {
+		if c.cfg.Agents[i].Name == "helper" {
+			c.cfg.Agents[i].PruneWorkerDir = prune
+			return
+		}
+	}
+	c.t.Fatal("the city has no helper agent")
+}
+
+// open creates an open helper session, helper-1, working in a fresh worktree
+// of the rig, through the controller's cache, and delivers its events.
+func (c *closedWorkerDirCity) open(meta map[string]string) (beads.Bead, string) {
+	c.t.Helper()
+	dir := c.worktree(filepath.Join(c.helperWT, "helper-1"))
+	b := c.sessionIn(c.feed.cache, "helper-1", dir, meta)
+	c.feed.deliver()
+	return b, dir
+}
+
+// info is the controller's projection of the session row id.
+func (c *closedWorkerDirCity) info(id string) sessionpkg.Info {
+	c.t.Helper()
+	info, err := sessionpkg.NewStore(beads.SessionStore{Store: c.feed.cache}).Get(id)
+	if err != nil {
+		c.t.Fatalf("Get(%s): %v", id, err)
+	}
+	return info
+}
+
+// closeAsAnotherProcess closes id in the backing, as a command run as its own
+// process does, and records the bead event its writer emits.
+func (c *closedWorkerDirCity) closeAsAnotherProcess(eventType, actor, id string) {
+	c.t.Helper()
+	if err := c.feed.backing.Close(id); err != nil {
+		c.t.Fatalf("close %s in the backing: %v", id, err)
+	}
+	row, err := c.feed.backing.Get(id)
+	if err != nil {
+		c.t.Fatalf("Get(%s): %v", id, err)
+	}
+	c.feed.record(eventType, actor, row)
+}
+
+var poolSession = map[string]string{"pool_managed": "true", "session_origin": ""}
+
+// TestSessionCloseRemovesTheWorkerDirItsAgentAsksFor pins the controller's
+// one worker_dir step on a session close its bead event watcher sees: with
+// nothing set, a pool session's folder goes and a hand-started session's
+// stays; an agent's prune_worker_dir decides either way; and
+// auto_prune_worker_dir = false keeps every folder.
+func TestSessionCloseRemovesTheWorkerDirItsAgentAsksFor(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name    string
+		meta    map[string]string
+		agent   *bool
+		cityOff bool
+		stays   bool
+	}{
+		{name: "a pool session of an agent that sets nothing", meta: poolSession},
+		{name: "a hand-started session of an agent that sets nothing", stays: true},
+		{name: "a hand-started session of an agent that prunes", agent: &yes},
+		{name: "a pool session of an agent that keeps", meta: poolSession, agent: &no, stays: true},
+		{name: "an agent that prunes in a city that keeps every folder", agent: &yes, cityOff: true, stays: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newClosedWorkerDirCity(t)
+			c.helperPrunes(tc.agent)
+			if tc.cityOff {
+				c.cfg.Daemon.AutoPruneWorkerDir = &no
+			}
+			b, dir := c.open(tc.meta)
+			if err := c.feed.cache.Close(b.ID); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			c.feed.deliver()
+			assertFolder(t, dir, tc.stays, "")
+		})
+	}
+}
+
+// TestEveryWritersSessionCloseReachesTheWorkerDirStep pins that the step acts
+// on a close whichever writer made it, since each reaches the watcher as a
+// bead event: a command run as its own process, a bd hook's closing update,
+// and the closes the controller's own store writes, the API's, a v2 close's,
+// a legacy close's and the rollback of a session that never started.
+func TestEveryWritersSessionCloseReachesTheWorkerDirStep(t *testing.T) {
+	yes := true
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		atomic bool // the store has the v2 close's atomic terminal close
+		close  func(t *testing.T, c *closedWorkerDirCity, id string)
+	}{
+		{"gc session close run as its own process", false, func(_ *testing.T, c *closedWorkerDirCity, id string) {
+			c.closeAsAnotherProcess(events.BeadClosed, "gc", id)
+		}},
+		{"a bd hook's closing update", false, func(_ *testing.T, c *closedWorkerDirCity, id string) {
+			c.closeAsAnotherProcess(events.BeadUpdated, "bd", id)
+		}},
+		{"the API's close", false, func(t *testing.T, c *closedWorkerDirCity, id string) {
+			mgr := sessionpkg.NewManagerWithOptions(beads.SessionStore{Store: c.feed.cache}, runtime.NewFake(), sessionpkg.WithCityPath(c.cityDir))
+			if err := mgr.Close(context.Background(), testOperatorIn(t, c.cityDir), id); err != nil {
+				t.Fatalf("Manager.Close: %v", err)
+			}
+		}},
+		{"a v2 close", true, func(t *testing.T, c *closedWorkerDirCity, id string) {
+			// The v2 close's row writer (fencedWriter.closeRow) closes through
+			// a store whose reads of the row go to the backing.
+			fresh := freshRowStore{blindWriteRefusingStore: blindWriteRefusingStore{inner: c.feed.cache}, cache: c.feed.cache}
+			closed, err := sessionFrontDoor(fresh).CloseWithMetadataIfMatch(id, func(sessionpkg.Info, sessionpkg.PersistedResponse) (sessionpkg.MetadataPatch, bool) {
+				return sessionpkg.MetadataPatch{"close_reason": "drained"}, true
+			})
+			if err != nil || !closed {
+				t.Fatalf("CloseWithMetadataIfMatch = %v, %v; want the row closed", closed, err)
+			}
+		}},
+		{"a legacy close", false, func(t *testing.T, c *closedWorkerDirCity, id string) {
+			if !closeSeat(c.feed.cache, nil, c.info(id), closeWhy{reason: "orphaned", gate: closeReleasing}, now, io.Discard) {
+				t.Fatal("closeSeat did not close the row")
+			}
+		}},
+		{"the rollback of a session that never started", false, func(t *testing.T, c *closedWorkerDirCity, id string) {
+			if !closeSeat(c.feed.cache, nil, c.info(id), closeWhy{reason: string(sessionpkg.StateFailedCreate), gate: closeRollback}, now, io.Discard) {
+				t.Fatal("closeSeat did not roll the row back")
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newCity := newClosedWorkerDirCity
+			if tc.atomic {
+				newCity = newAtomicClosedWorkerDirCity
+			}
+			c := newCity(t)
+			c.helperPrunes(&yes)
+			b, dir := c.open(nil)
+			tc.close(t, c, b.ID)
+			c.feed.deliver()
+			if !c.info(b.ID).Closed {
+				t.Fatal("the row is still open; the scenario is vacuous")
+			}
+			assertFolder(t, dir, false, "")
+		})
+	}
+}
+
+// TestSessionCloseRunsTheWorkerDirStepOffTheWatcher pins that the watcher
+// hands a close to closedWorkerDirDispatch rather than removing the folder on
+// its own goroutine, and that the handed-off reclaim removes it.
+func TestSessionCloseRunsTheWorkerDirStepOffTheWatcher(t *testing.T) {
+	c := newClosedWorkerDirCity(t)
+	var handed []func()
+	closedWorkerDirDispatch = func(fn func()) { handed = append(handed, fn) }
+	b, dir := c.open(poolSession)
+	if err := c.feed.cache.Close(b.ID); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	c.feed.deliver()
+	if len(handed) != 1 {
+		t.Fatalf("the watcher handed %d reclaims to the dispatch, want 1", len(handed))
+	}
+	assertFolder(t, dir, true, "")
+	handed[0]()
+	assertFolder(t, dir, false, "")
+}
+
+// TestSessionCloseKeepsAFolderASessionOpenedSinceRecords pins the step's late
+// read: a session that opens in the folder after the reclaim listed the open
+// sessions, while it probes the folder, as a pool slot's next session can,
+// keeps it.
+func TestSessionCloseKeepsAFolderASessionOpenedSinceRecords(t *testing.T) {
+	c := newClosedWorkerDirCity(t)
+	b, dir := c.open(poolSession)
+	orig := pruneWorktree
+	t.Cleanup(func() { pruneWorktree = orig })
+	probed := 0
+	pruneWorktree = func(info sessionpkg.Info, cityPath string, cfg *config.City, liveness worktreeLivenessInputs, stderr io.Writer) {
+		probed++
+		c.sessionIn(c.feed.cache, "helper-2", dir, maps.Clone(poolSession))
+		orig(info, cityPath, cfg, liveness, stderr)
+	}
+	if err := c.feed.cache.Close(b.ID); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	c.feed.deliver()
+	if probed != 1 {
+		t.Fatalf("prunes = %d, want 1", probed)
+	}
+	assertFolder(t, dir, true, "")
+}
+
+// TestWorktreeRereadBlocksPrune pins the prune's last gate: another open
+// session the late read lists in the folder keeps it, and so does a late read
+// that fails, while a late read that lists only the closing session's own
+// directory, or none, removes it.
+func TestWorktreeRereadBlocksPrune(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reread    func(workerDir string) ([]sessionWorkDir, error)
+		wantPrune bool
+	}{
+		{name: "no late read", wantPrune: true},
+		{name: "another session records the folder", reread: func(dir string) ([]sessionWorkDir, error) {
+			return []sessionWorkDir{{sessionID: "session-2", dir: dir}}, nil
+		}},
+		{name: "another session records a directory beneath it", reread: func(dir string) ([]sessionWorkDir, error) {
+			return []sessionWorkDir{{sessionID: "session-2", dir: filepath.Join(dir, "sub")}}, nil
+		}},
+		{name: "the late read fails", reread: func(string) ([]sessionWorkDir, error) {
+			return nil, io.ErrUnexpectedEOF
+		}},
+		{name: "only the closing session records it", wantPrune: true, reread: func(dir string) ([]sessionWorkDir, error) {
+			return []sessionWorkDir{{sessionID: "session-1", dir: dir}}, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newPruneFixture(t)
+			rigProbe := &fakeGitProbe{isRepo: true}
+			fx.setProbe(fx.rigRoot, rigProbe)
+			liveness := livePruneAllowed()
+			if tc.reread != nil {
+				liveness.reread = func() ([]sessionWorkDir, error) { return tc.reread(fx.workerDir) }
+			}
+			pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, liveness, io.Discard)
+			if rigProbe.removeInvoked != tc.wantPrune {
+				t.Fatalf("WorktreeRemove invoked = %v, want %v", rigProbe.removeInvoked, tc.wantPrune)
+			}
+		})
+	}
+}
