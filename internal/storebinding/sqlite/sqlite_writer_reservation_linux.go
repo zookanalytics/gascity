@@ -237,7 +237,7 @@ var lockSQLiteOFD = func(file *os.File, lockType int, start, length int64) error
 
 // unlockSQLiteOFD releases every OFD lock file's open file description holds
 // on it.
-func unlockSQLiteOFD(file *os.File) error {
+var unlockSQLiteOFD = func(file *os.File) error {
 	return unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{
 		Type:   int16(unix.F_UNLCK),
 		Whence: int16(unix.SEEK_SET),
@@ -334,16 +334,19 @@ func (r *linuxSQLiteWriterReservation) Release() error {
 // closeFile closes *file and clears it, first releasing its OFD locks when
 // it holds them (locked). Closing alone would leave those locks held while a
 // child this process forked has yet to exec, because they belong to the open
-// file description the child's copy of the descriptor shares. The close
-// releases them too, so an unlock error is not reported; a close that fails
-// keeps *file for a retried Release.
+// file description the child's copy of the descriptor shares. An unlock that
+// fails is reported with any close error, and the descriptor is closed all the
+// same, so its locks last until the last copy of it closes. A close that fails
+// keeps *file for a retried Release, which unlocks it again.
 func (r *linuxSQLiteWriterReservation) closeFile(file **os.File, locked bool, boundary, label string, errs *[]error) {
 	if *file == nil {
 		return
 	}
 	observeSQLiteBoundary("reservation-release-" + boundary + "-before")
 	if locked {
-		_ = unlockSQLiteOFD(*file)
+		if err := unlockSQLiteOFD(*file); err != nil {
+			*errs = append(*errs, fmt.Errorf("unlocking %s: %w", label, err))
+		}
 	}
 	if err := closeSQLiteReservationFile(*file); err != nil {
 		*errs = append(*errs, fmt.Errorf("closing %s: %w", label, err))

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -193,6 +194,83 @@ func TestLinuxSQLiteWriterReservationReleaseRetriesInjectedCloseFailure(t *testi
 	}
 	if calls != 2 {
 		t.Fatalf("close calls = %d, want 2", calls)
+	}
+}
+
+// TestLinuxSQLiteWriterReservationReleaseReportsInjectedUnlockFailure covers
+// an unlock that fails. Release reports it and still closes the descriptor.
+// When the close fails too, Release keeps the descriptor, and the retried
+// Release unlocks it again before it closes it.
+func TestLinuxSQLiteWriterReservationReleaseReportsInjectedUnlockFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failClose bool
+	}{
+		{name: "close succeeds"},
+		{name: "close fails too", failClose: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), graphFilename)
+			if err := os.WriteFile(path, sqliteHeaderForTest(1, 1), 0o600); err != nil {
+				t.Fatalf("writing SQLite source: %v", err)
+			}
+			database, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatalf("opening SQLite source: %v", err)
+			}
+			reservation := &linuxSQLiteWriterReservation{database: database}
+			unlockFailure := errors.New("injected unlock failure")
+			closeFailure := errors.New("injected close failure")
+			originalUnlock := unlockSQLiteOFD
+			originalClose := closeSQLiteReservationFile
+			unlocks, closes := 0, 0
+			unlockSQLiteOFD = func(file *os.File) error {
+				unlocks++
+				if unlocks == 1 {
+					return unlockFailure
+				}
+				return originalUnlock(file)
+			}
+			closeSQLiteReservationFile = func(file *os.File) error {
+				closes++
+				if tc.failClose && closes == 1 {
+					return closeFailure
+				}
+				return originalClose(file)
+			}
+			t.Cleanup(func() {
+				unlockSQLiteOFD = originalUnlock
+				closeSQLiteReservationFile = originalClose
+				_ = reservation.Release()
+			})
+
+			err = reservation.Release()
+			if !errors.Is(err, unlockFailure) {
+				t.Fatalf("releasing with a failed unlock = %v, want the unlock failure", err)
+			}
+			if !strings.Contains(err.Error(), "unlocking SQLite rollback writer lock") {
+				t.Fatalf("release error %q does not name the lock it failed to unlock", err)
+			}
+			if got := errors.Is(err, closeFailure); got != tc.failClose {
+				t.Fatalf("release error %v reports the close failure: %v, want %v", err, got, tc.failClose)
+			}
+			if kept := reservation.database != nil; kept != tc.failClose {
+				t.Fatalf("reservation kept its database descriptor: %v, want %v", kept, tc.failClose)
+			}
+			if err := reservation.Release(); err != nil {
+				t.Fatalf("retrying the release: %v", err)
+			}
+			if reservation.database != nil {
+				t.Fatal("reservation kept its database descriptor after the retry")
+			}
+			want := 1
+			if tc.failClose {
+				want = 2
+			}
+			if unlocks != want || closes != want {
+				t.Fatalf("unlock and close calls = %d and %d, want %d of each", unlocks, closes, want)
+			}
+		})
 	}
 }
 
