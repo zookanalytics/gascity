@@ -25,7 +25,9 @@ import (
 // (dueOn). Its pending release is dropped, and the wait's start and its end
 // each begin a new episode. A trigger still unclaimed when it is due after
 // TriggerAlert counted nudges raises AlertTriggerUnanswered, once per entry,
-// ahead of its recycle.
+// ahead of its recycle. A continuation, and a named seat's ready work
+// (KindReady), is never recycled or released: past its threshold it raises
+// its alert once and is nudged at Cap.
 //
 // Before acting, on a pass that may act on the seat, the seat's rate-limit
 // episode takes its step (rateLimit): it opens on an answered refusal, paces
@@ -173,13 +175,17 @@ func Decide(prev Record, obs Observation, p Policy) Decision {
 				d.Actions = append(d.Actions, Recycle{Key: e.Key})
 			}
 			nudge(false)
-		case e.Kind == KindContinuation:
+		case e.Kind == KindContinuation || e.Kind == KindReady:
 			if nudged {
 				continue
 			}
 			if !e.Escalated {
 				e.Escalated = true
-				d.Actions = append(d.Actions, Alert{Key: e.Key, Reason: AlertContinuationUnanswered})
+				reason := AlertContinuationUnanswered
+				if e.Kind == KindReady {
+					reason = AlertReadyUnanswered
+				}
+				d.Actions = append(d.Actions, Alert{Key: e.Key, Reason: reason})
 			}
 			nudge(false)
 		case e.Rung == RungClaimed:

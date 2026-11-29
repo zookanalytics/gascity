@@ -21,6 +21,7 @@ const (
 	// for and still has not claimed it a Base later is not slow to start.
 	DefaultTriggerAlertThreshold = 1
 	DefaultContinuationThreshold = 6 // continuation/assigned: then alert (keep nudging at Cap)
+	DefaultReadyThreshold        = 3 // ready/assigned: then alert (keep nudging at Cap)
 	DefaultClaimedThreshold      = 3 // claim/claimed: then release
 	DefaultStartedThreshold      = 6 // claim/started: then recycle, or escalate
 
@@ -35,7 +36,8 @@ const (
 // hourly forever, a 10m cap while the provider is degraded, a day between
 // the nudges of a wait on a person whose seat's newest turn completed,
 // R = 1, a trigger escalated with its second counted nudge (4m30s in) and
-// recycled with its fourth (22m30s); and the rate-limit episode's: 2
+// recycled with its fourth (22m30s), a named seat's ready work alerted with
+// its fourth (22m30s) and nudged hourly after; and the rate-limit episode's: 2
 // refusals in a row open one, confirmed after 10m by a refusal of a nudge
 // delivered since, one fresh restart per seat per hour and per provider per
 // 30m, and closed stale 70m after its newest answered refusal ended (an
@@ -53,6 +55,7 @@ func DefaultPolicy() Policy {
 		Threshold: map[Kind]map[Rung]int{
 			KindTrigger:      {RungAssigned: DefaultTriggerThreshold},
 			KindContinuation: {RungAssigned: DefaultContinuationThreshold},
+			KindReady:        {RungAssigned: DefaultReadyThreshold},
 			KindClaim:        {RungClaimed: DefaultClaimedThreshold, RungStarted: DefaultStartedThreshold},
 		},
 		MaxRecycles:             DefaultMaxRecycles,

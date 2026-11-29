@@ -3042,8 +3042,9 @@ type DaemonConfig struct {
 	// controller restart.
 	SessionReconciler string `toml:"session_reconciler,omitempty" jsonschema:"enum=legacy,enum=v2,enum=off,enum=auto,enum=require"`
 	// WorkLadder selects how the v2 reconciler paces outstanding work on pool
-	// seats. "on" (default) runs the work-progress ladder: nudges back off from
-	// 3 to 60 minutes and never stop, a started claim is recycled at most once
+	// seats and configured named sessions. "on" (default) runs the
+	// work-progress ladder: nudges back off from 3 to 60 minutes and never
+	// stop, a started claim is recycled at most once
 	// and then escalated, and an unstarted claim is released after its third
 	// unanswered nudge (a nudge the seat could not take, such as one held at
 	// a permission prompt, does not count). A claim whose metadata
@@ -3066,9 +3067,16 @@ type DaemonConfig struct {
 	// seat stays paced until its provider serves it. Every move is a
 	// work.rate_limited event, on which a pack may hold the provider through
 	// provider-health.json. Seats whose turns cannot be read are judged on
-	// their activity alone. "off" runs the three backstops it replaced
-	// (idle-claim, continuation, execution) instead: the rollback. Read on
-	// every pass, so a config reload applies. Legacy ignores it.
+	// their activity alone. A configured named session is paced only for work
+	// bd reports ready that is assigned to it, or routed to its template when
+	// its agent declares no scale_check, while it holds no claim in progress
+	// other than a graph.v2 workflow root: it is nudged with its agent's nudge
+	// (a built-in `gc hook --claim` line when that nudge acks a drain),
+	// alerted once with its fourth nudge, and never recycled, released or
+	// restarted. "off" runs the three backstops it replaced (idle-claim,
+	// continuation, execution) instead, which pace pool seats only: the
+	// rollback. Read on every pass, so a config reload applies. Legacy
+	// ignores it.
 	WorkLadder string `toml:"work_ladder,omitempty" jsonschema:"default=on,enum=on,enum=off"`
 	// AutoRestartOnDrift controls whether `gc start` automatically restarts
 	// the supervisor when it detects the running supervisor's binary or

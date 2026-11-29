@@ -2075,8 +2075,10 @@ func TestLadderGovernsACollapsedSingletonPoolSeat(t *testing.T) {
 
 // The carve-out stays narrow: a named session that was never a pool seat,
 // a row wearing another row's pool name, and any seat when the config is
-// unknown are not governed.
-func TestLadderLeavesNonPoolNamedSessionsAlone(t *testing.T) {
+// unknown are not paced as pool seats. A configured named session is a named
+// seat instead, which the ladder only nudges about its ready work
+// (work_ladder_named.go); one whose config is unknown is no seat at all.
+func TestLadderPacesNonPoolNamedSessionsOnlyAsNamedSeats(t *testing.T) {
 	cfg := collapsedSingletonCfg()
 	named := func(id, sessionName string) beads.Bead {
 		return beads.Bead{ID: id, Status: "open", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{
@@ -2084,20 +2086,27 @@ func TestLadderLeavesNonPoolNamedSessionsAlone(t *testing.T) {
 		}}
 	}
 	for name, tc := range map[string]struct {
-		cfg *config.City
-		row beads.Bead
+		cfg   *config.City
+		row   beads.Bead
+		named bool
 	}{
-		"reserved named name": {cfg, named("gc-9", config.NamedSessionRuntimeName(cfg.EffectiveCityName(), cfg.Workspace, "poller"))},
-		"another row's name":  {cfg, named("gc-9", PoolSessionName("poller", "gc-8"))},
-		"no config":           {nil, named("gc-9", PoolSessionName("poller", "gc-9"))},
+		"reserved named name": {cfg, named("gc-9", config.NamedSessionRuntimeName(cfg.EffectiveCityName(), cfg.Workspace, "poller")), true},
+		"another row's name":  {cfg, named("gc-9", PoolSessionName("poller", "gc-8")), true},
+		"no config":           {nil, named("gc-9", PoolSessionName("poller", "gc-9")), false},
 		"multi-session pool": {&config.City{
 			Workspace: cfg.Workspace, Agents: []config.Agent{{Name: "poller", MaxActiveSessions: intPtr(3)}},
 			NamedSessions: cfg.NamedSessions,
-		}, named("gc-9", PoolSessionName("poller", "gc-9"))},
+		}, named("gc-9", PoolSessionName("poller", "gc-9")), true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if ladderGoverns(tc.cfg, tc.row) {
-				t.Fatalf("ladderGoverns(%v) = true, want false", tc.row.Metadata)
+			if ladderPoolSeat(tc.cfg, tc.row) {
+				t.Fatalf("ladderPoolSeat(%v) = true, want false", tc.row.Metadata)
+			}
+			if got := ladderNamedSeat(tc.cfg, tc.row); got != tc.named {
+				t.Fatalf("ladderNamedSeat(%v) = %v, want %v", tc.row.Metadata, got, tc.named)
+			}
+			if got := ladderGoverns(tc.cfg, tc.row); got != tc.named {
+				t.Fatalf("ladderGoverns(%v) = %v, want %v", tc.row.Metadata, got, tc.named)
 			}
 		})
 	}
@@ -2144,5 +2153,306 @@ func TestWorkLadderNudgesACollapsedSingletonSeat(t *testing.T) {
 		if call.Method == "Nudge" && call.Message != "configured claim nudge" {
 			t.Fatalf("nudge %q, want the configured claim nudge", call.Message)
 		}
+	}
+}
+
+// namedLadderCity is a ladderCity whose seat is a configured named session
+// of the template "lead" (mode always), not a pool seat. The planner's
+// summary holds the work the test hands the session, as that work stands: the
+// beads assigned to it, ready while open, and the beads routed to its
+// template, while open and unassigned. frozen, once set, is the summary every
+// later pass reads, as a planner that has not caught up would serve it.
+type namedLadderCity struct {
+	*ladderCity
+	assigned []string
+	routed   []string
+	frozen   *allocSummary
+}
+
+// newNamedLadderCity is a running, quiet named seat at generation 7.
+func newNamedLadderCity(t *testing.T) *namedLadderCity {
+	t.Helper()
+	sessions := beads.NewMemStore()
+	stampedMemStore(t, sessions)
+	m := map[string]string{
+		"session_name": ladderSeatName, "configured_named_session": "true", "configured_named_identity": "lead", "alias": "lead",
+		"template": "lead", "state": "active", "generation": "7", "instance_token": "tok-7", "provider": "claude",
+	}
+	row, err := sessions.Create(beads.Bead{Title: "lead", Type: "session", Labels: []string{sessionBeadLabel}, Metadata: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := runningIdleClaimFake(t, ladderSeatName)
+	cityPath := t.TempDir()
+	cfg := &config.City{
+		Workspace:     config.Workspace{Name: "c"},
+		Agents:        []config.Agent{{Name: "lead", Nudge: "Check your hook, then act on it."}},
+		NamedSessions: []config.NamedSession{{Template: "lead", Mode: "always"}},
+	}
+	work := beads.NewMemStore()
+	c := &namedLadderCity{ladderCity: &ladderCity{t: t, sessions: sessions, work: work, sp: sp, rec: events.NewFake(), now: stepsTestNow, start: stepsTestNow, seat: row.ID}}
+	c.env = externalReadsEnv{
+		CityPath: cityPath, CityName: "c", Cfg: cfg, CityStore: blindWriteRefusingStore{inner: sessions}, SP: sp,
+		WorkLegs: testWorkLegs(cityPath, cfg, work, nil),
+	}
+	c.lane, _ = newPoolStepsTestLane(c.env, c.namedSummary, func(r executionStalledRequest) { c.posted = append(c.posted, r) })
+	c.lane.now = func() time.Time { return c.now }
+	c.lane.events = c.rec
+	sp.SetActivity(ladderSeatName, stepsTestNow.Add(-time.Hour))
+	return c
+}
+
+func (c *namedLadderCity) namedSummary() *allocSummary {
+	if c.frozen != nil {
+		s := *c.frozen
+		s.At = c.now
+		return &s
+	}
+	s := &allocSummary{At: c.now, Partial: c.partial, ReadyAssigned: map[storeScopedBeadKey]bool{}}
+	for _, id := range c.assigned {
+		b, err := c.work.Get(id)
+		if err != nil {
+			continue
+		}
+		s.AssignedWork, s.AssignedStores, s.AssignedStoreRefs = append(s.AssignedWork, b), append(s.AssignedStores, c.work), append(s.AssignedStoreRefs, "")
+		if b.Status == "open" {
+			s.ReadyAssigned[storeScopedBeadKey{ID: id}] = true
+		}
+	}
+	for _, id := range c.routed {
+		b, err := c.work.Get(id)
+		if err != nil || b.Status != "open" || b.Assignee != "" {
+			continue
+		}
+		s.NamedRouted = append(s.NamedRouted, namedRoutedWork{Bead: b, StoreRef: "city", Template: "lead"})
+	}
+	return s
+}
+
+// freeze makes the summary as it stands now the one every later pass reads.
+func (c *namedLadderCity) freeze() { c.frozen = c.namedSummary() }
+
+// assign adds an open task assigned to the session's identity, returning its
+// ID.
+func (c *namedLadderCity) assign(title string, meta map[string]string) string {
+	c.t.Helper()
+	b, err := c.work.Create(beads.Bead{Title: title, Type: "task", Assignee: "lead", Metadata: meta})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.assigned = append(c.assigned, b.ID)
+	return b.ID
+}
+
+// route adds an open, unassigned task routed to the session's template,
+// returning its ID.
+func (c *namedLadderCity) route(title string) string {
+	c.t.Helper()
+	b, err := c.work.Create(beads.Bead{Title: title, Type: "task", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "lead"}})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.routed = append(c.routed, b.ID)
+	return b.ID
+}
+
+// take moves bead id to in_progress under assignee, as a hook claim does.
+func (c *namedLadderCity) take(id, assignee string) {
+	c.t.Helper()
+	inProgress := "in_progress"
+	if err := c.work.Update(id, beads.UpdateOpts{Status: &inProgress, Assignee: &assignee}); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// nudgeTexts are the texts the seat was nudged with, in order.
+func (c *ladderCity) nudgeTexts() []string {
+	var out []string
+	for _, call := range c.sp.Calls {
+		if call.Method == "Nudge" && call.Name == ladderSeatName {
+			out = append(out, call.Message)
+		}
+	}
+	return out
+}
+
+// A bead assigned to an idle named session is nudged about on the trigger's
+// schedule, with the agent's configured nudge, and raises ready_unanswered
+// once with its fourth nudge; then the seat is nudged hourly. Nothing else
+// is done about it: the seat is not recycled, released or restarted. Once the
+// session claims the bead its ladder ends.
+func TestWorkLadderNudgesANamedSeatAboutItsAssignedWork(t *testing.T) {
+	c := newNamedLadderCity(t)
+	id := c.assign("assigned", nil)
+	c.run(150*time.Minute, 30*time.Second, nil)
+	want := []time.Duration{halfPast(1), halfPast(4), halfPast(10), halfPast(22), halfPast(82), halfPast(142)}
+	if !reflect.DeepEqual(c.nudgedAt, want) {
+		t.Fatalf("nudges at %v, want %v", c.nudgedAt, want)
+	}
+	for _, text := range c.nudgeTexts() {
+		if text != "Check your hook, then act on it." {
+			t.Fatalf("nudge %q, want the configured one", text)
+		}
+	}
+	if e := c.entry(id); e.Kind != workladder.KindReady || e.Rung != workladder.RungAssigned {
+		t.Fatalf("entry %+v, want %s/%s", e, workladder.KindReady, workladder.RungAssigned)
+	}
+	if got := escalations(c.ladderCity); !reflect.DeepEqual(got, []string{workladder.AlertReadyUnanswered}) {
+		t.Fatalf("escalations %v, want one %s", got, workladder.AlertReadyUnanswered)
+	}
+	if len(c.posted) != 0 || len(c.events(events.WorkReleased)) != 0 || c.row().Metadata["restart_requested"] != "" {
+		t.Fatalf("posted %+v, releases %d, restart_requested %q; want the seat only nudged",
+			c.posted, len(c.events(events.WorkReleased)), c.row().Metadata["restart_requested"])
+	}
+	c.take(id, "lead")
+	c.run(2*time.Hour, time.Minute, nil)
+	if len(c.nudgedAt) != len(want) || len(c.cell().Entries) != 0 {
+		t.Fatalf("after the claim: nudges at %v, cell %+v; want no more nudges and no entry", c.nudgedAt, c.cell())
+	}
+}
+
+// Work routed to the session's template is nudged about too. A configured
+// nudge that acks a drain is not sent to a named session: the claim line
+// stands in for it, so a no-work answer cannot drain the session.
+func TestWorkLadderNudgesANamedSeatAboutWorkRoutedToIt(t *testing.T) {
+	c := newNamedLadderCity(t)
+	c.env.Cfg.Agents[0].Nudge = "Run gc hook --claim --drain-ack --json now."
+	c.route("routed")
+	c.run(5*time.Minute, 30*time.Second, nil)
+	if want := []time.Duration{halfPast(1), halfPast(4)}; !reflect.DeepEqual(c.nudgedAt, want) {
+		t.Fatalf("nudges at %v, want %v", c.nudgedAt, want)
+	}
+	for _, text := range c.nudgeTexts() {
+		if text != ladderClaimedNudge {
+			t.Fatalf("nudge %q, want the claim line %q", text, ladderClaimedNudge)
+		}
+	}
+}
+
+// A nudge re-reads the work live first: work another session took, or a hold
+// parked, since the planner's summary was read is not nudged about, however
+// long that summary still shows it ready.
+func TestWorkLadderRereadsANamedSeatsWork(t *testing.T) {
+	forms := map[string]func(c *namedLadderCity) string{
+		"assigned": func(c *namedLadderCity) string { return c.assign("changed since", nil) },
+		"routed":   func(c *namedLadderCity) string { return c.route("changed since") },
+	}
+	changes := map[string]func(c *namedLadderCity, id string){
+		"taken by another session": func(c *namedLadderCity, id string) { c.take(id, "other-session") },
+		"put on hold": func(c *namedLadderCity, id string) {
+			if err := c.work.Update(id, beads.UpdateOpts{Labels: []string{"hold:external"}}); err != nil {
+				c.t.Fatal(err)
+			}
+		},
+	}
+	for form, handOver := range forms {
+		for change, since := range changes {
+			t.Run(form+", "+change, func(t *testing.T) {
+				c := newNamedLadderCity(t)
+				id := handOver(c)
+				c.freeze()
+				since(c, id)
+				c.run(25*time.Minute, 30*time.Second, nil)
+				if len(c.nudgedAt) != 0 {
+					t.Fatalf("nudges at %v, want none about work that changed since the summary was read", c.nudgedAt)
+				}
+			})
+		}
+	}
+}
+
+// Owner ruling 2026-10-18 holds for a named seat too: ready work parked on a
+// hold is not the ladder's. While the hold stands the seat gets no nudge and
+// its cell no entry; once the hold lifts, the ladder takes the work up from
+// its grace.
+func TestWorkLadderIgnoresANamedSeatsHeldWork(t *testing.T) {
+	for _, label := range []string{"hold:external", "hold:mayor"} {
+		t.Run(label, func(t *testing.T) {
+			c := newNamedLadderCity(t)
+			id := c.assign("parked", nil)
+			if err := c.work.Update(id, beads.UpdateOpts{Labels: []string{label}}); err != nil {
+				t.Fatal(err)
+			}
+			c.run(2*time.Hour, 30*time.Second, func() {
+				if len(c.cell().Entries) != 0 {
+					t.Fatalf("at %v the ladder paces held work: %s", c.now.Sub(c.start), c.row().Metadata[session.WorkLadderKey])
+				}
+			})
+			if len(c.nudgedAt) != 0 || len(escalations(c.ladderCity)) != 0 {
+				t.Fatalf("held work: nudges at %v, escalations %v", c.nudgedAt, escalations(c.ladderCity))
+			}
+			if err := c.work.Update(id, beads.UpdateOpts{RemoveLabels: []string{label}}); err != nil {
+				t.Fatal(err)
+			}
+			lifted := c.now
+			c.run(5*time.Minute, 30*time.Second, nil)
+			if len(c.nudgedAt) == 0 || c.nudgedAt[0] != lifted.Add(workladder.DefaultGrace).Sub(c.start) {
+				t.Fatalf("after the hold lifted at %v: nudges at %v, want the first a grace later", lifted.Sub(c.start), c.nudgedAt)
+			}
+		})
+	}
+}
+
+// Under an incomplete snapshot a named seat's ladder carries the ready work
+// it holds and re-reads it live before each nudge: still ready, it keeps its
+// schedule, and once another session takes it, it is dropped.
+func TestWorkLadderCarriesANamedSeatsReadyWork(t *testing.T) {
+	c := newNamedLadderCity(t)
+	id := c.assign("carried", nil)
+	c.run(2*time.Minute, 30*time.Second, nil)
+	c.partial, c.assigned = true, nil // the snapshot lost it; the ladder carries it
+	c.run(25*time.Minute, 30*time.Second, nil)
+	want := []time.Duration{halfPast(1), halfPast(4), halfPast(10), halfPast(22)}
+	if !reflect.DeepEqual(c.nudgedAt, want) {
+		t.Fatalf("nudges at %v, want %v: carried work keeps its schedule", c.nudgedAt, want)
+	}
+	c.take(id, "other-session")
+	c.run(2*time.Hour, 30*time.Second, nil)
+	if len(c.nudgedAt) != len(want) || len(c.cell().Entries) != 0 {
+		t.Fatalf("after another session took it: nudges at %v, cell %+v; want no more nudges and no entry", c.nudgedAt, c.cell())
+	}
+}
+
+// A named seat that holds a claim is left to it: its hook hands that claim
+// back before any ready work, so no nudge could deliver the ready work. A
+// graph.v2 workflow root it holds is no such claim: the hook defers it to
+// serve the workflow's next step.
+func TestWorkLadderLeavesANamedSeatToTheClaimItHolds(t *testing.T) {
+	c := newNamedLadderCity(t)
+	held := c.assign("held", nil)
+	c.take(held, "lead")
+	c.assign("ready", nil)
+	c.run(25*time.Minute, 30*time.Second, nil)
+	if len(c.nudgedAt) != 0 || len(c.cell().Entries) != 0 {
+		t.Fatalf("nudges at %v, cell %+v; want the seat left to the claim it holds", c.nudgedAt, c.cell())
+	}
+
+	c = newNamedLadderCity(t)
+	root := c.assign("workflow", map[string]string{
+		beadmeta.KindMetadataKey: beadmeta.KindWorkflow, beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+	})
+	c.take(root, "lead")
+	c.assign("next step", nil)
+	c.run(2*time.Minute, 30*time.Second, nil)
+	if want := []time.Duration{halfPast(1)}; !reflect.DeepEqual(c.nudgedAt, want) {
+		t.Fatalf("nudges at %v, want %v: a workflow root is no claim the hook hands back first", c.nudgedAt, want)
+	}
+}
+
+// A named seat's turns are not read, so no rate-limit episode can open on it
+// and restart it fresh.
+func TestWorkLadderReadsNoNamedSeatsTurns(t *testing.T) {
+	c := newNamedLadderCity(t)
+	reads := 0
+	c.lane.turnReaderFor = func(externalReadsEnv) ladderTurnReader {
+		return func(context.Context, beads.Bead) (runtime.TurnHistory, error) {
+			reads++
+			return runtime.TurnHistory{}, nil
+		}
+	}
+	c.assign("assigned", nil)
+	c.run(25*time.Minute, 30*time.Second, nil)
+	if reads != 0 || len(c.nudgedAt) == 0 {
+		t.Fatalf("turn reads %d, nudges at %v; want nudges and no turn read", reads, c.nudgedAt)
 	}
 }

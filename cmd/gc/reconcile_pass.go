@@ -60,7 +60,9 @@ const (
 
 // allocSummary is what C8's lane steps read of the last allocation (S-14):
 // the assigned work with its stores, refs and readiness (the continuation
-// candidates' inputs), the ready routed work, and the census's open rows. It
+// candidates' inputs), the ready routed work, the ready work routed to named
+// sessions' templates (the work ladder's named seats), and the census's open
+// rows. It
 // shares the pass's demand rows, which each pass gathers afresh and no one
 // edits. Partial is legacy's snapshotQueryPartial: the assigned-work read or
 // a census leg failed.
@@ -74,6 +76,7 @@ type allocSummary struct {
 	ReadyAssigned     map[storeScopedBeadKey]bool
 	ReadyRouted       []beads.Bead
 	ReadyRoutedRefs   []string
+	NamedRouted       []namedRoutedWork
 }
 
 // tracePass runs one trace-only pass over e at now. C2c2 hands the planner
@@ -171,6 +174,7 @@ func newAllocSummary(now time.Time, w *World, a *allocDecision) *allocSummary {
 		At: now, Partial: v.StorePartial,
 		AssignedWork: v.AssignedWork, AssignedStores: v.AssignedStores, AssignedStoreRefs: v.AssignedStoreRefs,
 		ReadyAssigned: v.ReadyAssigned, ReadyRouted: a.ReadyRouted, ReadyRoutedRefs: a.ReadyRoutedRefs,
+		NamedRouted: v.NamedRouted,
 	}
 	if _, ok := w.Census.complete(); !ok {
 		s.Partial = true

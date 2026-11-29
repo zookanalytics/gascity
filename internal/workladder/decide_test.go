@@ -1012,6 +1012,47 @@ func TestDecideTriggerSchedule(t *testing.T) {
 	}
 }
 
+// A named seat's ready work on a quiet seat is nudged on the trigger's
+// schedule, raises its alert once with its fourth nudge, and is then nudged
+// hourly: it is never recycled or released.
+func TestDecideReadySchedule(t *testing.T) {
+	type ev struct {
+		at   time.Duration
+		what string
+	}
+	var got []ev
+	r := Record{}
+	for now := t0; now.Before(t0.Add(150 * time.Minute)); now = now.Add(30 * time.Second) {
+		d := Decide(r, quiet(now, 1, Work{Key: key("r"), Kind: KindReady}), p)
+		for _, a := range effects(d) {
+			switch a := a.(type) {
+			case Nudge:
+				got = append(got, ev{now.Sub(t0), "nudge"})
+			case Alert:
+				got = append(got, ev{now.Sub(t0), a.Reason})
+			default:
+				t.Fatalf("at %v: unexpected %#v", now.Sub(t0), a)
+			}
+		}
+		r = d.Next
+	}
+	m := func(mins, secs int) time.Duration {
+		return time.Duration(mins)*time.Minute + time.Duration(secs)*time.Second
+	}
+	want := []ev{
+		{m(1, 30), "nudge"},
+		{m(4, 30), "nudge"},
+		{m(10, 30), "nudge"},
+		{m(22, 30), AlertReadyUnanswered},
+		{m(22, 30), "nudge"},
+		{m(82, 30), "nudge"},
+		{m(142, 30), "nudge"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("schedule:\n got %v\nwant %v", got, want)
+	}
+}
+
 // An unstarted claim on a quiet seat is released after its third
 // unanswered nudge, never before.
 func TestDecideUnstartedSchedule(t *testing.T) {

@@ -4,7 +4,9 @@ package main
 // slice W3). It replaces the three K1 backstops (the idle-claim, continuation
 // and execution nudges) with one ladder per pool seat, keyed by (claim,
 // generation), whose pacing never reaches zero: grace, then a doubling
-// backoff to an hourly nudge, forever (internal/workladder).
+// backoff to an hourly nudge, forever (internal/workladder). A configured
+// named session's seat gets a ladder too, for the ready work handed to it,
+// which it only nudges (work_ladder_named.go).
 //
 // Per seat and pass: observe (the planner's last allocation, the row, the
 // runtime, provider health, and on a pass that may act on the seat its own
@@ -168,15 +170,15 @@ func ladderGoverns(cfg *config.City, row beads.Bead) bool {
 }
 
 // ladderSeat is the seats whose work_ladder cell the ladder owns: open
-// pool-managed session rows with a runtime name, as the backstops governed,
-// including a canonical-singleton pool seat a configured named session took
-// over (isCollapsedCanonicalSingletonPoolBead). The ladder paces only those
-// ladderGoverns admits, but settles a leftover release or notice on any.
+// session rows with a runtime name that are pool seats (ladderPoolSeat), as
+// the backstops governed, or configured named sessions' seats
+// (ladderNamedSeat). The ladder paces only those ladderGoverns admits, but
+// settles a leftover release or notice on any.
 func ladderSeat(cfg *config.City, row beads.Bead) bool {
 	if strings.EqualFold(strings.TrimSpace(row.Status), "closed") || !isSessionBead(row) || strings.TrimSpace(row.Metadata["session_name"]) == "" {
 		return false
 	}
-	return strings.TrimSpace(row.Metadata["pool_managed"]) == "true" || isCollapsedCanonicalSingletonPoolBead(cfg, row)
+	return ladderPoolSeat(cfg, row) || ladderNamedSeat(cfg, row)
 }
 
 // ladderOneShot reports whether row's agent is configured lifecycle=one_shot.
@@ -241,10 +243,11 @@ func (p *ladderPass) standDownSeat(row beads.Bead, off workladder.Gate) {
 	}
 }
 
-// outstanding is each seat's work (§6.2), by session ID, from today's three
-// predicates: its own trigger, open and unclaimed; exactly one ready
-// continuation pinned to it; and the in_progress claims it holds under a
-// current identity. Work on an active hold (beadmeta.HasActiveHold) is
+// outstanding is each seat's work (§6.2), by session ID. A pool seat's comes
+// from today's three predicates: its own trigger, open and unclaimed; exactly
+// one ready continuation pinned to it; and the in_progress claims it holds
+// under a current identity. A named seat's is the ready work handed to it
+// (namedReady). Work on an active hold (beadmeta.HasActiveHold) is
 // not the ladder's (owner ruling 2026-10-18): it stays with its agent,
 // unnudged, until the hold lifts, and then the ladder takes it up afresh. A
 // claim whose seat asked a person and waits on their decision
@@ -276,8 +279,15 @@ func (p *ladderPass) outstanding(s *allocSummary, raw []beads.Bead) map[string][
 			conts = newPoolContinuationCandidateSnapshot(raw, candidates)
 		}
 	}
+	named := newLadderNamedWork(s)
 	for _, row := range raw {
 		if !ladderGoverns(p.cfg, row) {
+			continue
+		}
+		if ladderNamedSeat(p.cfg, row) {
+			if ts := p.namedReady(named, row); len(ts) > 0 {
+				out[row.ID] = ts
+			}
 			continue
 		}
 		var ts []ladderTarget
@@ -396,10 +406,14 @@ func (p *ladderPass) unlessAsked(res backstopResolution, b beads.Bead, seat stri
 // carriedRecheck re-reads, live through the store that owns it, work the
 // seat's ladder carries under an incomplete snapshot: still what its kind
 // says (a trigger open and unclaimed; a continuation open and pinned to the
-// seat; a claim in_progress under the seat), or nothing is done about it.
+// seat; a claim in_progress under the seat; ready work still handed to a
+// named seat), or nothing is done about it.
 func (p *ladderPass) carriedRecheck(row beads.Bead, w workladder.Work) func() backstopResolution {
-	if w.Kind == workladder.KindTrigger {
+	switch w.Kind {
+	case workladder.KindTrigger:
 		return p.triggerRecheck(w.Key.Bead)
+	case workladder.KindReady:
+		return p.readyRecheck(row, w.Key.Bead)
 	}
 	return func() backstopResolution {
 		b, found, err := p.env.WorkLegs.readLive(w.Key.Bead)
@@ -1002,12 +1016,17 @@ func ladderDeliver(sp runtime.Provider, name, text string) error {
 
 // nudgeText is n's text (§6.6): a trigger's is the agent's configured nudge
 // or the pool default; a continuation's and an unstarted claim's the
-// configured nudge or the claim line; a started claim's is built in.
+// configured nudge or the claim line; a started claim's is built in. A named
+// seat's ready work takes the configured nudge, or the claim line when there
+// is none or it carries --drain-ack: a named session must not ack a drain on
+// its hook's no-work answer.
 func (p *ladderPass) nudgeText(row beads.Bead, n workladder.Nudge) string {
 	configured := strings.TrimSpace(claimNudgeFor(p.cfg, row))
 	switch {
 	case n.Kind == workladder.KindClaim && n.Rung >= workladder.RungStarted:
 		return fmt.Sprintf(ladderStartedNudge, n.Key.Bead)
+	case n.Kind == workladder.KindReady && (configured == "" || strings.Contains(configured, "--drain-ack")):
+		return ladderClaimedNudge
 	case configured != "":
 		return configured
 	case n.Kind == workladder.KindTrigger:

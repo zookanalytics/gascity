@@ -2927,6 +2927,54 @@ func defaultNamedSessionDemand(targets []defaultScaleCheckTarget, _ *config.City
 	return demand, partialTemplates, errs
 }
 
+// namedRoutedWork is one ready, unassigned row routed to a configured named
+// session's backing template: StoreRef is the demand store key it was read
+// under ("city" or "rig:<name>"), Template the template its route serves.
+type namedRoutedWork struct {
+	Bead     beads.Bead
+	StoreRef string
+	Template string
+}
+
+// namedRoutedReadyWork is the ready, unassigned work routed to the templates
+// of targets, the named-session targets defaultNamedSessionDemand probes: the
+// work ladder's route form for a named seat (work_ladder_named.go). Its rows
+// are the controller-demand ready reads that probe already makes through
+// cache, which memoizes them, matched by the pool demand's serving predicate
+// (demandServableForTemplates), so each is a row the named session's own hook
+// would serve it. An always-mode named session's template is kept out of the
+// pool demand (buildDemandTargets), so this is the only place its routed work
+// is read. A read that fails contributes no rows, and a row two targets read
+// is kept once, from the first.
+func namedRoutedReadyWork(cfg *config.City, targets []defaultScaleCheckTarget, cache *readyDemandCache) []namedRoutedWork {
+	var out []namedRoutedWork
+	seen := make(map[string]struct{})
+	for _, target := range targets {
+		template := strings.TrimSpace(target.template)
+		if template == "" || target.store == nil || target.err != nil {
+			continue
+		}
+		key := strings.TrimSpace(target.storeKey)
+		rows, err := cache.controllerDemandReady(target.store, cache.storeLabel(target.store, key))
+		if err != nil && !beads.IsPartialResult(err) {
+			continue
+		}
+		templates := map[string]struct{}{template: {}}
+		for _, b := range rows {
+			if _, servable := demandServableForTemplates(cfg, b, templates); !servable {
+				continue
+			}
+			id := template + "\x00" + b.ID
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, namedRoutedWork{Bead: b, StoreRef: key, Template: template})
+		}
+	}
+	return out
+}
+
 // controllerDemandRouteCandidates keeps controller-side readers compatible
 // with pre-ga-eld2x workflow roots. It matches the shell claim/count shape:
 // canonical gc.routed_to first, then gc.run_target only for workflow roots

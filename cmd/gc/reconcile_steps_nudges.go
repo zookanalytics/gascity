@@ -13,8 +13,9 @@ import (
 // The K1 work-ladder and orphan-release steps (CONTRACT v5 §13 K1 nudges
 // row; PHASE1-2 W3), run in the external-reads lane over the planner's last
 // allocation summary (S-14), loaded once per run and never mutated. The
-// work-ladder step paces each pool seat's outstanding work
-// (work_ladder_lane.go): CAS writes of its work_ladder cell only, its recycle
+// work-ladder step paces each pool seat's outstanding work, and the ready work
+// handed to each configured named session (work_ladder_lane.go): CAS writes
+// of its work_ladder cell only, its recycle
 // a message to the planner that arm A16 (C7b1) consumes. With [daemon]
 // work_ladder = "off" it runs legacy's three pool backstops instead (the
 // rollback), which write legacy's pacing markers. The orphan release is
@@ -61,8 +62,9 @@ func (l *externalReadsLane) laneSummary() *allocSummary {
 	return s
 }
 
-// workLadder is the work-ladder step: the ladder over every pool seat, or,
-// with [daemon] work_ladder = "off", the backstops it replaced.
+// workLadder is the work-ladder step: the ladder over every pool seat and
+// configured named session, or, with [daemon] work_ladder = "off", the
+// backstops it replaced, which govern pool seats only.
 func (l *externalReadsLane) workLadder(ctx context.Context, env externalReadsEnv) {
 	s := l.laneSummary()
 	if s == nil || env.Cfg == nil || env.CityStore == nil {
