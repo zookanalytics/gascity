@@ -57,7 +57,8 @@ func liveScanUnavailable() worktreeLivenessInputs {
 
 // fakeGitProbe is a hand-rolled gitProbe stub. Each field controls one
 // probe; worktrees and worktreeListErr answer the repository's worktree
-// list; WorktreeRemoveErr controls the destructive call, and removed
+// list; worktreeMove answers each move, and moves records each one as
+// "src -> dst"; worktreeRemove controls the destructive call, and removed
 // records the (path, force) of every WorktreeRemove invocation so tests
 // can assert which directory the removal targeted. gitDir is the private
 // git directory the prune reads worktree provenance from.
@@ -74,6 +75,8 @@ type fakeGitProbe struct {
 	unreachableErr   error
 	worktrees        []git.Worktree
 	worktreeListErr  error
+	worktreeMove     func(src, dst string) error
+	moves            []string
 	worktreeRemove   func(path string, force bool) error
 	removedPath      string
 	removedForce     bool
@@ -99,6 +102,14 @@ func (f *fakeGitProbe) HasUnpushedCommitsResult() (bool, error) {
 
 func (f *fakeGitProbe) WorktreeList() ([]git.Worktree, error) {
 	return f.worktrees, f.worktreeListErr
+}
+
+func (f *fakeGitProbe) WorktreeMove(src, dst string) error {
+	f.moves = append(f.moves, src+" -> "+dst)
+	if f.worktreeMove != nil {
+		return f.worktreeMove(src, dst)
+	}
+	return nil
 }
 
 func (f *fakeGitProbe) WorktreeRemove(path string, force bool) error {
@@ -337,9 +348,9 @@ func TestPruneAgentHomeWorktreeIfSafe_LegacyWorkDirKey(t *testing.T) {
 	if !pruneAgentHomeWorktreeIfSafe(session, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr) {
 		t.Fatalf("prune returned false on legacy work_dir; stderr=%s", stderr.String())
 	}
-	if !rigProbe.removeInvoked || rigProbe.removedPath != fx.workerDir || !rigProbe.removedForce {
+	if !rigProbe.removeInvoked || rigProbe.removedPath != worktreeAsidePath(fx.workerDir) || !rigProbe.removedForce {
 		t.Fatalf("expected WorktreeRemove(%q, true) on rig root; got invoked=%v path=%q force=%v",
-			fx.workerDir, rigProbe.removeInvoked, rigProbe.removedPath, rigProbe.removedForce)
+			worktreeAsidePath(fx.workerDir), rigProbe.removeInvoked, rigProbe.removedPath, rigProbe.removedForce)
 	}
 	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
@@ -382,7 +393,7 @@ func TestPruneAgentHomeWorktreeIfSafe_UsesConfiguredWorktreesRoot(t *testing.T) 
 	if !pruneAgentHomeWorktreeIfSafe(session, fx.cityPath, fx.cfg, livePruneAllowed(), io.Discard) {
 		t.Fatal("configured-root worktree was not pruned")
 	}
-	if !rigProbe.removeInvoked || rigProbe.removedPath != configuredWorker {
+	if !rigProbe.removeInvoked || rigProbe.removedPath != worktreeAsidePath(configuredWorker) {
 		t.Fatalf("WorktreeRemove path = %q, invoked=%v", rigProbe.removedPath, rigProbe.removeInvoked)
 	}
 }
@@ -674,7 +685,7 @@ func TestPruneAgentHomeWorktreeIfSafe_RemovesThroughTheMainWorktree(t *testing.T
 			if got := pruneAgentHomeWorktreeIfSafe(session, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr); got != tc.wantPrune {
 				t.Fatalf("prune returned %v, want %v; stderr=%q", got, tc.wantPrune, stderr.String())
 			}
-			if mainProbe.removeInvoked != tc.wantPrune || (tc.wantPrune && mainProbe.removedPath != fx.workerDir) || wdProbe.removeInvoked {
+			if mainProbe.removeInvoked != tc.wantPrune || (tc.wantPrune && mainProbe.removedPath != worktreeAsidePath(fx.workerDir)) || wdProbe.removeInvoked {
 				t.Fatalf("removal: through the main worktree %v on %q, through the worker_dir %v; want %v through the main worktree alone; stderr=%q",
 					mainProbe.removeInvoked, mainProbe.removedPath, wdProbe.removeInvoked, tc.wantPrune, stderr.String())
 			}
@@ -721,8 +732,8 @@ func TestPruneAgentHomeWorktreeIfSafe_HappyPath(t *testing.T) {
 	if !rigProbe.removeInvoked {
 		t.Fatal("WorktreeRemove not invoked on rig root")
 	}
-	if rigProbe.removedPath != fx.workerDir {
-		t.Errorf("WorktreeRemove path = %q, want %q", rigProbe.removedPath, fx.workerDir)
+	if rigProbe.removedPath != worktreeAsidePath(fx.workerDir) {
+		t.Errorf("WorktreeRemove path = %q, want %q", rigProbe.removedPath, worktreeAsidePath(fx.workerDir))
 	}
 	if !rigProbe.removedForce {
 		t.Error("WorktreeRemove force flag = false, want true")
@@ -982,12 +993,16 @@ func (c *cliPruneCity) sessionIn(store beads.Store, name, dir string, meta map[s
 	return b
 }
 
-// assertFolder fails unless dir exists exactly when want says it stays.
+// assertFolder fails unless dir exists exactly when stays says it does. It
+// also fails when the removal left the folder moved aside (worktreeAsidePath).
 func assertFolder(t *testing.T, dir string, stays bool, stderr string) {
 	t.Helper()
 	_, err := os.Stat(dir)
 	if gone := errors.Is(err, os.ErrNotExist); gone == stays {
 		t.Fatalf("%s gone = %v, want stays = %v; stderr=%q", dir, gone, stays, stderr)
+	}
+	if _, err := os.Lstat(worktreeAsidePath(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the removal left %s moved aside (%v); stderr=%q", worktreeAsidePath(dir), err, stderr)
 	}
 }
 

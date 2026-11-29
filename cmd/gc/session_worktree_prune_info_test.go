@@ -62,9 +62,9 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_LegacyWorkDirKey(t *testing.T) {
 
 	var stderr bytes.Buffer
 	pruneAgentHomeWorktreeIfSafeInfo(info, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr)
-	if !rigProbe.removeInvoked || rigProbe.removedPath != fx.workerDir || !rigProbe.removedForce {
+	if !rigProbe.removeInvoked || rigProbe.removedPath != worktreeAsidePath(fx.workerDir) || !rigProbe.removedForce {
 		t.Fatalf("expected WorktreeRemove(%q, true) on rig root; got invoked=%v path=%q force=%v",
-			fx.workerDir, rigProbe.removeInvoked, rigProbe.removedPath, rigProbe.removedForce)
+			worktreeAsidePath(fx.workerDir), rigProbe.removeInvoked, rigProbe.removedPath, rigProbe.removedForce)
 	}
 	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
@@ -212,7 +212,7 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_RemovesThroughTheMainWorktree(t *testi
 
 			var stderr bytes.Buffer
 			pruneAgentHomeWorktreeIfSafeInfo(info, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr)
-			if mainProbe.removeInvoked != tc.wantPrune || (tc.wantPrune && mainProbe.removedPath != fx.workerDir) || wdProbe.removeInvoked {
+			if mainProbe.removeInvoked != tc.wantPrune || (tc.wantPrune && mainProbe.removedPath != worktreeAsidePath(fx.workerDir)) || wdProbe.removeInvoked {
 				t.Fatalf("removal: through the main worktree %v on %q, through the worker_dir %v; want %v through the main worktree alone; stderr=%q",
 					mainProbe.removeInvoked, mainProbe.removedPath, wdProbe.removeInvoked, tc.wantPrune, stderr.String())
 			}
@@ -255,8 +255,8 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_HappyPath(t *testing.T) {
 	if !rigProbe.removeInvoked {
 		t.Fatal("WorktreeRemove not invoked on rig root")
 	}
-	if rigProbe.removedPath != fx.workerDir {
-		t.Errorf("WorktreeRemove path = %q, want %q", rigProbe.removedPath, fx.workerDir)
+	if rigProbe.removedPath != worktreeAsidePath(fx.workerDir) {
+		t.Errorf("WorktreeRemove path = %q, want %q", rigProbe.removedPath, worktreeAsidePath(fx.workerDir))
 	}
 	if !rigProbe.removedForce {
 		t.Error("WorktreeRemove force flag = false, want true")
@@ -286,7 +286,7 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_UsesConfiguredWorktreesRoot(t *testing
 
 	var stderr bytes.Buffer
 	pruneAgentHomeWorktreeIfSafeInfo(info, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr)
-	if !rigProbe.removeInvoked || rigProbe.removedPath != configuredWorker {
+	if !rigProbe.removeInvoked || rigProbe.removedPath != worktreeAsidePath(configuredWorker) {
 		t.Fatalf("WorktreeRemove path = %q, invoked=%v; stderr=%q", rigProbe.removedPath, rigProbe.removeInvoked, stderr.String())
 	}
 }

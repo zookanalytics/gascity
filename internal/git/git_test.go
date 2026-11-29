@@ -513,6 +513,49 @@ func TestWorktreeRemoveForce(t *testing.T) {
 	}
 }
 
+func TestWorktreeMove(t *testing.T) {
+	repo := initTestRepo(t)
+	g := New(repo)
+
+	base := t.TempDir()
+	wtPath := filepath.Join(base, "wt")
+	moved := filepath.Join(base, "moved")
+	runGit(t, repo, "worktree", "add", "-b", "to-move", wtPath)
+	if err := os.WriteFile(filepath.Join(wtPath, "draft.txt"), []byte("unsaved"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := g.WorktreeMove(wtPath, moved); err != nil {
+		t.Fatalf("WorktreeMove: %v", err)
+	}
+	if _, err := os.Stat(wtPath); !os.IsNotExist(err) {
+		t.Errorf("worktree dir still exists after move: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(moved, "draft.txt")); err != nil {
+		t.Errorf("the moved worktree lost its untracked file: %v", err)
+	}
+	worktrees, err := g.WorktreeList()
+	if err != nil {
+		t.Fatalf("WorktreeList: %v", err)
+	}
+	var found bool
+	for _, wt := range worktrees {
+		if testutil.CanonicalPath(wt.Path) == testutil.CanonicalPath(moved) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("WorktreeList = %+v, want it to list the moved worktree %s", worktrees, moved)
+	}
+	if err := g.WorktreeRemove(moved, true); err != nil {
+		t.Fatalf("WorktreeRemove of the moved worktree: %v", err)
+	}
+
+	if err := g.WorktreeMove(repo, filepath.Join(base, "main")); err == nil {
+		t.Error("WorktreeMove of the main worktree succeeded, want error")
+	}
+}
+
 func TestWorktreeList(t *testing.T) {
 	repo := initTestRepo(t)
 	g := New(repo)
