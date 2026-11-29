@@ -265,6 +265,21 @@ func TestSessionCloseKeepsAFolderASessionOpenedSinceRecords(t *testing.T) {
 	assertFolder(t, dir, true, "")
 }
 
+// TestSessionCloseReadsTheOpenSessionsFromTheStore pins that the step lists
+// the open sessions from the store, not from the controller's cache: a session
+// another process opened in the folder, whose event the controller has not
+// applied yet, keeps it.
+func TestSessionCloseReadsTheOpenSessionsFromTheStore(t *testing.T) {
+	c := newClosedWorkerDirCity(t)
+	b, dir := c.open(poolSession)
+	c.sessionIn(c.feed.backing, "helper-2", dir, maps.Clone(poolSession))
+	if err := c.feed.cache.Close(b.ID); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	c.feed.deliver()
+	assertFolder(t, dir, true, "")
+}
+
 // TestWorktreeRereadBlocksPrune pins the prune's last gate: another open
 // session the late read lists in the folder keeps it, and so does a late read
 // that fails, while a late read that lists only the closing session's own

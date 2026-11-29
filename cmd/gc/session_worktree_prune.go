@@ -589,8 +589,9 @@ func (cs *controllerState) reclaimClosedSessionWorkerDir(closed sessionpkg.Info)
 // the process-table walk, and the working directories every open session row
 // records (session.Store.ListAll, a row that lost its session label
 // included), listed again just before the removal (worktreeRereadBlocksPrune).
-// An open-row list that does not read, or reads only in part, keeps the
-// folder.
+// Both lists read the store, not the controller's cache, which holds a row
+// another process wrote only once that write's event arrives. An open-row
+// list that does not read, or reads only in part, keeps the folder.
 func reclaimClosedWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cfg *config.City, stderr io.Writer) {
 	info, err := sessions.Get(id)
 	if err != nil {
@@ -601,7 +602,7 @@ func reclaimClosedWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cfg
 		return
 	}
 	openDirs := func() ([]sessionWorkDir, error) {
-		open, err := sessions.ListAll(sessionpkg.ListAllOptions{})
+		open, err := sessions.ListAll(sessionpkg.ListAllOptions{Live: true})
 		if err != nil {
 			return nil, err
 		}
