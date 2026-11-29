@@ -183,6 +183,9 @@ type controllerState struct {
 	// session.created and session.closed; see session_list_events.go.
 	sessionList     *session.ListTransitions
 	sessionListOnce sync.Once
+	// workerDirReclaim holds one closed session's worker_dir reclaim at a
+	// time (reclaimClosedSessionWorkerDir).
+	workerDirReclaim sync.Mutex
 
 	// webhookInapplicableReports is the set of orders the webhook dispatch seam
 	// has reported as inapplicable this controller boot. Every per-delivery

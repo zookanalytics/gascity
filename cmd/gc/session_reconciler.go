@@ -924,7 +924,6 @@ func (r drainAckFinalizeResult) applyTo(info sessionpkg.Info) sessionpkg.Info {
 }
 
 func finalizeDrainAckStoppedSession(
-	cityPath string,
 	cfg *config.City,
 	store beads.Store,
 	sw *SeatWork,
@@ -999,20 +998,6 @@ func finalizeDrainAckStoppedSession(
 				dt.remove(info.ID)
 			}
 			recordStopped(true)
-			// Pool worktrees are transient by design — reclaim disk when the
-			// session bead is retired, same as the stranded-repair and
-			// pool-freeable close paths below. Skipped under safety gates
-			// (uncommitted, unpushed) and overridable via
-			// cfg.Daemon.AutoPruneWorkerDir (gascity#8093). The liveness
-			// inputs are gathered here, from the store, because a drain-ack
-			// close is rare and this path holds no pass snapshot; the gather
-			// is skipped when auto-prune is off or the row records no
-			// worker_dir, and an indeterminate scan fails closed (gc-9hy4l).
-			var pruneLiveness worktreeLivenessInputs
-			if sessionpkg.WorkerDirFromInfo(info) != "" {
-				pruneLiveness = storePruneLiveness(cfg, store, info.ID)
-			}
-			pruneAgentHomeWorktreeIfSafeInfo(info, cityPath, cfg, pruneLiveness, stderr)
 			// write-returns-Info (Step 6d): the caller's snapshot fold is ApplyPatch(the
 			// ClosePatch) + MarkClosed (closed:true). The raw session.Status="closed"
 			// mirror is deleted — the caller's MarkClosed fold is the sole same-tick
@@ -1136,7 +1121,7 @@ func reconcileDrainAckStopPending(
 		return true, drainAckFinalizeResult{}
 	}
 	return true, finalizeDrainAckStoppedSession(
-		cityPath, cfg, store, sw, info, tp.TemplateName,
+		cfg, store, sw, info, tp.TemplateName,
 		!desired || isPoolManagedSessionInfo(info),
 		dops, dt, clk, rec, stderr,
 	)
@@ -1289,7 +1274,7 @@ func finalizeDrainAckStopPendingSessions(
 		// state=drained: open pool session beads occupy slots in the next demand
 		// calculation, while closed beads remain only as lifecycle history.
 		finalizeDrainAckStoppedSession(
-			cityPath, cfg, store, sw, info,
+			cfg, store, sw, info,
 			normalizedSessionTemplateInfo(info, cfg),
 			isPoolManagedSessionInfo(info),
 			dops, dt, clk, rec, stderr,
@@ -2308,7 +2293,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// cannot route around its own name, so the template falls to zero seats
 		// until someone kills the pane by hand. See
 		// retirePoolSlotAtDrainDeadline for the gates.
-		if fold, retired := retirePoolSlotAtDrainDeadline(cityPath, cfg, sp, store, sw, snapshot, info, tp.TemplateName, tp.Hints.ProcessNames, storeQueryPartial, reconcileOpts.deferSessionClosesOnBoot, clk, rec, dt, stderr); retired {
+		if fold, retired := retirePoolSlotAtDrainDeadline(cityPath, cfg, sp, store, sw, info, tp.TemplateName, tp.Hints.ProcessNames, storeQueryPartial, reconcileOpts.deferSessionClosesOnBoot, clk, rec, dt, stderr); retired {
 			tick.apply(id, fold)
 			tick.markClosed(id)
 			continue
@@ -2325,7 +2310,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// durable session.unknown_state signal (folded onto the tick snapshot).
 		if !isKnownStateInfo(info) {
 			if gate, ok := interruptedCloseGate(info); ok {
-				fold, closed := finishInterruptedClose(cityPath, store, sw, snapshot, sp, cfg, dt, info, gate, storeQueryPartial, reconcileOpts.deferSessionClosesOnBoot, trace, clk, stderr)
+				fold, closed := finishInterruptedClose(cityPath, store, sw, sp, cfg, dt, info, gate, storeQueryPartial, reconcileOpts.deferSessionClosesOnBoot, trace, clk, stderr)
 				if closed {
 					tick.markClosed(id)
 					continue
@@ -2788,7 +2773,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							continue
 						}
 						result := finalizeDrainAckStoppedSession(
-							cityPath, cfg, store, sw, infoByID[id], template,
+							cfg, store, sw, infoByID[id], template,
 							!configuredNames[name], dops, dt, clk, rec, stderr,
 						)
 						// finalizeDrainAckStoppedSession may close the bead in memory; fold
@@ -3539,7 +3524,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						finalizeDT = nil
 					}
 					result := finalizeDrainAckStoppedSession(
-						cityPath, cfg, store, sw, infoByID[id], tp.TemplateName,
+						cfg, store, sw, infoByID[id], tp.TemplateName,
 						isPoolManagedSessionInfo(infoByID[id]),
 						dops, finalizeDT,
 						clk, rec, stderr,
@@ -4758,26 +4743,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	})
 
 	phaseStart = time.Now()
-	// Liveness inputs for the worker_dir auto-prune below, gathered at most
-	// once per pass and shared across every prune decision: the process-table
-	// walk is far more expensive than the per-session git probes, and the
-	// closed-bead reaper gathers the same way. It is gathered lazily, on the
-	// first prune the pass reaches, because most passes retire no seat and the
-	// walk is a subprocess on a host without /proc (lsof on macOS): paid every
-	// tick it turned a 1 s differential run into minutes. Only gathered when
-	// auto-prune is enabled, since pruneAgentHomeWorktreeIfSafeInfo is a no-op
-	// otherwise and never consults the (zero-value, unscanned) inputs. When it
-	// IS enabled and the scan comes back indeterminate, that unscanned value
-	// makes the prune fail closed, which is the intended protection.
-	pruneLiveness := sync.OnceValue(func() worktreeLivenessInputs {
-		if cfg == nil || !cfg.Daemon.AutoPruneWorkerDirEnabled() {
-			return worktreeLivenessInputs{}
-		}
-		return worktreeLivenessInputs{
-			live:        collectLiveWorktreeStateFn(),
-			sessionDirs: liveSessionWorktreeDirs(snapshot),
-		}
-	})
 	for _, target := range wakeTargets {
 		if ctx != nil && ctx.Err() != nil {
 			return 0
@@ -4787,9 +4752,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// loop's own mutations fold back before any later read observes them.
 		// persistSleepPolicyMetadataInfo folds its policy write onto the snapshot
 		// (write-returns-Info); the remaining whole-bead helpers below
-		// (sessionHasOpenAssignedWorkForReachableStore, pruneAgentHomeWorktreeIfSafe,
-		// collectSessionAssignedWork inside emitSessionStrandedDiagnostic) stay raw
-		// by design.
+		// (sessionHasOpenAssignedWorkForReachableStore, collectSessionAssignedWork
+		// inside emitSessionStrandedDiagnostic) stay raw by design.
 		info := infoByID[target.info.ID]
 		name := info.SessionNameMetadata
 		if observationErr, deferred := runtimeObservationErrors[name]; deferred {
@@ -5311,7 +5275,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if !storeQueryPartial &&
 				repairStrandedPoolWorkerBead(sw, store, infoByID[target.info.ID], clk, stderr) {
 				tick.markClosed(target.info.ID)
-				pruneAgentHomeWorktreeIfSafeInfo(infoByID[target.info.ID], cityPath, cfg, pruneLiveness(), stderr)
 			}
 		}
 		if poolFreeable && !hasAssignedWork {
@@ -5331,12 +5294,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				// Store-only close family: mirror the close onto the snapshot
 				// (write-returns-Info) so a later reader sees Closed=true.
 				tick.markClosed(target.info.ID)
-				// Pool worktrees are transient by design — reclaim disk
-				// when the session bead is retired. Skipped when a process is
-				// still live in the tree or under the safety gates (uncommitted,
-				// unpushed) and overridable via
-				// cfg.Daemon.AutoPruneWorkerDir.
-				pruneAgentHomeWorktreeIfSafeInfo(infoByID[target.info.ID], cityPath, cfg, pruneLiveness(), stderr)
 			}
 		}
 	}

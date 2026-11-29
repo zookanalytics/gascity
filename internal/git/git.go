@@ -197,6 +197,17 @@ func (g *Git) WorktreeRemove(path string, force bool) error {
 	return nil
 }
 
+// WorktreeMove moves the linked worktree at src to dst and updates the
+// repository's record of where the worktree lives. When dst is an existing
+// directory, git moves the worktree into it, as mv does. Git refuses to move a
+// main worktree, a locked worktree, or one with populated submodules.
+func (g *Git) WorktreeMove(src, dst string) error {
+	if _, err := g.run("worktree", "move", src, dst); err != nil {
+		return fmt.Errorf("moving worktree %q to %q: %w", src, dst, err)
+	}
+	return nil
+}
+
 // WorktreeList returns all worktrees in porcelain format.
 func (g *Git) WorktreeList() ([]Worktree, error) {
 	out, err := g.run("worktree", "list", "--porcelain")

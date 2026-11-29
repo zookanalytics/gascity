@@ -938,34 +938,6 @@ func TestReconcileSessionBeads_DrainDeadlineRetireHonorsAdvisoryBlockers(t *test
 	}
 }
 
-// A retirement reclaims the seat's worktree. The deadline path preempts the
-// pool-freeable close, which is the only other site that prunes, so without
-// this every retired seat leaks a worktree — and the hand-killed-pane case
-// (runtime already absent) is the ordinary shape here.
-func TestReconcileSessionBeads_DrainDeadlineRetirePrunesTheWorktree(t *testing.T) {
-	env := poolSeatEnv(t)
-	seat := stuckDrainedPoolSeat(t, env, "drained", poolSlotDrainRetireDeadline+time.Minute)
-
-	var pruned []string
-	restore := swapWorktreePruneForTest(func(info sessionpkg.Info, _ string, _ *config.City, _ worktreeLivenessInputs, _ io.Writer) {
-		pruned = append(pruned, info.ID)
-	})
-	defer restore()
-
-	env.reconcile([]beads.Bead{seat})
-
-	got, err := env.store.Get(seat.ID)
-	if err != nil {
-		t.Fatalf("Get(%s): %v", seat.ID, err)
-	}
-	if got.Status != "closed" {
-		t.Fatalf("precondition: seat not retired (metadata=%v)", got.Metadata)
-	}
-	if len(pruned) != 1 || pruned[0] != seat.ID {
-		t.Fatalf("worktree prune calls = %v, want exactly [%s] — a retired pool seat must reclaim its worktree", pruned, seat.ID)
-	}
-}
-
 // A stop this path actually performs is a real agent stop: it must reach the
 // stop counter and the session.stopped envelope, or the lifecycle timeline for
 // a retired seat ends with no stop at all.

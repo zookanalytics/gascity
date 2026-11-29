@@ -55,19 +55,6 @@ const drainFinalizeMetadataKey = "drain_finalize"
 // seat retired by poolSlotDrainRetireDeadline rather than by its own drain.
 const drainFinalizeDeadline = "deadline"
 
-// poolSlotRetireWorktreePrune is the worktree reclaim this path performs after
-// a retirement, as a swappable seam so the pin can observe it without a real
-// worktree on disk. Production value is the same helper the pool-freeable close
-// uses; the deadline path preempts that close, so without this call every
-// retired seat would leak its worktree.
-var poolSlotRetireWorktreePrune = pruneAgentHomeWorktreeIfSafeInfo
-
-func swapWorktreePruneForTest(fn func(sessionpkg.Info, string, *config.City, worktreeLivenessInputs, io.Writer)) func() {
-	prev := poolSlotRetireWorktreePrune
-	poolSlotRetireWorktreePrune = fn
-	return func() { poolSlotRetireWorktreePrune = prev }
-}
-
 // sessionInUnfinalizedDrain reports whether info is still parked in the drain
 // that began at drainAt — as opposed to a seat that drained once, came back,
 // and is working normally with a stale marker.
@@ -355,7 +342,6 @@ func retirePoolSlotAtDrainDeadline(
 	sp runtime.Provider,
 	store beads.Store,
 	sw *SeatWork,
-	snapshot *sessionBeadSnapshot,
 	info sessionpkg.Info,
 	template string,
 	processNames []string,
@@ -454,22 +440,6 @@ func retirePoolSlotAtDrainDeadline(
 		}
 		return nil, false
 	}
-
-	// Pool worktrees are transient by design; the deadline path preempts the
-	// pool-freeable close, which is the only other site that reclaims them.
-	// The liveness inputs are gathered here rather than once per pass because
-	// a deadline retirement is rare: the process-table walk is only paid when
-	// a seat actually retires, and only when auto-prune is enabled (the prune
-	// is a no-op otherwise and never consults the inputs). An indeterminate
-	// scan makes the prune fail closed (gc-k6uu6).
-	var pruneLiveness worktreeLivenessInputs
-	if cfg != nil && cfg.Daemon.AutoPruneWorkerDirEnabled() {
-		pruneLiveness = worktreeLivenessInputs{
-			live:        collectLiveWorktreeStateFn(),
-			sessionDirs: liveSessionWorktreeDirs(snapshot),
-		}
-	}
-	poolSlotRetireWorktreePrune(info, cityPath, cfg, pruneLiveness, stderr)
 
 	fmt.Fprintf(stderr, "session reconciler: retired pool slot %s at the drain deadline after %s in an unfinalized drain; its runtime name is free again\n", name, drainAge.Round(time.Second)) //nolint:errcheck
 	if rec != nil {

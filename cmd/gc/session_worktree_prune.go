@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -28,6 +29,9 @@ type gitProbe interface {
 	CurrentBranch() (string, error)
 	HasUncommittedWork() bool
 	HasUnpushedCommitsResult() (bool, error)
+	HasUnreachableCommitsResult() (bool, error)
+	WorktreeList() ([]git.Worktree, error)
+	WorktreeMove(src, dst string) error
 	WorktreeRemove(path string, force bool) error
 }
 
@@ -62,31 +66,68 @@ func managedWorktreeRefusal(gp gitProbe) string {
 
 // worktreeLivenessInputs bundles the liveness signals the worker_dir auto-prune
 // consults before removing a closed session's worktree: the authoritative
-// process-table scan (live) and the recorded working directories of every open
-// session (sessionDirs). The reconciler gathers both once per pass and shares
-// the same value across every prune decision in that pass, matching the
-// closed-bead reaper's own once-per-pass gather — the process-table walk is far
-// more expensive than the per-worktree git probes.
+// process-table scan (live) and the working directories open sessions record,
+// each with the session that records it (sessionDirs). The reconciler gathers
+// both once per pass and shares the same value across every prune decision in
+// that pass, matching the closed-bead reaper's own once-per-pass gather — the
+// process-table walk is far more expensive than the per-worktree git probes.
 type worktreeLivenessInputs struct {
 	live        liveWorktreeState
-	sessionDirs []string
+	sessionDirs []sessionWorkDir
+	// reread lists the open sessions' directories again just before the
+	// removal (worktreeRereadBlocksPrune), so a session that starts in the
+	// folder while the probes run, under names the caller does not hold,
+	// keeps it. Nil checks nothing more.
+	reread func() ([]sessionWorkDir, error)
 }
 
-// worktreeLivenessBlocksPrune reports whether the pass's liveness snapshot
-// forbids removing workerDir, logging the reason to stderr when it does. It is
-// the shared gate both prune forms consult before the git-state probes, so a
-// clean tree — the normal resting state of a healthy agent between commits —
-// can no longer read as prunable while a process is running in it.
+// sessionWorkDir is one working directory an open session row records, with
+// that row's id: the prune of a closed row drops the entries of that row alone,
+// so another open row recording the same directory still blocks.
+type sessionWorkDir struct {
+	sessionID string
+	dir       string
+}
+
+// openSessionWorkDirs lists the working directories each of infos records
+// (sessionRecordedWorktreeDirs), each with its session's id, a relative one
+// resolved against cityPath as a session's start resolves it
+// (resolveWorkDirAgainstCity): the active-session side of the worker_dir
+// prune's liveness inputs. A directory that does not resolve to an absolute
+// path is left out.
+func openSessionWorkDirs(cityPath string, infos []sessionpkg.Info) []sessionWorkDir {
+	var out []sessionWorkDir
+	for _, info := range infos {
+		var seen []string
+		for _, dir := range sessionRecordedWorktreeDirs(info) {
+			dir = resolveWorkDirAgainstCity(cityPath, strings.TrimSpace(dir))
+			if dir == "" || !filepath.IsAbs(dir) || slices.Contains(seen, dir) {
+				continue
+			}
+			seen = append(seen, dir)
+			out = append(out, sessionWorkDir{sessionID: info.ID, dir: dir})
+		}
+	}
+	return out
+}
+
+// worktreeLivenessBlocksPrune reports whether the liveness snapshot forbids
+// removing workerDir, the worktree of the closed session selfID, logging the
+// reason to stderr when it does. It is the shared gate both prune forms consult
+// before the git-state probes, so a clean tree — the normal resting state of a
+// healthy agent between commits — can no longer read as prunable while a
+// process is running in it.
 //
-// selfSessionDirs are the retired session's own recorded worktree dirs. They
-// are dropped from the active-session cross-check before it runs: the pass
-// gathers sessionDirs from the snapshot taken at tick start, which still lists
-// the session being pruned as open, so its own recorded directory would
-// otherwise read as a live signal against its own worktree and no clean pool
-// worktree would ever be reclaimed. The /proc cwd scan is consulted unchanged —
-// a process genuinely still running in the tree (a drain in flight, a crash
-// adoption, a reaped-but-live runtime) is a real liveness signal and still
-// blocks — so only the recorded-metadata signal is self-filtered.
+// The directories selfID records are dropped from the active-session
+// cross-check before it runs: a pass gathers sessionDirs from the snapshot
+// taken at tick start, which still lists the session being pruned as open, so
+// its own recorded directory would otherwise read as a live signal against its
+// own worktree and no clean pool worktree would ever be reclaimed. Only
+// selfID's entries are dropped: another open session recording the same
+// directory, such as the next session in the same pool slot, still blocks. The
+// /proc cwd scan is consulted unchanged — a process genuinely still running in
+// the tree (a drain in flight, a crash adoption, a reaped-but-live runtime) is a
+// real liveness signal and still blocks.
 //
 // It fails closed: an indeterminate scan (scanned=false) blocks removal,
 // because a scan that observed nothing running is indistinguishable from one
@@ -100,12 +141,17 @@ type worktreeLivenessInputs struct {
 // git-state gates, liveness is transient and self-resolving once the process
 // exits, and writing into a tree a process is actively using would race that
 // process.
-func worktreeLivenessBlocksPrune(workerDir string, liveness worktreeLivenessInputs, selfSessionDirs []string, stderr io.Writer) bool {
+func worktreeLivenessBlocksPrune(workerDir string, liveness worktreeLivenessInputs, selfID string, stderr io.Writer) bool {
 	if !liveness.live.scanned {
 		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: liveness scan unavailable (failing closed)\n", workerDir) //nolint:errcheck
 		return true
 	}
-	sessionDirs := excludeNormalizedDirs(liveness.sessionDirs, selfSessionDirs)
+	var sessionDirs []string
+	for _, d := range liveness.sessionDirs {
+		if d.sessionID != selfID {
+			sessionDirs = append(sessionDirs, d.dir)
+		}
+	}
 	if isLive, why := worktreeIsLive(workerDir, liveness.live, sessionDirs); isLive {
 		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %s\n", workerDir, why) //nolint:errcheck
 		return true
@@ -113,35 +159,150 @@ func worktreeLivenessBlocksPrune(workerDir string, liveness worktreeLivenessInpu
 	return false
 }
 
-// excludeNormalizedDirs returns the entries of dirs whose normalized path does
-// not match any normalized entry of exclude. It is how the worker_dir auto-prune
-// drops the retired session's own recorded dirs from the active-session liveness
-// set before the cross-check compares it against that session's worker_dir.
-// Comparison is on pathutil.NormalizePathForCompare so it matches worktreeIsLive's
-// own normalization; a dir a different session recorded strictly beneath the
-// worktree is not an exact match, so it survives and still blocks. Empty exclude
-// entries never match.
-func excludeNormalizedDirs(dirs, exclude []string) []string {
-	if len(dirs) == 0 || len(exclude) == 0 {
-		return dirs
+// worktreeRereadBlocksPrune reports whether the open sessions, listed again
+// through liveness.reread once the folder is moved aside (removeWorktreeAside),
+// forbid removing workerDir, the worktree of the closed session selfID,
+// logging the reason to stderr when they do. A session that started in the
+// folder before the move records the folder from its row's creation, before
+// its runtime starts, so it keeps the folder. A list that does not read keeps
+// the folder too.
+func worktreeRereadBlocksPrune(workerDir string, liveness worktreeLivenessInputs, selfID string, stderr io.Writer) bool {
+	if liveness.reread == nil {
+		return false
 	}
-	skip := make(map[string]struct{}, len(exclude))
-	for _, e := range exclude {
-		if n := pathutil.NormalizePathForCompare(e); n != "" {
-			skip[n] = struct{}{}
+	dirs, err := liveness.reread()
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: listing open sessions again: %v\n", workerDir, err) //nolint:errcheck
+		return true
+	}
+	return worktreeLivenessBlocksPrune(workerDir, worktreeLivenessInputs{live: liveWorktreeState{scanned: true}, sessionDirs: dirs}, selfID, stderr)
+}
+
+// closedSessionPrunesWorkerDir reports whether the closing session's
+// worker_dir is removed: its agent's prune_worker_dir, else whether the
+// session is an unnamed pool seat, pool-managed and no configured named
+// session (isNamedSessionInfo), since a pool seat's folder goes and any other
+// session's stays. A configured named session that still carries a pool
+// marker keeps its folder: the sync that clears the marker need not have run
+// before a command or the API closes the row. The agent is resolved as the
+// session was built
+// (sessionWakeResolveAgentInfo), which finds a rig's stamped copy of a
+// scope = "rig" agent; a template the config no longer has sets nothing.
+// Whether the removal is safe is the caller's to check.
+func closedSessionPrunesWorkerDir(info sessionpkg.Info, cfg *config.City) bool {
+	if agent := sessionWakeResolveAgentInfo(info, cfg); agent != nil && agent.PruneWorkerDir != nil {
+		return *agent.PruneWorkerDir
+	}
+	return isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info)
+}
+
+// nestedCheckoutRefusal reports why workerDir must stay because a repository
+// or a checkout beneath it holds work that removing the folder would lose, or
+// "" when none does. `git worktree remove --force` deletes everything under
+// the folder, ignored paths included, and the folder's own status cannot see
+// what an ignored path holds, so the walk reads every directory beneath the
+// folder, whichever repository it belongs to.
+//
+// A repository stored beneath the folder keeps it, because removing the folder
+// deletes that repository with every commit, branch and stash in it. The walk
+// knows a repository by its git directory, whatever its name (isGitDir): a
+// clone's .git, a bare clone, or the git directory a checkout's .git file
+// points at.
+//
+// A worktree (a `.git` file) keeps the folder while it has uncommitted
+// changes, while its HEAD holds a commit no branch, tag or remote-tracking ref
+// reaches, or while either cannot be read. Its commits live in its
+// repository, which keeps the folder itself when it is stored beneath it, but
+// a commit only a detached HEAD reaches goes once git prunes the removed
+// worktree and collects what nothing reaches. A
+// worktree `gc worktree ensure` provisioned keeps the folder too, as
+// managedWorktreeRefusal keeps the folder itself, because only its owner
+// removes it, and the provisioner refuses a path inside a registered worktree
+// of its own repository only. A session started by hand can cut a change's
+// worktree, of any repository, inside its own folder.
+//
+// A directory the walk cannot read keeps the folder. Ignored files that belong
+// to no repository, such as build output and caches, go with it.
+func nestedCheckoutRefusal(workerDir string) string {
+	root := filepath.Clean(workerDir)
+	var refusal string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
-	}
-	if len(skip) == 0 {
-		return dirs
-	}
-	out := make([]string, 0, len(dirs))
-	for _, d := range dirs {
-		if _, ok := skip[pathutil.NormalizePathForCompare(d)]; ok {
-			continue
+		if path == root {
+			return nil
 		}
-		out = append(out, d)
+		if d.IsDir() {
+			if path == filepath.Join(root, ".git") {
+				return fs.SkipDir // the folder's own repository
+			}
+			repo, err := isGitDir(path)
+			if err != nil {
+				return err
+			}
+			if repo {
+				refusal = fmt.Sprintf("repository %s beneath it would be deleted with every commit in it", path)
+				return fs.SkipAll
+			}
+			return nil
+		}
+		checkout := filepath.Dir(path)
+		if d.Name() != ".git" || checkout == root {
+			return nil
+		}
+		gp := newGitProbe(checkout)
+		if reason := managedWorktreeRefusal(gp); reason != "" {
+			refusal = fmt.Sprintf("worktree %s beneath it: %s", checkout, reason)
+			return fs.SkipAll
+		}
+		if gp.HasUncommittedWork() {
+			refusal = fmt.Sprintf("checkout %s beneath it has uncommitted changes, or its state cannot be read", checkout)
+			return fs.SkipAll
+		}
+		unreachable, err := gp.HasUnreachableCommitsResult()
+		switch {
+		case err != nil:
+			refusal = fmt.Sprintf("cannot read whether checkout %s beneath it holds commits no ref reaches: %v", checkout, err)
+			return fs.SkipAll
+		case unreachable:
+			refusal = fmt.Sprintf("checkout %s beneath it holds commits no branch, tag or remote-tracking ref reaches", checkout)
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Sprintf("cannot read every checkout beneath it: %v", err)
 	}
-	return out
+	return refusal
+}
+
+// isGitDir reports whether dir is a repository's git directory: one named
+// .git, or one that carries HEAD beside an objects directory, as a bare
+// repository does, whatever its name. A probe that fails for any reason but a
+// missing entry returns its error.
+func isGitDir(dir string) (bool, error) {
+	if filepath.Base(dir) == ".git" {
+		return true, nil
+	}
+	head, err := os.Lstat(filepath.Join(dir, "HEAD"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if head.IsDir() {
+		return false, nil
+	}
+	objects, err := os.Stat(filepath.Join(dir, "objects"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return objects.IsDir(), nil
 }
 
 // writeWorktreeStaleMarker records why workerDir was left in place instead of
@@ -168,12 +329,12 @@ func writeWorktreeStaleMarker(gp gitProbe, workerDir, reason string, stderr io.W
 // force-removed out from under it. Returns true when the removal actually
 // happened.
 //
-// The decision is mechanical, never role-coupled: any pool-managed agent
-// worktree that lives under the configured worktrees root
-// (workdir.WorktreesRoot), is a git worktree no provisioner owns, has nothing
-// live working in it, and probes clean is safe to reclaim. Pool sessions are
-// transient by design — their own worktrees were never meant to outlive the
-// session bead.
+// The decision is mechanical, never role-coupled: when the session's agent
+// asks for it (closedSessionPrunesWorkerDir), a worktree that lives under the
+// configured worktrees root (workdir.WorktreesRoot), is a git worktree no
+// provisioner owns, has nothing live working in it, and probes clean is safe
+// to reclaim, whichever rig the session's template names, or none. The removal
+// runs through the repository the gates probed (worktreeRemovalRoot).
 //
 // liveness is the pass's once-gathered liveness snapshot (the process-table
 // cwd scan plus the open sessions' recorded working directories); the caller
@@ -182,6 +343,7 @@ func writeWorktreeStaleMarker(gp gitProbe, workerDir, reason string, stderr io.W
 // No-op when:
 //   - cfg.Daemon.AutoPruneWorkerDir is false
 //   - the session bead has no worker_dir metadata
+//   - the session's agent keeps the folder (closedSessionPrunesWorkerDir)
 //   - the worker_dir does not live under the configured worktrees root
 //     (workdir.WorktreesRoot)
 //   - the worker_dir is missing on disk or has no .git pointer
@@ -190,7 +352,15 @@ func writeWorktreeStaleMarker(gp gitProbe, workerDir, reason string, stderr io.W
 //   - a live process, or a different open session, is working at or beneath the
 //     worker_dir, or the liveness scan is indeterminate (fails closed)
 //   - the worktree has uncommitted changes or unpushed commits
-//   - the rig that owns the session cannot be resolved to a filesystem path
+//   - a repository or a git checkout beneath it holds work the removal would
+//     lose, or the folder cannot be read whole (nestedCheckoutRefusal)
+//   - the worktree's repository cannot list its worktrees
+//   - the folder cannot move aside: its aside path is taken, or git refuses
+//     the move, as it does for a worktree with populated submodules
+//     (removeWorktreeAside)
+//   - another open session records the folder when the open sessions are
+//     listed again once it is moved aside, or that list does not read
+//     (worktreeRereadBlocksPrune); the folder then moves back
 //
 // Removal failures are logged but never surfaced — an orphaned worktree
 // still shows up via `gc doctor` later, which is the operator's existing
@@ -201,6 +371,9 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 	}
 	workerDir := strings.TrimSpace(contract.WorkerDirFromMetadata(session.Metadata))
 	if workerDir == "" {
+		return false
+	}
+	if !closedSessionPrunesWorkerDir(sessionInfoFromBead(session), cfg) {
 		return false
 	}
 	if !filepath.IsAbs(workerDir) {
@@ -229,7 +402,7 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 	// state of a healthy agent between commits, so those probes alone cannot
 	// see a live worktree, and checking first also avoids writing a stale
 	// marker into a tree a process is still using.
-	if worktreeLivenessBlocksPrune(workerDir, liveness, []string{workerDir}, stderr) {
+	if worktreeLivenessBlocksPrune(workerDir, liveness, session.ID, stderr) {
 		return false
 	}
 	if gp.HasUncommittedWork() {
@@ -247,18 +420,17 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 		writeWorktreeStaleMarker(gp, workerDir, "unpushed-commits", stderr)
 		return false
 	}
-
-	// Run `git worktree remove` from the rig root rather than from the
-	// worktree being removed: git refuses to remove a worktree whose path
-	// equals cwd in some configurations, and operating from cwd of a
-	// directory we are about to delete is fragile in general.
-	rigRoot := lookupRigRootForSession(session, cfg)
-	if rigRoot == "" {
-		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: rig path unresolved\n", workerDir) //nolint:errcheck
+	if reason := nestedCheckoutRefusal(workerDir); reason != "" {
+		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %s\n", workerDir, reason) //nolint:errcheck
 		return false
 	}
-	if err := newGitProbe(rigRoot).WorktreeRemove(workerDir, true); err != nil {
-		fmt.Fprintf(stderr, "session reconciler: pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
+
+	root, err := worktreeRemovalRoot(gp, workerDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
+		return false
+	}
+	if !removeWorktreeAside(root, workerDir, session.ID, liveness, stderr) {
 		return false
 	}
 	fmt.Fprintf(stderr, "session reconciler: pruned worker_dir %s (session %s)\n", workerDir, session.Metadata["session_name"]) //nolint:errcheck
@@ -268,17 +440,19 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 // pruneAgentHomeWorktreeIfSafeInfo is the session.Info form of
 // pruneAgentHomeWorktreeIfSafe: the worker_dir read routes through
 // session.WorkerDirFromInfo (the canonical→legacy Info fallback equivalent to
-// contract.WorkerDirFromMetadata), the rig-root lookup reads Info.Template via
-// lookupRigRootForSessionInfo, and the log line reads Info.SessionNameMetadata —
-// every safety gate (including the shared liveness gate) and the removal itself
-// are unchanged. Byte-identical to the raw form, which survives for its test
-// callers.
+// contract.WorkerDirFromMetadata) and the log line reads
+// Info.SessionNameMetadata — every safety gate (including the shared liveness
+// gate) and the removal itself are unchanged. Byte-identical to the raw form,
+// which survives for its test callers.
 func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg *config.City, liveness worktreeLivenessInputs, stderr io.Writer) {
 	if cfg == nil || !cfg.Daemon.AutoPruneWorkerDirEnabled() {
 		return
 	}
 	workerDir := strings.TrimSpace(sessionpkg.WorkerDirFromInfo(info))
 	if workerDir == "" {
+		return
+	}
+	if !closedSessionPrunesWorkerDir(info, cfg) {
 		return
 	}
 	if !filepath.IsAbs(workerDir) {
@@ -306,7 +480,7 @@ func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg
 	// state of a healthy agent between commits, so those probes alone cannot
 	// see a live worktree, and checking first also avoids writing a stale
 	// marker into a tree a process is still using.
-	if worktreeLivenessBlocksPrune(workerDir, liveness, sessionRecordedWorktreeDirs(info), stderr) {
+	if worktreeLivenessBlocksPrune(workerDir, liveness, info.ID, stderr) {
 		return
 	}
 	if gp.HasUncommittedWork() {
@@ -324,53 +498,207 @@ func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg
 		writeWorktreeStaleMarker(gp, workerDir, "unpushed-commits", stderr)
 		return
 	}
-
-	rigRoot := lookupRigRootForSessionInfo(info, cfg)
-	if rigRoot == "" {
-		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: rig path unresolved\n", workerDir) //nolint:errcheck
+	if reason := nestedCheckoutRefusal(workerDir); reason != "" {
+		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %s\n", workerDir, reason) //nolint:errcheck
 		return
 	}
-	if err := newGitProbe(rigRoot).WorktreeRemove(workerDir, true); err != nil {
-		fmt.Fprintf(stderr, "session reconciler: pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
+
+	root, err := worktreeRemovalRoot(gp, workerDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
+		return
+	}
+	if !removeWorktreeAside(root, workerDir, info.ID, liveness, stderr) {
 		return
 	}
 	fmt.Fprintf(stderr, "session reconciler: pruned worker_dir %s (session %s)\n", workerDir, info.SessionNameMetadata) //nolint:errcheck
 }
 
-// lookupRigRootForSession returns the filesystem path of the rig that owns
-// the given session bead, derived from the qualified template metadata
-// ("<rig>/<template>"). Returns "" when the rig cannot be identified or
-// has no configured path.
-func lookupRigRootForSession(session beads.Bead, cfg *config.City) string {
-	qt := strings.TrimSpace(session.Metadata["template"])
-	slash := strings.IndexByte(qt, '/')
-	if slash <= 0 {
-		return ""
+// worktreeRemovalRoot returns the directory the prune runs
+// `git worktree remove` from for workerDir, the worktree gp probes: its
+// repository's main worktree, which the worktree's own list names first. The
+// removal so goes through the repository every gate probed, whichever rig the
+// session's template names, or none, and never runs from the directory it
+// deletes, which git refuses in some configurations. A list that cannot be
+// read, or a worker_dir that is its repository's main worktree, which
+// `git worktree remove` does not remove, keeps the folder.
+func worktreeRemovalRoot(gp gitProbe, workerDir string) (string, error) {
+	entries, err := gp.WorktreeList()
+	if err != nil {
+		return "", fmt.Errorf("cannot list its repository's worktrees: %w", err)
 	}
-	rigName := qt[:slash]
-	for i := range cfg.Rigs {
-		if cfg.Rigs[i].Name == rigName {
-			return strings.TrimSpace(cfg.Rigs[i].Path)
-		}
+	if len(entries) == 0 || strings.TrimSpace(entries[0].Path) == "" {
+		return "", errors.New("its repository lists no main worktree")
 	}
-	return ""
+	if pathutil.SamePath(entries[0].Path, workerDir) {
+		return "", errors.New("it is its repository's main worktree, not a linked worktree")
+	}
+	return entries[0].Path, nil
 }
 
-// lookupRigRootForSessionInfo is the session.Info form of
-// lookupRigRootForSession: it reads the qualified template off Info.Template (the
-// verbatim raw mirror of b.Metadata["template"]), so the rig resolution is
-// byte-identical to the raw form.
-func lookupRigRootForSessionInfo(info sessionpkg.Info, cfg *config.City) string {
-	qt := strings.TrimSpace(info.Template)
-	slash := strings.IndexByte(qt, '/')
-	if slash <= 0 {
-		return ""
+// removeWorktreeAside removes workerDir, a linked worktree of the repository
+// whose main worktree is root, for the closed session selfID, and reports
+// whether it did. It first moves the folder aside (worktreeAsidePath) with
+// `git worktree move`, one rename, so a session that starts in workerDir from
+// then on finds no folder there and starts in a fresh one. It then lists the
+// open sessions again (worktreeRereadBlocksPrune). A session that started in
+// the folder before the move records the folder on its row, which it writes
+// before its runtime starts, so that list sees it, and the folder moves back.
+// What it removes is the moved folder, which no session can start in.
+//
+// The folder stays where it is when its aside path is taken, such as by a
+// folder an earlier removal moved there and did not remove, or when git
+// refuses the move. A folder that is to move back stays aside, logged, when
+// something is at workerDir again, since git would move it inside that.
+func removeWorktreeAside(root, workerDir, selfID string, liveness worktreeLivenessInputs, stderr io.Writer) bool {
+	gp := newGitProbe(root)
+	aside := worktreeAsidePath(workerDir)
+	if reason := pathTaken(aside); reason != "" {
+		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: cannot move it aside: %s\n", workerDir, reason) //nolint:errcheck
+		return false
 	}
-	rigName := qt[:slash]
-	for i := range cfg.Rigs {
-		if cfg.Rigs[i].Name == rigName {
-			return strings.TrimSpace(cfg.Rigs[i].Path)
+	if err := gp.WorktreeMove(workerDir, aside); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
+		return false
+	}
+	if worktreeRereadBlocksPrune(workerDir, liveness, selfID, stderr) {
+		if reason := pathTaken(workerDir); reason != "" {
+			fmt.Fprintf(stderr, "session reconciler: worker_dir %s stays at %s: %s\n", workerDir, aside, reason) //nolint:errcheck
+		} else if err := gp.WorktreeMove(aside, workerDir); err != nil {
+			fmt.Fprintf(stderr, "session reconciler: worker_dir %s stays at %s: %v\n", workerDir, aside, err) //nolint:errcheck
 		}
+		return false
 	}
-	return ""
+	if err := gp.WorktreeRemove(aside, true); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
+		return false
+	}
+	return true
+}
+
+// worktreeAsidePath is where removeWorktreeAside moves workerDir before
+// removing it: a hidden sibling, so the move is a rename within one directory.
+func worktreeAsidePath(workerDir string) string {
+	dir, base := filepath.Split(filepath.Clean(workerDir))
+	return filepath.Join(dir, "."+base+".removing")
+}
+
+// pathTaken reports why a worktree cannot move to path: an entry is there,
+// which git would move the worktree inside, or path cannot be read. It returns
+// "" when nothing is at path.
+func pathTaken(path string) string {
+	_, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		return path + " exists"
+	case errors.Is(err, fs.ErrNotExist):
+		return ""
+	default:
+		return err.Error()
+	}
+}
+
+// pruneWorktree is pruneAgentHomeWorktreeIfSafeInfo; a test observes it.
+var pruneWorktree = pruneAgentHomeWorktreeIfSafeInfo
+
+// closedWorkerDirDispatch runs the worker_dir reclaim of a session the bead
+// event watcher saw close on a goroutine of its own, so a slow git probe does
+// not hold event delivery. Tests swap it for a synchronous call.
+var closedWorkerDirDispatch = func(fn func()) { go fn() }
+
+// reclaimClosedSessionWorkerDir is the controller's one step that removes a
+// closed session's worker_dir. recordSessionListEvent hands it each session
+// close the bead event watcher derives (session.ListTransitions), and the
+// watcher reads every writer's bead events: the reconcilers', a command run as
+// its own process, the API's, a rollback's, a bd hook's. So every close reaches
+// it, whichever writer closed the row, and a row that closes while no
+// controller runs keeps its folder, since no watcher sees the close.
+//
+// It returns at once for a city whose auto-prune is off, a session that
+// records no worker_dir, and one whose agent keeps it
+// (closedSessionPrunesWorkerDir); any other close goes to
+// closedWorkerDirDispatch, counted as store work until it ends, so a city that
+// goes quiescent waits for its reads. One reclaim runs at a time.
+func (cs *controllerState) reclaimClosedSessionWorkerDir(closed sessionpkg.Info) {
+	cfg := cs.Config()
+	if cfg == nil || !cfg.Daemon.AutoPruneWorkerDirEnabled() {
+		return
+	}
+	workerDir := strings.TrimSpace(sessionpkg.WorkerDirFromInfo(closed))
+	if workerDir == "" || !closedSessionPrunesWorkerDir(closed, cfg) {
+		return
+	}
+	sessions := cs.Stores().Sessions()
+	if sessions == (beads.SessionStore{}) {
+		return
+	}
+	cityPath := cs.CityPath()
+	closedWorkerDirDispatch(cs.trackStoreWork(func() {
+		cs.workerDirReclaim.Lock()
+		defer cs.workerDirReclaim.Unlock()
+		reclaimClosedWorkerDir(sessionpkg.NewStore(sessions), closed.ID, cityPath, cfg, os.Stderr)
+	}))
+}
+
+// reclaimClosedWorkerDir removes the worker_dir of the closed session row id
+// when its agent asks for it and every safety gate passes
+// (pruneAgentHomeWorktreeIfSafeInfo). It reads the row, which keeps its folder
+// when it reopened since or does not read, and leaves a worker_dir that is not
+// an absolute path to a checkout, since it holds nothing to remove. It then
+// gathers the liveness inputs: the process-table walk, and the working
+// directories every open session row records (session.Store.ListAll, a row
+// that lost its session label included), listed again once the folder is
+// moved aside (removeWorktreeAside), which a session of any name that starts
+// in the folder meets. Both lists read the store, not the controller's cache,
+// which holds a row another process wrote only once that write's event
+// arrives. An open-row list that does not read, or reads only in part, keeps
+// the folder.
+//
+// From the first list through the removal it holds the city's locks on the
+// closed row's session name, alias and identity
+// (session.WithCitySessionIdentifierLocks), the locks a session's creator
+// takes on the names it creates under. A pool slot's next session is created
+// under the slot's identity, which the closed row records as its agent name
+// (poolSessionCreateLockIdentifiers), so its row is in the store before the
+// first list, which keeps the folder, or is created once the folder is gone,
+// and the session starts in a fresh one. A lock that cannot be taken keeps
+// the folder.
+func reclaimClosedWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cfg *config.City, stderr io.Writer) {
+	info, err := sessions.Get(id)
+	if err != nil {
+		fmt.Fprintf(stderr, "worker_dir prune: reading closed session %s: %v\n", id, err) //nolint:errcheck
+		return
+	}
+	if !info.Closed {
+		return
+	}
+	workerDir := strings.TrimSpace(sessionpkg.WorkerDirFromInfo(info))
+	if !filepath.IsAbs(workerDir) {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(workerDir, ".git")); err != nil {
+		return
+	}
+	openDirs := func() ([]sessionWorkDir, error) {
+		open, err := sessions.ListAll(sessionpkg.ListAllOptions{Live: true})
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(open, func(o sessionpkg.Info) bool { return o.ID == id }) {
+			return nil, fmt.Errorf("session %s is open again", id)
+		}
+		return openSessionWorkDirs(cityPath, open), nil
+	}
+	names := []string{info.SessionName, info.Alias, info.AgentName}
+	err = sessionpkg.WithCitySessionIdentifierLocks(cityPath, names, func() error {
+		dirs, err := openDirs()
+		if err != nil {
+			return fmt.Errorf("listing open sessions: %w", err)
+		}
+		pruneWorktree(info, cityPath, cfg, worktreeLivenessInputs{live: collectLiveWorktreeStateFn(), sessionDirs: dirs, reread: openDirs}, stderr)
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "worker_dir prune: not pruning closed session %s: %v\n", id, err) //nolint:errcheck
+	}
 }
