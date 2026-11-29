@@ -2282,6 +2282,17 @@ func (c *namedLadderCity) blockOn(id, depType string, open bool) {
 	}
 }
 
+// split makes the city a split one: its coordination classes are served from
+// a class binding holding rows, beside the work store, and the ladder's work
+// legs are planned over both.
+func (c *namedLadderCity) split(rows ...beads.Bead) {
+	c.t.Helper()
+	routes := splitRoutes(beads.NewMemStoreFrom(0, rows, nil))
+	registerResidencyRoutes(c.env.CityPath, routes, func() beads.Store { return c.work })
+	c.t.Cleanup(func() { unregisterResidencyRoutes(c.env.CityPath, routes) })
+	c.env.WorkLegs = testWorkLegs(c.env.CityPath, c.env.Cfg, c.work, nil)
+}
+
 // nudgeTexts are the texts the seat was nudged with, in order.
 func (c *ladderCity) nudgeTexts() []string {
 	var out []string
@@ -2534,6 +2545,45 @@ func TestWorkLadderNudgesANamedSeatPastAClaimItsHookPassesOver(t *testing.T) {
 			c.run(2*time.Minute, 30*time.Second, nil)
 			if want := []time.Duration{halfPast(1)}; !reflect.DeepEqual(c.nudgedAt, want) {
 				t.Fatalf("nudges at %v, want %v: the hook passes over that claim and serves the routed work", c.nudgedAt, want)
+			}
+		})
+	}
+}
+
+// On a split city the hook reads a named seat's claim through `gc ready`,
+// which judges each of its blockers from every store the city federates: an
+// open blocker in the class binding, an "external:<id>" target naming one, and
+// a target no store holds each hold the claim back. The hook passes over such
+// a claim and serves the work routed to the seat, so the seat is nudged about
+// it. A blocker the binding holds closed holds nothing back, and the seat is
+// left to its claim.
+func TestWorkLadderJudgesANamedSeatsClaimOverASplitCitysStores(t *testing.T) {
+	blocker := func(status string) beads.Bead {
+		return beads.Bead{ID: "gcg-blocker", Title: "graph blocker", Status: status, Type: "task"}
+	}
+	for name, tc := range map[string]struct {
+		binding beads.Bead
+		target  string
+		want    []time.Duration
+	}{
+		"open blocker in the binding":    {blocker("open"), "gcg-blocker", []time.Duration{halfPast(1)}},
+		"external target naming it":      {blocker("open"), "external:gcg-blocker", []time.Duration{halfPast(1)}},
+		"target no store holds":          {blocker("open"), "gcg-missing", []time.Duration{halfPast(1)}},
+		"closed blocker in the binding":  {blocker("closed"), "gcg-blocker", nil},
+		"external target naming it shut": {blocker("closed"), "external:gcg-blocker", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newNamedLadderCity(t)
+			c.split(tc.binding)
+			held := c.assign("held", nil)
+			c.take(held, "lead")
+			if err := c.work.DepAdd(held, tc.target, "blocks"); err != nil {
+				t.Fatal(err)
+			}
+			c.route("routed")
+			c.run(2*time.Minute, 30*time.Second, nil)
+			if !reflect.DeepEqual(c.nudgedAt, tc.want) {
+				t.Fatalf("nudges at %v, want %v", c.nudgedAt, tc.want)
 			}
 		})
 	}
