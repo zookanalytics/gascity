@@ -2361,10 +2361,9 @@ func TestWorkLadderRereadsANamedSeatsWork(t *testing.T) {
 	}
 }
 
-// Owner ruling 2026-10-18 holds for a named seat too: ready work parked on a
-// hold is not the ladder's. While the hold stands the seat gets no nudge and
-// its cell no entry; once the hold lifts, the ladder takes the work up from
-// its grace.
+// Ready work parked on a hold is not a named seat's ladder work: while the
+// hold stands the seat gets no nudge and its cell no entry, and once the hold
+// lifts, the ladder takes the work up from its grace.
 func TestWorkLadderIgnoresANamedSeatsHeldWork(t *testing.T) {
 	for _, label := range []string{"hold:external", "hold:mayor"} {
 		t.Run(label, func(t *testing.T) {
