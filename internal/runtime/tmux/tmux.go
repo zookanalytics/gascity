@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/processenv"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
@@ -462,9 +463,14 @@ type realExecutor struct{}
 const tmuxWaitDelay = 2 * time.Second
 
 // newTmuxCommand builds a tmux subprocess capturing stdout and stderr, with
-// tmuxWaitDelay set.
+// tmuxWaitDelay set. Its environment comes from execenv.Environ, so it never
+// carries the projection of a native beads store open in flight. A tmux server
+// keeps the environment of the command that started it as its global
+// environment, and a session on the server inherits each key of that
+// environment its own environment does not set.
 func newTmuxCommand(ctx context.Context, args []string, stdout, stderr *bytes.Buffer) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "tmux", args...)
+	cmd.Env = execenv.Environ()
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = tmuxWaitDelay

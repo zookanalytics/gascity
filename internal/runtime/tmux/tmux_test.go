@@ -4532,3 +4532,33 @@ func TestNewSessionWithCommandAndEnvWithholdsEmptyVarFromPaneChild(t *testing.T)
 		t.Fatalf("pane child received the controller token: %s", got)
 	}
 }
+
+// TestServerStartedDuringAProcessEnvProjectionGivesLaterSessionsTheAmbientEnv
+// is the end-to-end proof behind newTmuxCommand's environment. A server started
+// while a process-env projection stands keeps the ambient value in its global
+// environment, so a session started after the projection ends, whose own
+// environment does not set the key, sees the ambient value.
+func TestServerStartedDuringAProcessEnvProjectionGivesLaterSessionsTheAmbientEnv(t *testing.T) {
+	if !hasTmux() {
+		t.Skip("tmux not installed")
+	}
+	// A socket unique to this test, so the first session starts its server.
+	cfg := DefaultConfig()
+	cfg.SocketName = privateSocketName("pe")
+	tm := NewTmuxWithConfig(cfg)
+	t.Cleanup(func() { _ = tm.KillServer() })
+
+	end := holdProcessEnvProjection(t)
+	err := tm.NewSessionWithCommand("gc-test-projection-start", "", "sleep 600")
+	end()
+	if err != nil {
+		t.Fatalf("starting the server during the projection: %v", err)
+	}
+
+	report := filepath.Join(t.TempDir(), "probe")
+	command := fmt.Sprintf(`sh -c 'printf %%s "[${%s-ABSENT}]" > %s; sleep 30'`, processEnvProbe, report)
+	if err := tm.NewSessionWithCommand("gc-test-projection-later", "", command); err != nil {
+		t.Fatalf("starting a session after the projection: %v", err)
+	}
+	waitForMarker(t, report, "[ambient]")
+}

@@ -1,8 +1,11 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -64,4 +67,27 @@ func TestRunSetupCommandRunsAtOnceDuringAProcessEnvProjection(t *testing.T) {
 		t.Fatal("runSetupCommand did not start while a process-env projection stood")
 	}
 	end()
+}
+
+// A tmux command built during an in-flight process-env projection carries the
+// ambient value, not the projection (see newTmuxCommand). Like
+// TestNewTmuxCommandBoundsPipeWait, this checks the construction both real
+// executor paths share. It reads the command's environment before the
+// projection ends, because a command without an environment of its own takes
+// the process environment when it starts.
+func TestNewTmuxCommandTakesTheAmbientEnvDuringAProcessEnvProjection(t *testing.T) {
+	end := holdProcessEnvProjection(t)
+	var stdout, stderr bytes.Buffer
+	env := newTmuxCommand(context.Background(), []string{"-u", "new-session", "-d"}, &stdout, &stderr).Environ()
+	end()
+
+	var got []string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, processEnvProbe+"=") {
+			got = append(got, kv)
+		}
+	}
+	if want := []string{processEnvProbe + "=ambient"}; !slices.Equal(got, want) {
+		t.Fatalf("tmux command env carries %q, want %q", got, want)
+	}
 }
