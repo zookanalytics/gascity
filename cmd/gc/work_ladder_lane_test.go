@@ -2329,9 +2329,9 @@ func TestWorkLadderNudgesANamedSeatAboutWorkRoutedToIt(t *testing.T) {
 	}
 }
 
-// A nudge re-reads the work live first: work another session took, or a hold
-// parked, since the planner's summary was read is not nudged about, however
-// long that summary still shows it ready.
+// A nudge re-reads the work live first: work another session took, a hold
+// parked, or that excludes the seat, since the planner's summary was read is
+// not nudged about, however long that summary still shows it ready.
 func TestWorkLadderRereadsANamedSeatsWork(t *testing.T) {
 	forms := map[string]func(c *namedLadderCity) string{
 		"assigned": func(c *namedLadderCity) string { return c.assign("changed since", nil) },
@@ -2341,6 +2341,11 @@ func TestWorkLadderRereadsANamedSeatsWork(t *testing.T) {
 		"taken by another session": func(c *namedLadderCity, id string) { c.take(id, "other-session") },
 		"put on hold": func(c *namedLadderCity, id string) {
 			if err := c.work.Update(id, beads.UpdateOpts{Labels: []string{"hold:external"}}); err != nil {
+				c.t.Fatal(err)
+			}
+		},
+		"made to exclude the seat": func(c *namedLadderCity, id string) {
+			if err := c.work.Update(id, beads.UpdateOpts{Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "lead"}}); err != nil {
 				c.t.Fatal(err)
 			}
 		},
@@ -2435,6 +2440,75 @@ func TestWorkLadderLeavesANamedSeatToTheClaimItHolds(t *testing.T) {
 	c.run(2*time.Minute, 30*time.Second, nil)
 	if want := []time.Duration{halfPast(1)}; !reflect.DeepEqual(c.nudgedAt, want) {
 		t.Fatalf("nudges at %v, want %v: a workflow root is no claim the hook hands back first", c.nudgedAt, want)
+	}
+}
+
+// A claim its hook passes over leaves a named seat its ready work: a claim on
+// a hold, one bd reports blocked, one that excludes the seat, and mail. The
+// hook hands none of them back before the ready tiers, so the work routed to
+// the seat beside such a claim is nudged about.
+func TestWorkLadderNudgesANamedSeatPastAClaimItsHookPassesOver(t *testing.T) {
+	for name, claim := range map[string]func(c *namedLadderCity){
+		"on a hold": func(c *namedLadderCity) {
+			id := c.assign("parked claim", nil)
+			c.take(id, "lead")
+			if err := c.work.Update(id, beads.UpdateOpts{Labels: []string{"hold:external"}}); err != nil {
+				c.t.Fatal(err)
+			}
+			c.freeze()
+		},
+		"blocked": func(c *namedLadderCity) {
+			c.take(c.assign("blocked claim", nil), "lead")
+			c.freeze()
+			blocked := true
+			c.frozen.AssignedWork[0].IsBlocked = &blocked
+		},
+		"excluding the seat": func(c *namedLadderCity) {
+			c.take(c.assign("excluding claim", map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "lead"}), "lead")
+			c.freeze()
+		},
+		"mail": func(c *namedLadderCity) {
+			b, err := c.work.Create(beads.Bead{Title: "mail", Type: "message", Assignee: "lead"})
+			if err != nil {
+				c.t.Fatal(err)
+			}
+			c.assigned = append(c.assigned, b.ID)
+			c.take(b.ID, "lead")
+			c.freeze()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newNamedLadderCity(t)
+			c.route("routed")
+			claim(c)
+			c.run(2*time.Minute, 30*time.Second, nil)
+			if want := []time.Duration{halfPast(1)}; !reflect.DeepEqual(c.nudgedAt, want) {
+				t.Fatalf("nudges at %v, want %v: the hook passes over that claim and serves the routed work", c.nudgedAt, want)
+			}
+		})
+	}
+}
+
+// Ready work that excludes a named seat (gc.exclude_claimants) is not nudged
+// about: the seat's hook never serves it.
+func TestWorkLadderSkipsReadyWorkThatExcludesANamedSeat(t *testing.T) {
+	excludes := map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "lead"}
+	for form, handOver := range map[string]func(c *namedLadderCity){
+		"assigned": func(c *namedLadderCity) { c.assign("excludes the seat", excludes) },
+		"routed": func(c *namedLadderCity) {
+			if err := c.work.Update(c.route("excludes the seat"), beads.UpdateOpts{Metadata: excludes}); err != nil {
+				c.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(form, func(t *testing.T) {
+			c := newNamedLadderCity(t)
+			handOver(c)
+			c.run(25*time.Minute, 30*time.Second, nil)
+			if len(c.nudgedAt) != 0 || len(c.cell().Entries) != 0 {
+				t.Fatalf("nudges at %v, cell %+v; want none for work the seat's hook never serves", c.nudgedAt, c.cell())
+			}
+		})
 	}
 }
 

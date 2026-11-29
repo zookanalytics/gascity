@@ -3069,14 +3069,16 @@ type DaemonConfig struct {
 	// provider-health.json. Seats whose turns cannot be read are judged on
 	// their activity alone. A configured named session is paced only for work
 	// bd reports ready that is assigned to it, or routed to its template when
-	// its agent declares no scale_check, while it holds no claim in progress
-	// other than a graph.v2 workflow root: it is nudged with its agent's nudge
-	// (a built-in `gc hook --claim` line when that nudge acks a drain),
-	// alerted once with its fourth nudge, and never recycled, released or
-	// restarted. "off" runs the three backstops it replaced (idle-claim,
-	// continuation, execution) instead, which pace pool seats only: the
-	// rollback. Read on every pass, so a config reload applies. Legacy
-	// ignores it.
+	// its agent declares no scale_check, that no hold parks and that does not
+	// exclude it (gc.exclude_claimants), and only while it holds no claim in
+	// progress its hook resumes first: a claim on a hold, a blocked claim, one
+	// that excludes it, mail and a graph.v2 workflow root are none. It is
+	// nudged with its agent's nudge (a built-in `gc hook --claim` line when
+	// that nudge acks a drain), alerted once with its fourth nudge, and never
+	// recycled, released or restarted. "off" runs the three backstops it
+	// replaced (idle-claim, continuation, execution) instead, which pace pool
+	// seats only: the rollback. Read on every pass, so a config reload
+	// applies. Legacy ignores it.
 	WorkLadder string `toml:"work_ladder,omitempty" jsonschema:"default=on,enum=on,enum=off"`
 	// AutoRestartOnDrift controls whether `gc start` automatically restarts
 	// the supervisor when it detects the running supervisor's binary or

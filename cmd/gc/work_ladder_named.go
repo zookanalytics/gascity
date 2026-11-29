@@ -67,23 +67,21 @@ func newLadderNamedWork(s *allocSummary) ladderNamedWork {
 
 // namedReady is named seat row's outstanding work: each bead bd reports ready
 // that is assigned to one of the row's current identities, or unassigned and
-// routed to its template, and that no hold parks. A bead read on two legs is
-// one piece of work. The seat has none while it holds an in_progress claim
-// that is not a graph.v2 workflow anchor: its hook hands that claim back
-// before any ready work (the work query's crash-recovery tier, which defers
-// only an anchor), so a nudge could not deliver the ready work.
+// routed to its template, and that its hook would serve it
+// (hookServesNamedSeat). A bead read on two legs is one piece of work. The
+// seat has none while it holds a claim its hook hands back before any ready
+// work (hookResumesNamedClaim), so a nudge could not deliver the ready work.
 func (p *ladderPass) namedReady(w ladderNamedWork, row beads.Bead) []ladderTarget {
 	ids := currentSessionAssigneeIdentities(row)
 	for _, r := range w.assigned {
-		if strings.EqualFold(strings.TrimSpace(r.bead.Status), "in_progress") &&
-			slices.Contains(ids, strings.TrimSpace(r.bead.Assignee)) && !isGraphWorkflowAnchor(r.bead) {
+		if hookResumesNamedClaim(r.bead, ids) {
 			return nil
 		}
 	}
 	var ts []ladderTarget
 	seen := make(map[string]bool)
 	add := func(b beads.Bead, storeRef string) {
-		if seen[b.ID] || beadmeta.HasActiveHold(b.Labels) {
+		if seen[b.ID] || !hookServesNamedSeat(b, ids) {
 			return
 		}
 		seen[b.ID] = true
@@ -106,6 +104,28 @@ func (p *ladderPass) namedReady(w ladderNamedWork, row beads.Bead) []ladderTarge
 	return ts
 }
 
+// hookServesNamedSeat reports whether the hook of the named seat whose current
+// identities are ids would serve it b, by the row filters every claim tier of
+// the generated work query applies (internal/config's workquery.go): b is no
+// mail, carries no active hold, and does not exclude the seat
+// (gc.exclude_claimants).
+func hookServesNamedSeat(b beads.Bead, ids []string) bool {
+	return !hookClaimCandidateIsMessage(b) && !beadmeta.HasActiveHold(b.Labels) && !beadmeta.ExcludesClaimant(b.Metadata, ids...)
+}
+
+// hookResumesNamedClaim reports whether b is a claim the work query's
+// crash-recovery tier hands back, before any ready work, to the named seat
+// whose current identities are ids: in_progress under one of them, a row its
+// hook serves (hookServesNamedSeat), not blocked, and no graph.v2 workflow
+// root, which that tier defers so the workflow's next step is served. Blocked
+// is bd's readiness projection (Bead.IsBlocked), and a row that carries none
+// reads as unblocked.
+func hookResumesNamedClaim(b beads.Bead, ids []string) bool {
+	return strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") &&
+		slices.Contains(ids, strings.TrimSpace(b.Assignee)) && hookServesNamedSeat(b, ids) &&
+		(b.IsBlocked == nil || !*b.IsBlocked) && !isGraphWorkflowAnchor(b)
+}
+
 // isGraphWorkflowAnchor reports whether b is a graph.v2 workflow root, which
 // the hook's crash-recovery tier defers so its session's ready tiers can serve
 // the workflow's next step.
@@ -115,9 +135,9 @@ func isGraphWorkflowAnchor(b beads.Bead) bool {
 }
 
 // readyRecheck re-reads ready work id live, before a nudge about it: still
-// open, parked on no hold, and assigned to one of named seat row's current
-// identities, or unassigned and still routed to its template. A read that
-// fails holds; anything else clears.
+// open, a row its hook serves (hookServesNamedSeat), and assigned to one of
+// named seat row's current identities, or unassigned and still routed to its
+// template. A read that fails holds; anything else clears.
 func (p *ladderPass) readyRecheck(row beads.Bead, id string) func() backstopResolution {
 	return func() backstopResolution {
 		b, found, err := p.env.WorkLegs.readLive(id)
@@ -134,11 +154,12 @@ func (p *ladderPass) readyRecheck(row beads.Bead, id string) func() backstopReso
 // stillReadyFor reports whether b, read live, is still work for named seat
 // row to claim.
 func (p *ladderPass) stillReadyFor(row beads.Bead, b beads.Bead) bool {
-	if !strings.EqualFold(strings.TrimSpace(b.Status), "open") || beadmeta.HasActiveHold(b.Labels) {
+	ids := currentSessionAssigneeIdentities(row)
+	if !strings.EqualFold(strings.TrimSpace(b.Status), "open") || !hookServesNamedSeat(b, ids) {
 		return false
 	}
 	if assignee := strings.TrimSpace(b.Assignee); assignee != "" {
-		return slices.Contains(currentSessionAssigneeIdentities(row), assignee)
+		return slices.Contains(ids, assignee)
 	}
 	_, servable := demandServableForTemplates(p.cfg, b, map[string]struct{}{normalizedSessionTemplate(row, p.cfg): {}})
 	return servable
