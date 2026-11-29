@@ -504,7 +504,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 
 	// The session runtime as the skill/MCP materialization gates read it
 	// (steps 9b, 11b, 11c).
-	materializationRT := materializationRuntimeFor(p.city, p.cityName, p.cityPath, p.sessionProvider)
+	materializationRT := effectiveMaterializationRuntime(p.city, p.cityName, p.cityPath, p.sessionProvider)
 
 	// Step 9b: Append the assigned-skills appendix when the agent
 	// has a vendor sink, hasn't opted out, AND the runtime actually
@@ -802,7 +802,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		default:
 			return TemplateParams{}, fmt.Errorf(
 				"agent %q: effective MCP cannot be delivered to workdir %q with session provider %q",
-				qualifiedName, workDir, p.sessionProvider,
+				qualifiedName, workDir, materializationRT.name,
 			)
 		}
 	}
