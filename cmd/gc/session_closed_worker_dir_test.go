@@ -32,7 +32,9 @@ type closedWorkerDirCity struct {
 
 func newClosedWorkerDirCity(t *testing.T) *closedWorkerDirCity {
 	t.Helper()
-	return newClosedWorkerDirCityOver(t, newSessionListFeedOver(t, sessionListTestBacking(t)))
+	return newClosedWorkerDirCityOver(t, func(beads.Store) *sessionListFeed {
+		return newSessionListFeedOver(t, sessionListTestBacking(t))
+	})
 }
 
 // newAtomicClosedWorkerDirCity is newClosedWorkerDirCity over a backing with
@@ -40,19 +42,40 @@ func newClosedWorkerDirCity(t *testing.T) *closedWorkerDirCity {
 // no MemStore backing to close in as another process.
 func newAtomicClosedWorkerDirCity(t *testing.T) *closedWorkerDirCity {
 	t.Helper()
+	return newClosedWorkerDirCityOver(t, func(beads.Store) *sessionListFeed {
+		return cachedSessionListFeed(t, beads.NewAtomicCloseMemStore())
+	})
+}
+
+// newClosedWorkerDirCityOnItsStore is newClosedWorkerDirCity whose controller
+// caches the city's own store, the one a gc command run as a process of its
+// own writes. Its feed has no MemStore backing.
+func newClosedWorkerDirCityOnItsStore(t *testing.T) *closedWorkerDirCity {
+	t.Helper()
+	return newClosedWorkerDirCityOver(t, func(cityStore beads.Store) *sessionListFeed {
+		return cachedSessionListFeed(t, cityStore)
+	})
+}
+
+// cachedSessionListFeed is a feed whose controller caches backing.
+func cachedSessionListFeed(t *testing.T, backing beads.Store) *sessionListFeed {
+	t.Helper()
 	countBeadCloseAutocloseDispatches(t)
 	ep := events.NewFake()
-	cache := beads.NewCachingStore(beads.NewAtomicCloseMemStore(), cacheChangeRecorder(ep))
+	cache := beads.NewCachingStore(backing, cacheChangeRecorder(ep))
 	if err := cache.Prime(context.Background()); err != nil {
 		t.Fatalf("Prime: %v", err)
 	}
 	cs := &controllerState{cityBeadStore: cache, eventProv: ep, pokeCh: make(chan struct{}, 1)}
-	return newClosedWorkerDirCityOver(t, &sessionListFeed{t: t, cs: cs, ep: ep, cache: cache})
+	return &sessionListFeed{t: t, cs: cs, ep: ep, cache: cache}
 }
 
-func newClosedWorkerDirCityOver(t *testing.T, feed *sessionListFeed) *closedWorkerDirCity {
+// newClosedWorkerDirCityOver is a closedWorkerDirCity whose feed feedOver
+// builds, given the city's own store.
+func newClosedWorkerDirCityOver(t *testing.T, feedOver func(cityStore beads.Store) *sessionListFeed) *closedWorkerDirCity {
 	t.Helper()
 	c := newCLIPruneCity(t)
+	feed := feedOver(c.store)
 	cfg, err := loadCityConfig(c.cityDir)
 	if err != nil {
 		t.Fatalf("loadCityConfig: %v", err)
@@ -159,9 +182,14 @@ func TestSessionCloseRemovesTheWorkerDirItsAgentAsksFor(t *testing.T) {
 
 // TestEveryWritersSessionCloseReachesTheWorkerDirStep pins that the step acts
 // on a close whichever writer made it, since each reaches the watcher as a
-// bead event: a command run as its own process, a bd hook's closing update,
-// and the closes the controller's own store writes, the API's, a v2 close's,
-// a legacy close's and the rollback of a session that never started.
+// bead event. Two cases stand in for a close another process makes: each
+// closes the row behind the controller's cache and records the event that
+// process's writer emits, a command's bead.closed or a bd hook's closing
+// bead.updated. The others make the close through the controller's own
+// store: the API's (Manager.Close, which handleSessionClose reaches through
+// its worker handle), a v2 close's, a legacy close's and the rollback of a
+// session that never started. TestGCSessionCloseRunAsItsOwnProcessReachesTheWorkerDirStep
+// runs gc session close as a process of its own.
 func TestEveryWritersSessionCloseReachesTheWorkerDirStep(t *testing.T) {
 	yes := true
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
@@ -170,10 +198,10 @@ func TestEveryWritersSessionCloseReachesTheWorkerDirStep(t *testing.T) {
 		atomic bool // the store has the v2 close's atomic terminal close
 		close  func(t *testing.T, c *closedWorkerDirCity, id string)
 	}{
-		{"gc session close run as its own process", false, func(_ *testing.T, c *closedWorkerDirCity, id string) {
+		{"another process's close, with the bead.closed its writer emits", false, func(_ *testing.T, c *closedWorkerDirCity, id string) {
 			c.closeAsAnotherProcess(events.BeadClosed, "gc", id)
 		}},
-		{"a bd hook's closing update", false, func(_ *testing.T, c *closedWorkerDirCity, id string) {
+		{"another process's close, with a bd hook's closing bead.updated", false, func(_ *testing.T, c *closedWorkerDirCity, id string) {
 			c.closeAsAnotherProcess(events.BeadUpdated, "bd", id)
 		}},
 		{"the API's close", false, func(t *testing.T, c *closedWorkerDirCity, id string) {
@@ -220,6 +248,27 @@ func TestEveryWritersSessionCloseReachesTheWorkerDirStep(t *testing.T) {
 			assertFolder(t, dir, false, "")
 		})
 	}
+}
+
+// TestGCSessionCloseRunAsItsOwnProcessReachesTheWorkerDirStep runs gc session
+// close as a process of its own against the city's store, and pins that the
+// close reaches the step once the controller takes in the row that process
+// wrote, as it takes in any write it did not make (CachingStore.RefreshRow):
+// the folder goes.
+func TestGCSessionCloseRunAsItsOwnProcessReachesTheWorkerDirStep(t *testing.T) {
+	yes := true
+	c := newClosedWorkerDirCityOnItsStore(t)
+	c.helperPrunes(&yes)
+	b, dir := c.open(nil)
+	out := runCommandIn(t, c.cityDir, reexecGCTestBinaryForTests(t), "session", "close", b.ID)
+	if _, err := c.feed.cache.RefreshRow(b.ID); err != nil {
+		t.Fatalf("RefreshRow(%s): %v", b.ID, err)
+	}
+	c.feed.deliver()
+	if !c.info(b.ID).Closed {
+		t.Fatalf("the row is still open after gc session close; the scenario is vacuous: %s", out)
+	}
+	assertFolder(t, dir, false, out)
 }
 
 // TestSessionCloseRunsTheWorkerDirStepOffTheWatcher pins that the watcher
