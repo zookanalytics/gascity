@@ -203,11 +203,12 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_RemovesThroughTheMainWorktree(t *testi
 			fx.setProbe(fx.workerDir, wdProbe)
 			mainProbe := &fakeGitProbe{isRepo: true}
 			fx.setProbe(main, mainProbe)
-			// A city-scoped agent's session, whose record asks for the removal.
+			// A city-scoped agent's session, whose agent asks for the removal.
+			yes := true
+			fx.cfg.Agents = []config.Agent{{Name: "helper", PruneWorkerDir: &yes}}
 			info := fx.sessionInfo()
 			info.Template = "helper"
 			info.SessionNameMetadata = "helper"
-			info.PruneWorkerDir = "true"
 
 			var stderr bytes.Buffer
 			pruneAgentHomeWorktreeIfSafeInfo(info, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr)
@@ -577,30 +578,25 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_LiveTakesPrecedenceOverGitState(t *tes
 	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
 
-// TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheSessionsRecord pins who
-// decides whether a closing session's folder goes: the prune_worker_dir its
-// record holds, or with no record its agent's prune_worker_dir, whose default
-// is whether the session is pool-managed. A record that does not parse keeps
-// the folder, and the city-wide switch keeps every folder.
-func TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheSessionsRecord(t *testing.T) {
+// TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheAgentsSetting pins what
+// decides whether a closing session's folder goes: its agent's
+// prune_worker_dir, whose default removes a pool-managed session's folder and
+// keeps a manual one's, and auto_prune_worker_dir = false, which keeps every
+// folder.
+func TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheAgentsSetting(t *testing.T) {
 	yes, no := true, false
 	for _, tc := range []struct {
 		name      string
-		manual    bool   // a session gc session new starts, not pool-managed
-		record    string // the row's prune_worker_dir
-		agent     *bool  // the agent's prune_worker_dir
-		cityOff   bool   // [daemon] auto_prune_worker_dir = false
+		manual    bool  // a session gc session new starts, not pool-managed
+		agent     *bool // the agent's prune_worker_dir
+		cityOff   bool  // [daemon] auto_prune_worker_dir = false
 		wantPrune bool
-		wantLog   string
 	}{
-		{name: "a pool-managed session with no record and an agent that sets nothing", wantPrune: true},
-		{name: "a manual session with no record and an agent that sets nothing", manual: true},
-		{name: "a manual session with no record and an agent that prunes", manual: true, agent: &yes, wantPrune: true},
-		{name: "a pool-managed session with no record and an agent that keeps", agent: &no},
-		{name: "a pool-managed session whose record keeps", record: "false"},
-		{name: "a manual session whose record prunes over an agent that keeps", manual: true, record: "true", agent: &no, wantPrune: true},
-		{name: "a record that does not parse", record: "keep-it", agent: &yes, wantLog: `prune_worker_dir="keep-it"`},
-		{name: "a record that prunes in a city that keeps every folder", record: "true", cityOff: true},
+		{name: "a pool-managed session of an agent that sets nothing", wantPrune: true},
+		{name: "a manual session of an agent that sets nothing", manual: true},
+		{name: "a manual session of an agent that prunes", manual: true, agent: &yes, wantPrune: true},
+		{name: "a pool-managed session of an agent that keeps", agent: &no},
+		{name: "an agent that prunes in a city that keeps every folder", manual: true, agent: &yes, cityOff: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newPruneFixture(t)
@@ -612,7 +608,6 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheSessionsRecord(t *testing.T)
 			if tc.manual {
 				info.SessionOrigin = "manual"
 			}
-			info.PruneWorkerDir = tc.record
 			rigProbe := &fakeGitProbe{isRepo: true}
 			fx.setProbe(fx.rigRoot, rigProbe)
 
@@ -620,9 +615,6 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheSessionsRecord(t *testing.T)
 			pruneAgentHomeWorktreeIfSafeInfo(info, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr)
 			if rigProbe.removeInvoked != tc.wantPrune {
 				t.Fatalf("WorktreeRemove invoked = %v, want %v; stderr=%q", rigProbe.removeInvoked, tc.wantPrune, stderr.String())
-			}
-			if tc.wantLog != "" && !strings.Contains(stderr.String(), tc.wantLog) {
-				t.Fatalf("stderr = %q, want it to name %s", stderr.String(), tc.wantLog)
 			}
 		})
 	}

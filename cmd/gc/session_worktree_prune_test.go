@@ -657,11 +657,12 @@ func TestPruneAgentHomeWorktreeIfSafe_RemovesThroughTheMainWorktree(t *testing.T
 			fx.setProbe(fx.workerDir, wdProbe)
 			mainProbe := &fakeGitProbe{isRepo: true}
 			fx.setProbe(main, mainProbe)
-			// A city-scoped agent's session, whose record asks for the removal.
+			// A city-scoped agent's session, whose agent asks for the removal.
+			yes := true
+			fx.cfg.Agents = []config.Agent{{Name: "helper", PruneWorkerDir: &yes}}
 			session := fx.sessionBead()
 			session.Metadata["template"] = "helper"
 			session.Metadata["session_name"] = "helper"
-			session.Metadata[sessionpkg.PruneWorkerDirMetadataKey] = "true"
 
 			var stderr bytes.Buffer
 			if got := pruneAgentHomeWorktreeIfSafe(session, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr); got != tc.wantPrune {

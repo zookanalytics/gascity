@@ -176,24 +176,18 @@ func worktreeRereadBlocksPrune(workerDir string, liveness worktreeLivenessInputs
 	return worktreeLivenessBlocksPrune(workerDir, worktreeLivenessInputs{live: liveWorktreeState{scanned: true}, sessionDirs: dirs}, selfID, stderr)
 }
 
-// sessionRecordPrunesWorkerDir reports whether the closing session's worker_dir
-// is removed, as sessionpkg.PrunesWorkerDirAtClose decides from the facts it
-// gathers: the session's record, its agent's prune_worker_dir, and whether the
-// session is pool-managed. The agent is resolved as the session was built
+// closedSessionPrunesWorkerDir reports whether the closing session's
+// worker_dir is removed: its agent's prune_worker_dir, else whether the
+// session is pool-managed, since a pool session's folder goes and any other
+// session's stays. The agent is resolved as the session was built
 // (sessionWakeResolveAgentInfo), which finds a rig's stamped copy of a
-// scope = "rig" agent; a template the config no longer has sets nothing. A
-// record that does not parse keeps the folder, and says so on stderr.
-func sessionRecordPrunesWorkerDir(info sessionpkg.Info, workerDir string, cfg *config.City, stderr io.Writer) bool {
-	var agentSetting *bool
-	if agent := sessionWakeResolveAgentInfo(info, cfg); agent != nil {
-		agentSetting = agent.PruneWorkerDir
+// scope = "rig" agent; a template the config no longer has sets nothing.
+// Whether the removal is safe is the caller's to check.
+func closedSessionPrunesWorkerDir(info sessionpkg.Info, cfg *config.City) bool {
+	if agent := sessionWakeResolveAgentInfo(info, cfg); agent != nil && agent.PruneWorkerDir != nil {
+		return *agent.PruneWorkerDir
 	}
-	prune, err := sessionpkg.PrunesWorkerDirAtClose(info, agentSetting, isPoolManagedSessionInfo(info))
-	if err != nil {
-		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: session %s records %v\n", workerDir, info.ID, err) //nolint:errcheck
-		return false
-	}
-	return prune
+	return isPoolManagedSessionInfo(info)
 }
 
 // nestedCheckoutRefusal reports why workerDir must stay because a repository
@@ -317,8 +311,8 @@ func writeWorktreeStaleMarker(gp gitProbe, workerDir, reason string, stderr io.W
 // force-removed out from under it. Returns true when the removal actually
 // happened.
 //
-// The decision is mechanical, never role-coupled: when the session's record
-// asks for it (sessionRecordPrunesWorkerDir), a worktree that lives under the
+// The decision is mechanical, never role-coupled: when the session's agent
+// asks for it (closedSessionPrunesWorkerDir), a worktree that lives under the
 // configured worktrees root (workdir.WorktreesRoot), is a git worktree no
 // provisioner owns, has nothing live working in it, and probes clean is safe
 // to reclaim, whichever rig the session's template names, or none. The removal
@@ -331,7 +325,7 @@ func writeWorktreeStaleMarker(gp gitProbe, workerDir, reason string, stderr io.W
 // No-op when:
 //   - cfg.Daemon.AutoPruneWorkerDir is false
 //   - the session bead has no worker_dir metadata
-//   - the session's record does not ask for the removal
+//   - the session's agent keeps the folder (closedSessionPrunesWorkerDir)
 //   - the worker_dir does not live under the configured worktrees root
 //     (workdir.WorktreesRoot)
 //   - the worker_dir is missing on disk or has no .git pointer
@@ -358,7 +352,7 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 	if workerDir == "" {
 		return false
 	}
-	if !sessionRecordPrunesWorkerDir(sessionInfoFromBead(session), workerDir, cfg, stderr) {
+	if !closedSessionPrunesWorkerDir(sessionInfoFromBead(session), cfg) {
 		return false
 	}
 	if !filepath.IsAbs(workerDir) {
@@ -441,7 +435,7 @@ func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg
 	if workerDir == "" {
 		return
 	}
-	if !sessionRecordPrunesWorkerDir(info, workerDir, cfg, stderr) {
+	if !closedSessionPrunesWorkerDir(info, cfg) {
 		return
 	}
 	if !filepath.IsAbs(workerDir) {
@@ -547,7 +541,7 @@ var closedWorkerDirDispatch = func(fn func()) { go fn() }
 //
 // It returns at once for a city whose auto-prune is off, a session that
 // records no worker_dir, and one whose agent keeps it
-// (sessionRecordPrunesWorkerDir); any other close goes to
+// (closedSessionPrunesWorkerDir); any other close goes to
 // closedWorkerDirDispatch, counted as store work until it ends, so a city that
 // goes quiescent waits for its reads. One reclaim runs at a time.
 func (cs *controllerState) reclaimClosedSessionWorkerDir(closed sessionpkg.Info) {
@@ -556,7 +550,7 @@ func (cs *controllerState) reclaimClosedSessionWorkerDir(closed sessionpkg.Info)
 		return
 	}
 	workerDir := strings.TrimSpace(sessionpkg.WorkerDirFromInfo(closed))
-	if workerDir == "" || !sessionRecordPrunesWorkerDir(closed, workerDir, cfg, io.Discard) {
+	if workerDir == "" || !closedSessionPrunesWorkerDir(closed, cfg) {
 		return
 	}
 	sessions := cs.Stores().Sessions()
