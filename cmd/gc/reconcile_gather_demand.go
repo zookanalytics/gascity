@@ -119,8 +119,8 @@ func gatherDemand(env demandGatherEnv, reads demandReads) (v demandView, err err
 		for _, probeErr := range errs {
 			fmt.Fprintf(stderr, "gatherDemand: %v (using named demand=false)\n", probeErr) //nolint:errcheck
 		}
-		v.NamedRouted = namedRoutedReadyWork(env.Cfg, targets.defaultNamedScaleTargets, cache)
 	}
+	v.NamedRouted = namedRoutedReadyWork(env.Cfg, targets.namedRouteTargets, cache)
 	v.ProbeStores = demandProbeStores(targets)
 	v.RelocatedClaimRefs = assignedWorkRelocatedClaimRefs(env.CityPath, env.Cfg, env.CityStore)
 	v.WakeClaimRefs = assignedWorkClaimRefs(env.CityPath, env.Cfg, env.CityStore)

@@ -45,8 +45,8 @@ func legacyCollectedDemandView(env demandGatherEnv) demandView {
 	}
 	if len(targets.defaultNamedScaleTargets) > 0 {
 		v.NamedDefault, v.Collected.NamedPartials, _ = defaultNamedSessionDemand(targets.defaultNamedScaleTargets, cfg, env.CityName, demandCache)
-		v.NamedRouted = namedRoutedReadyWork(cfg, targets.defaultNamedScaleTargets, demandCache)
 	}
+	v.NamedRouted = namedRoutedReadyWork(cfg, targets.namedRouteTargets, demandCache)
 	v.ProbeStores = demandProbeStores(targets) // the default probes K1's lane reads (Gate S fix 2)
 	v.RelocatedClaimRefs = assignedWorkRelocatedClaimRefs(env.CityPath, cfg, env.CityStore)
 	v.WakeClaimRefs = assignedWorkClaimRefs(env.CityPath, cfg, env.CityStore)
@@ -338,22 +338,32 @@ func TestGatherDemandSurvivesCollectorPanic(t *testing.T) {
 
 // An always-mode named session's routed work is no pool demand
 // (buildDemandTargets), and the gather keeps it for the session's seat on
-// the work ladder.
+// the work ladder whatever its agent's pool sizing says: a custom
+// scale_check, with its pool warm or cold, or no generic sessions at all.
 func TestGatherDemandKeepsAnAlwaysNamedSessionsRoutedWork(t *testing.T) {
-	cfg := &config.City{
-		Workspace:     config.Workspace{Name: "test-city"},
-		Agents:        []config.Agent{{Name: "lead"}},
-		NamedSessions: []config.NamedSession{{Template: "lead", Mode: "always"}},
-	}
-	city := beads.NewMemStoreFrom(0, []beads.Bead{workBead("gc-r1", "lead", "", "open", 2)}, nil)
-	v, err := gatherDemand(demandGatherEnv{CityName: "test-city", CityPath: t.TempDir(), Cfg: cfg, CityStore: city}, legacyDemandReads{})
-	if err != nil {
-		t.Fatalf("gatherDemand: %v", err)
-	}
-	if len(v.NamedRouted) != 1 || v.NamedRouted[0].Bead.ID != "gc-r1" || v.NamedRouted[0].Template != "lead" {
-		t.Fatalf("NamedRouted = %+v, want gc-r1 for lead", v.NamedRouted)
-	}
-	if n := v.Collected.DefaultCounts["lead"]; n != 0 {
-		t.Fatalf("pool demand for lead = %d, want none", n)
+	for name, agent := range map[string]config.Agent{
+		"default probe":                 {Name: "lead"},
+		"custom scale_check, warm pool": {Name: "lead", ScaleCheck: "echo 0", MinActiveSessions: intPtr(1)},
+		"custom scale_check, cold pool": {Name: "lead", ScaleCheck: "echo 0"},
+		"no generic sessions":           {Name: "lead", MaxActiveSessions: intPtr(0)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.City{
+				Workspace:     config.Workspace{Name: "test-city"},
+				Agents:        []config.Agent{agent},
+				NamedSessions: []config.NamedSession{{Template: "lead", Mode: "always"}},
+			}
+			city := beads.NewMemStoreFrom(0, []beads.Bead{workBead("gc-r1", "lead", "", "open", 2)}, nil)
+			v, err := gatherDemand(demandGatherEnv{CityName: "test-city", CityPath: t.TempDir(), Cfg: cfg, CityStore: city}, legacyDemandReads{})
+			if err != nil {
+				t.Fatalf("gatherDemand: %v", err)
+			}
+			if len(v.NamedRouted) != 1 || v.NamedRouted[0].Bead.ID != "gc-r1" || v.NamedRouted[0].Template != "lead" {
+				t.Fatalf("NamedRouted = %+v, want gc-r1 for lead", v.NamedRouted)
+			}
+			if n := v.Collected.DefaultCounts["lead"]; n != 0 {
+				t.Fatalf("pool demand for lead = %d, want none", n)
+			}
+		})
 	}
 }

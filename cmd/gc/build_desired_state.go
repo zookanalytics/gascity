@@ -1181,6 +1181,11 @@ type demandTargets struct {
 	pendingPools             []poolEvalWork
 	defaultScaleTargets      []defaultScaleCheckTarget
 	defaultNamedScaleTargets []defaultScaleCheckTarget
+	// namedRouteTargets is, for each configured named session's backing
+	// agent, the stores its template's routed work is read from
+	// (buildDemandTargets' namedRoutes), whatever the agent's pool sizing
+	// says: the work ladder's route-form input (namedRoutedReadyWork).
+	namedRouteTargets []defaultScaleCheckTarget
 	// coldWakeTemplates marks pool templates that received a cold-pool wake
 	// probe (FR-S0.1). Their default-probe demand is clamped to 1 in the merge
 	// so the probe wakes a cold pool from zero without overriding the pool's
@@ -1259,6 +1264,7 @@ func buildDemandTargets(
 	var pendingPools []poolEvalWork
 	var defaultScaleTargets []defaultScaleCheckTarget
 	var defaultNamedScaleTargets []defaultScaleCheckTarget
+	var namedRouteTargets []defaultScaleCheckTarget
 	coldWakeTemplates := map[string]bool{}
 	namedOnDemandTemplates := map[string]bool{}
 	nameOnlyTemplates := map[string]bool{}
@@ -1333,6 +1339,27 @@ func buildDemandTargets(
 	// build from the residency plan rather than guessed from config. Non-nil
 	// only on a city converged onto a class binding; see its doc comment.
 	controlBinding := convergedRoutedWorkBinding(cityPath, cfg, store, rigStores, suspendedRigPaths)
+	// namedRoutes is the stores the pool demand reads a named-backing
+	// template's routed work from, as the !hasCustomScaleCheck branch below
+	// names them: its own scope's ledger, and beside a rig's ledger the city
+	// legs. The work ladder reads the named session's routed work there
+	// (namedRoutedReadyWork) whatever the agent's pool sizing says: a custom
+	// scale_check or max_active_sessions = 0 sizes the pool and leaves what
+	// the named session's own hook serves unchanged. None while the agent's
+	// rig is suspended.
+	namedRoutes := func(agent *config.Agent) []defaultScaleCheckTarget {
+		rigName := configuredRigName(cityPath, agent, cfg.Rigs)
+		if rigName != "" && suspendedRigPaths[filepath.Clean(rigRootForName(rigName, cfg.Rigs))] {
+			return nil
+		}
+		dispatcher := agent.Name == config.ControlDispatcherAgentName
+		own := ownScaleCheckTarget(cityPath, cfg, agent, store, rigStores, controlBinding, dispatcher)
+		out := ownTargets(own, dispatcher)
+		if !dispatcher && own.storeKey != "city" && own.store != nil && own.err == nil && !beads.SameStore(own.store, store) {
+			out = append(out, cityTargets(own.template)...)
+		}
+		return out
+	}
 
 	for i := range cfg.Agents {
 		if cfg.Agents[i].Suspended {
@@ -1346,6 +1373,9 @@ func buildDemandTargets(
 			}
 		}
 		backsNamedSession := namedSessionMode != ""
+		if backsNamedSession && store != nil {
+			namedRouteTargets = append(namedRouteTargets, namedRoutes(&cfg.Agents[i])...)
+		}
 
 		// Controller-owned: config.QueryTopology{Beads: ...} and NOT
 		// cityQueryTopology. Resolving the federation fact means asking the
@@ -1572,6 +1602,7 @@ func buildDemandTargets(
 		pendingPools:             pendingPools,
 		defaultScaleTargets:      defaultScaleTargets,
 		defaultNamedScaleTargets: defaultNamedScaleTargets,
+		namedRouteTargets:        namedRouteTargets,
 		coldWakeTemplates:        coldWakeTemplates,
 		namedOnDemandTemplates:   namedOnDemandTemplates,
 		nameOnlyTemplates:        nameOnlyTemplates,
@@ -2937,15 +2968,16 @@ type namedRoutedWork struct {
 }
 
 // namedRoutedReadyWork is the ready, unassigned work routed to the templates
-// of targets, the named-session targets defaultNamedSessionDemand probes: the
-// work ladder's route form for a named seat (work_ladder_named.go). Its rows
-// are the controller-demand ready reads that probe already makes through
-// cache, which memoizes them, matched by the pool demand's serving predicate
-// (demandServableForTemplates), so each is a row the named session's own hook
-// would serve it. An always-mode named session's template is kept out of the
-// pool demand (buildDemandTargets), so this is the only place its routed work
-// is read. A read that fails contributes no rows, and a row two targets read
-// is kept once, from the first.
+// of targets, the stores configured named sessions' routed work is read from
+// (demandTargets.namedRouteTargets): the work ladder's route form for a named
+// seat (work_ladder_named.go). Its rows are controller-demand ready reads
+// through cache, which memoizes each store's read for the pass, matched by
+// the pool demand's serving predicate (demandServableForTemplates), so each
+// is a row the named session's own hook would serve it. An always-mode named
+// session's template is kept out of the pool demand (buildDemandTargets), so
+// this is the only place its routed work is read. A read that fails
+// contributes no rows, and a row two targets read is kept once, from the
+// first.
 func namedRoutedReadyWork(cfg *config.City, targets []defaultScaleCheckTarget, cache *readyDemandCache) []namedRoutedWork {
 	var out []namedRoutedWork
 	seen := make(map[string]struct{})
