@@ -2077,6 +2077,51 @@ func TestPrepareStartCandidate_RecordsTheTaskWorkDirItLaunchesIn(t *testing.T) {
 	}
 }
 
+// TestPrepareStartCandidate_RendersTheNudgeForTheLaunchDir pins that a nudge
+// naming {{.WorkDir}} names the directory the session launches in: a start in
+// the session's own work dir types it as the template resolved it, and a start
+// moved into a task work_dir renders it again for that directory, on a fresh
+// start and on a resume alike.
+func TestPrepareStartCandidate_RendersTheNudgeForTheLaunchDir(t *testing.T) {
+	prevProbe := staleResumeKeyProbe
+	staleResumeKeyProbe = func([]string, string, string, string) (present, probeable bool) { return true, true }
+	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
+
+	f := newForeignWorktreeFixture(t)
+	taskDir := filepath.Join(f.ownHome, "worktrees", "fe-own")
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prepare := func() *preparedStart {
+		t.Helper()
+		candidate := f.candidate(t)
+		// The nudge as resolveTemplate keeps it for the configured work dir.
+		candidate.tp.Hints.Nudge = "Work in " + f.ownHome + "."
+		candidate.tp.NudgeTemplate = "Work in {{.WorkDir}}."
+		candidate.tp.NudgeContext = SessionSetupContext{WorkDir: f.ownHome}
+		prepared, err := prepareStartCandidateForCity(candidate, "", "", foreignWorktreeCity(), nil, f.store, &clock.Fake{Time: time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)}, io.Discard, nil, dispatchOptionSources{})
+		if err != nil {
+			t.Fatalf("prepareStartCandidateForCity: %v", err)
+		}
+		return prepared
+	}
+
+	if prepared := prepare(); prepared.cfg.WorkDir != f.ownHome || prepared.cfg.Nudge != "Work in "+f.ownHome+"." {
+		t.Fatalf("a start in its own work dir: WorkDir %q, nudge %q; want %q and the nudge as resolved", prepared.cfg.WorkDir, prepared.cfg.Nudge, f.ownHome)
+	}
+	f.createInProgressBead(t, f.session.ID, map[string]string{beadmeta.LegacyWorkDirMetadataKey: taskDir})
+	want := "Work in " + taskDir + "."
+	if prepared := prepare(); prepared.cfg.WorkDir != taskDir || prepared.cfg.Nudge != want {
+		t.Fatalf("a fresh start in a task work_dir: WorkDir %q, nudge %q; want %q and %q", prepared.cfg.WorkDir, prepared.cfg.Nudge, taskDir, want)
+	}
+	if err := f.store.SetMetadataBatch(f.session.ID, map[string]string{"started_config_hash": "already-started", "session_key": "k1"}); err != nil {
+		t.Fatal(err)
+	}
+	if prepared := prepare(); prepared.cfg.WorkDir != taskDir || prepared.cfg.Nudge != want {
+		t.Fatalf("a resume in a task work_dir: WorkDir %q, nudge %q; want %q and %q", prepared.cfg.WorkDir, prepared.cfg.Nudge, taskDir, want)
+	}
+}
+
 // TestRecoverRunningPendingCreate_KeepsTheLaunchRecordOfTheLiveRuntime covers
 // the heal of a start whose runtime came up in a handed-off worktree while its
 // commit left the claim set. A replacement builder, whose own work dir

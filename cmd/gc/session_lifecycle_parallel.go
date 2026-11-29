@@ -1387,6 +1387,23 @@ func buildPreparedStartWithTranscript(
 	// those already-rendered strings so scaffold staging lands next to the
 	// session it actually launches into, not the directory templating assumed.
 	agentCfg.PreStart = retargetPreStartWorkDir(agentCfg.PreStart, preOverrideWorkDir, agentCfg.WorkDir)
+	// The nudge was rendered for the pre-override directory too. A nudge that
+	// names {{.WorkDir}} renders again for the directory the session launches
+	// in, and the startup prompt is planned again with it; the resume plan
+	// below reads it from tp.
+	nudge, err := tp.nudgeIn(agentCfg.WorkDir)
+	if err != nil {
+		return nil, candidate.info, fmt.Errorf("agent %q: expand nudge %q: %w", tp.DisplayName(), tp.NudgeTemplate, err)
+	}
+	if nudge != tp.Hints.Nudge {
+		tp.Hints.Nudge = nudge
+		plan, planErr := planStartupPrompt(launchStartupPromptSource(tp, candidate.info), startupPromptFreshLaunch)
+		if planErr != nil {
+			return nil, candidate.info, planErr
+		}
+		plan.applyTo(&agentCfg)
+		delivery = plan.Delivery
+	}
 	// Pre-flight stale-resume guard: if the bead carries a session_key whose
 	// keyed transcript is no longer on disk (provider session retention
 	// disabled, manual cleanup, worktree rebuild), a resume would hard-fail

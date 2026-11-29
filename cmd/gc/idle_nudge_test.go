@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
@@ -159,6 +160,24 @@ func TestClaimNudgeRendersForTheSession(t *testing.T) {
 	}
 	if got := stalledPoolClaimNudgeFor(t.TempDir(), cfg, session); got != defaultPoolClaimNudge {
 		t.Fatalf("stalled claim nudge for a broken nudge = %q, want the default %q", got, defaultPoolClaimNudge)
+	}
+}
+
+// TestClaimNudgeNamesTheLaunchWorkDir pins that a recovery's nudge names the
+// directory the session's running launch was started in: the task work_dir
+// the start recorded, else the session's own work dir.
+func TestClaimNudgeNamesTheLaunchWorkDir(t *testing.T) {
+	cfg := idleClaimTestCfg()
+	cfg.Agents[0].Nudge = "Work in {{.WorkDir}}."
+	row := idleClaimPoolSession()
+	row.Metadata["work_dir"] = "/wt/agent"
+	backstop := poolClaimBackstop{cfg: cfg, cityPath: t.TempDir()}
+	if got, want := backstop.content(row), "Work in /wt/agent."; got != want {
+		t.Fatalf("claim nudge of a launch in its own work dir = %q, want %q", got, want)
+	}
+	row.Metadata[sessionpkg.LaunchTaskWorkDirMetadataKey] = "/wt/task"
+	if got, want := backstop.content(row), "Work in /wt/task."; got != want {
+		t.Fatalf("claim nudge of a launch in a task work_dir = %q, want %q", got, want)
 	}
 }
 

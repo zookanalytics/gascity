@@ -270,6 +270,43 @@ func TestResolveTemplateRefusesANudgeThatFailsToRender(t *testing.T) {
 	}
 }
 
+// TestTemplateParamsNudgeInRendersForTheLaunchDir pins that a resolved
+// template keeps what a launch in another directory needs to render its nudge
+// there: a nudge naming {{.WorkDir}} names the launch's directory, with the
+// session's other values as the resolve rendered them, and a nudge with no
+// template action, or a launch in the resolved directory, types Hints.Nudge.
+func TestTemplateParamsNudgeInRendersForTheLaunchDir(t *testing.T) {
+	taskDir := filepath.Join(t.TempDir(), "worktrees", "task-1")
+	for _, nudge := range []string{"Work in {{.WorkDir}} as {{.Session}}.", "Run your hook."} {
+		params := &agentBuildParams{
+			cityName:   "nudge-city",
+			cityPath:   t.TempDir(),
+			workspace:  &config.Workspace{Provider: "copilot"},
+			providers:  builtinProviderAliasesForTest("copilot"),
+			lookPath:   func(name string) (string, error) { return filepath.Join("/usr/bin", name), nil },
+			fs:         fsys.OSFS{},
+			beaconTime: time.Unix(0, 0),
+			beadNames:  make(map[string]string),
+			stderr:     io.Discard,
+		}
+		agentCfg := &config.Agent{Name: "worker", Provider: "copilot", Nudge: nudge}
+		tp, err := resolveTemplate(params, agentCfg, agentCfg.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate(%q): %v", nudge, err)
+		}
+		if got, err := tp.nudgeIn(tp.WorkDir); err != nil || got != tp.Hints.Nudge {
+			t.Fatalf("nudgeIn(the resolved dir) for %q = %q (err %v), want Hints.Nudge %q", nudge, got, err, tp.Hints.Nudge)
+		}
+		want := tp.Hints.Nudge
+		if strings.Contains(nudge, "{{") {
+			want = fmt.Sprintf("Work in %s as %s.", taskDir, tp.Env["GC_SESSION_NAME"])
+		}
+		if got, err := tp.nudgeIn(taskDir); err != nil || got != want {
+			t.Fatalf("nudgeIn(a task dir) for %q = %q (err %v), want %q", nudge, got, err, want)
+		}
+	}
+}
+
 func TestTemplateParamsToConfigInjectsGCAliasFromAlias(t *testing.T) {
 	tp := TemplateParams{
 		Command:                  "codex",

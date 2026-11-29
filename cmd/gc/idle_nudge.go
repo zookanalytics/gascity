@@ -989,13 +989,14 @@ func configuredClaimNudgeFor(cityPath string, cfg *config.City, session beads.Be
 
 // claimNudgeContext is the context the nudge of session's agent renders with:
 // the values resolveTemplate gives the session's launch, read from the
-// session's own record.
+// session's own record, with the directory its running launch was started in
+// (recordedLaunchWorkDir) as its {{.WorkDir}}.
 func claimNudgeContext(cityPath string, cfg *config.City, agent *config.Agent, session beads.Bead) SessionSetupContext {
 	qualifiedName := firstNonEmptyGCString(sessionBeadAgentName(session), agent.QualifiedName())
 	ctx := sessionSetupContextForAgent(cityPath, loadedCityName(cfg, cityPath), qualifiedName, agent, cfg.Rigs)
 	ctx.Session = strings.TrimSpace(session.Metadata["session_name"])
 	ctx.SessionID = session.ID
-	ctx.WorkDir = strings.TrimSpace(session.Metadata["work_dir"])
+	ctx.WorkDir = recordedLaunchWorkDir(sessionInfoFromBead(session), cityPath, "").dir
 	ctx.ConfigDir = resolveConfigDir(cityPath, agent.SourceDir)
 	return ctx
 }
