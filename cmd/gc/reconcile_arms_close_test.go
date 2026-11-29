@@ -888,11 +888,7 @@ func TestCloseEffectEdges(t *testing.T) {
 			t.Fatalf("claim assignee %q stamp %v, want kept and stamped", got.Assignee, got.Metadata)
 		}
 	})
-	t.Run("past its deadline a cascade neither prunes nor clears the current claim (D9, D10)", func(t *testing.T) {
-		pruned := 0
-		orig := pruneWorktree
-		pruneWorktree = func(session.Info, string, *config.City, worktreeLivenessInputs, io.Writer) { pruned++ }
-		t.Cleanup(func() { pruneWorktree = orig })
+	t.Run("past its deadline a cascade does not clear the current claim (D10)", func(t *testing.T) {
 		for _, past := range []bool{false, true} {
 			c := newCloseCase(t, livenessGone, desireSleep, "state", "asleep", "sleep_reason", "idle", "slept_at", gatherNow.Add(-time.Hour).Format(time.RFC3339),
 				"work_dir", "/city/.gc/worktrees/repo/worker-1", beadmeta.CurrentClaimBeadIDMetadataKey, "gw-x")
@@ -909,60 +905,9 @@ func TestCloseEffectEdges(t *testing.T) {
 			ctx, cancel := context.WithDeadline(context.Background(), at)
 			rel.cascade(ctx, it)
 			cancel()
-			cleared := c.row(t).Metadata[beadmeta.CurrentClaimBeadIDMetadataKey] == ""
-			if want := map[bool]int{false: 1, true: 1}[past]; pruned != want || cleared == past {
-				t.Fatalf("past %v: pruned %d (want %d), current claim cleared %v", past, pruned, want, cleared)
+			if cleared := c.row(t).Metadata[beadmeta.CurrentClaimBeadIDMetadataKey] == ""; cleared == past {
+				t.Fatalf("past %v: current claim cleared %v", past, cleared)
 			}
-		}
-	})
-	t.Run("the prune spares a work dir a successor shares", func(t *testing.T) {
-		dir := "/city/.gc/worktrees/repo/worker-1"
-		for _, key := range []string{"work_dir", "worker_dir", beadmeta.WorkDirMetadataKey} {
-			c := newCloseCase(t, livenessGone, desireSleep, "state", "asleep", "sleep_reason", "idle", "slept_at", gatherNow.Add(-time.Hour).Format(time.RFC3339), "work_dir", dir)
-			rel := newCloseReleases(c.w, nil, io.Discard)
-			if rel.workDirInUse(c.store, c.row(t)) {
-				t.Fatalf("%s: in use with no successor", key)
-			}
-			if _, err := c.store.Create(sessionRow("succ", "template", "worker", "session_name", "s-succ", "pool_managed", "true", "pool_slot", "1", "state", "awake", key, dir+"/")); err != nil { // the same dir, uncleaned
-				t.Fatal(err)
-			}
-			if !rel.workDirInUse(c.store, c.row(t)) {
-				t.Fatalf("a successor recording the dir as %s reads not in use: the prune would remove its worktree", key)
-			}
-		}
-	})
-	t.Run("the prune spares a work dir a successor that lost its session label shares", func(t *testing.T) {
-		origScan := collectLiveWorktreeStateFn
-		collectLiveWorktreeStateFn = func() liveWorktreeState { return liveWorktreeState{scanned: true} }
-		t.Cleanup(func() { collectLiveWorktreeStateFn = origScan })
-		dir := "/city/.gc/worktrees/repo/worker-1"
-		c := newCloseCase(t, livenessGone, desireSleep, "state", "asleep", "sleep_reason", "idle", "slept_at", gatherNow.Add(-time.Hour).Format(time.RFC3339), "work_dir", dir)
-		rel := newCloseReleases(c.w, nil, io.Discard)
-		succ := sessionRow("succ", "template", "worker", "session_name", "s-succ", "state", "suspended", "work_dir", dir)
-		succ.Labels = nil
-		if _, err := c.store.Create(succ); err != nil {
-			t.Fatal(err)
-		}
-		if !rel.workDirInUse(c.store, c.row(t)) {
-			t.Fatal("a successor that lost its session label reads not in use: the prune would remove its worktree")
-		}
-		in := storePruneLiveness(&config.City{}, c.store, c.k.ID)
-		if !slices.ContainsFunc(in.sessionDirs, func(d sessionWorkDir) bool { return d.dir == dir }) {
-			t.Fatalf("the prune's liveness inputs %+v omit the dir a successor that lost its session label records", in.sessionDirs)
-		}
-	})
-	t.Run("the prune keeps the work dir when the open rows cannot be listed", func(t *testing.T) {
-		origScan := collectLiveWorktreeStateFn
-		collectLiveWorktreeStateFn = func() liveWorktreeState { return liveWorktreeState{scanned: true} }
-		t.Cleanup(func() { collectLiveWorktreeStateFn = origScan })
-		c := newCloseCase(t, livenessGone, desireSleep, "state", "asleep", "sleep_reason", "idle", "slept_at", gatherNow.Add(-time.Hour).Format(time.RFC3339), "work_dir", "/city/.gc/worktrees/repo/worker-1")
-		rel := newCloseReleases(c.w, nil, io.Discard)
-		dark := failingListStore{c.store}
-		if !rel.workDirInUse(dark, c.row(t)) {
-			t.Fatal("an unreadable open-row list reads not in use: the prune would remove a worktree an open row may record")
-		}
-		if in := storePruneLiveness(&config.City{}, dark, c.k.ID); in.live.scanned {
-			t.Fatalf("the prune's liveness inputs %+v read scanned over an unreadable open-row list: the prune would go on without the open rows", in)
 		}
 	})
 	t.Run("a killed seat's workflow root takes the seat's route (N08)", func(t *testing.T) {

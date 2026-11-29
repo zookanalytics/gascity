@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
@@ -354,4 +355,48 @@ func TestSessionCloseKeepsAWorkerDirThatHoldsWork(t *testing.T) {
 	assertFolder(t, change, true, "")
 	runGit(t, saved, "cat-file", "-e", savedCommit+"^{commit}")
 	runGit(t, scratch, "cat-file", "-e", scratchCommit+"^{commit}")
+}
+
+// TestSessionCloseKeepsAFolderTheNextSessionRecordsUnderAnyKey pins that the
+// step reads every key an open row records its folder under, as a pool slot's
+// next session does when it starts in its predecessor's folder: worker_dir,
+// gc.work_dir and the legacy work_dir, with a trailing slash or relative to
+// the city.
+func TestSessionCloseKeepsAFolderTheNextSessionRecordsUnderAnyKey(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		key      string
+		slash    bool
+		relative bool
+	}{
+		{name: "worker_dir", key: beadmeta.WorkerDirMetadataKey},
+		{name: "gc.work_dir", key: beadmeta.WorkDirMetadataKey},
+		{name: "work_dir with a trailing slash", key: beadmeta.LegacyWorkDirMetadataKey, slash: true},
+		{name: "work_dir relative to the city", key: beadmeta.LegacyWorkDirMetadataKey, relative: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newClosedWorkerDirCity(t)
+			b, dir := c.open(poolSession)
+			recorded := dir
+			if tc.slash {
+				recorded += "/"
+			}
+			if tc.relative {
+				rel, err := filepath.Rel(c.cityDir, dir)
+				if err != nil {
+					t.Fatalf("Rel: %v", err)
+				}
+				recorded = rel
+			}
+			next := maps.Clone(poolSession)
+			next[tc.key] = recorded
+			c.sessionIn(c.feed.cache, "helper-2", "", next)
+			c.feed.deliver()
+			if err := c.feed.cache.Close(b.ID); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			c.feed.deliver()
+			assertFolder(t, dir, true, "")
+		})
+	}
 }

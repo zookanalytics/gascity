@@ -984,44 +984,6 @@ func assertFolder(t *testing.T, dir string, stays bool, stderr string) {
 	}
 }
 
-// TestPruneClosedRowWorkerDirKeepsAFolderAnotherOpenSessionRecords runs the
-// legacy reconciler's prune of a row it closed (a failed create, a dead
-// named-session phantom, an orphan) with the liveness its pass gathers from
-// the snapshot taken before the close: a folder another open session records
-// stays, and the same folder with the closing session alone in the snapshot
-// goes.
-func TestPruneClosedRowWorkerDirKeepsAFolderAnotherOpenSessionRecords(t *testing.T) {
-	asks := map[string]string{sessionpkg.PruneWorkerDirMetadataKey: "true"}
-	for _, tc := range []struct {
-		name   string
-		shared bool
-	}{
-		{"another open session records the folder", true},
-		{"the closing session alone records it", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := newCLIPruneCity(t)
-			dir := c.worktree(filepath.Join(c.helperWT, "shared"))
-			closing := c.session("helper-old", dir, asks)
-			open := []sessionpkg.Info{sessionInfoFromBead(closing)}
-			if tc.shared {
-				open = append(open, sessionInfoFromBead(c.session("helper-new", dir, nil)))
-			}
-			pass := worktreeLivenessInputs{live: liveWorktreeState{scanned: true}, sessionDirs: openSessionWorkDirs(open)}
-			if err := c.store.Close(closing.ID); err != nil {
-				t.Fatalf("Close(%s): %v", closing.ID, err)
-			}
-			cfg, err := loadCityConfig(c.cityDir)
-			if err != nil {
-				t.Fatalf("loadCityConfig: %v", err)
-			}
-			var stderr bytes.Buffer
-			pruneClosedRowWorkerDir(sessionFrontDoor(c.store), closing.ID, c.cityDir, cfg, func() worktreeLivenessInputs { return pass }, &stderr)
-			assertFolder(t, dir, tc.shared, stderr.String())
-		})
-	}
-}
-
 // TestReclaimClosedWorkerDirKeepsAnotherRepositorysDirtyWorktree runs
 // the prune over a real clean and pushed worktree of the rig whose ignored
 // worktrees/ folder holds a worktree of another repository, which the rig's
@@ -1182,4 +1144,29 @@ func helperPrunes(t *testing.T, cfg *config.City) {
 		}
 	}
 	t.Fatal("the city has no helper agent")
+}
+
+// TestReclaimClosedWorkerDirKeepsTheFolderWhenTheOpenRowsDoNotRead pins that
+// the session-close step fails closed when it cannot list the open sessions:
+// it cannot tell whether another session records the folder, so the folder
+// stays.
+func TestReclaimClosedWorkerDirKeepsTheFolderWhenTheOpenRowsDoNotRead(t *testing.T) {
+	c := newCLIPruneCity(t)
+	dir := c.worktree(filepath.Join(c.helperWT, "unlisted"))
+	row := c.session("helper-unlisted", dir, nil)
+	if err := c.store.Close(row.ID); err != nil {
+		t.Fatalf("Close(%s): %v", row.ID, err)
+	}
+	cfg, err := loadCityConfig(c.cityDir)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	helperPrunes(t, cfg)
+
+	var stderr bytes.Buffer
+	reclaimClosedWorkerDir(sessionFrontDoor(failingListStore{c.store}), row.ID, c.cityDir, cfg, &stderr)
+	assertFolder(t, dir, true, stderr.String())
+	if !strings.Contains(stderr.String(), "listing open sessions") {
+		t.Fatalf("stderr = %q, want it to say the open sessions did not list", stderr.String())
+	}
 }

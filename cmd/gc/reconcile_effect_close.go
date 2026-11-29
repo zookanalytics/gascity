@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -438,13 +437,12 @@ func closeWorthRunning(a aroundCaps) bool {
 // work legs and leg stores, which only the close holds (capRelease), for its
 // Call's release before the close and its around's cascade after it.
 type closeReleases struct {
-	legs     WorkLegs
-	stores   map[string]beads.Store // by census leg
-	cityPath string
-	cfg      *config.City
-	now      time.Time
-	alerts   *strandedClaimAlerts
-	stderr   io.Writer
+	legs   WorkLegs
+	stores map[string]beads.Store // by census leg
+	cfg    *config.City
+	now    time.Time
+	alerts *strandedClaimAlerts
+	stderr io.Writer
 }
 
 // release is a work branch's release over the seat's legs, read live.
@@ -470,9 +468,10 @@ func (c *closeReleases) release(r closeRelease) (closeReleased, error) {
 // closeFailedCreateBead) for it's closed row: cancel its waits and close its
 // external-message bindings; then, except for a failed create, release its
 // work (every identity the closed row carries, but the kept assignees)
-// through ReleaseClaims, alerting on what no lane serves; then, for a pool
-// slot, prune its worker worktree when safe. Each step is best-effort, as
-// legacy's: errors go to stderr, and the orphan release is the fallback.
+// through ReleaseClaims, alerting on what no lane serves. Each step is
+// best-effort, as legacy's: errors go to stderr, and the orphan release is
+// the fallback. The closed row's worker_dir is the controller's session-close
+// step's (reclaimClosedSessionWorkerDir).
 func (c *closeReleases) cascade(ctx context.Context, it intent) {
 	store := c.stores[it.Key.Leg]
 	if store == nil {
@@ -505,71 +504,11 @@ func (c *closeReleases) cascade(ctx context.Context, it intent) {
 		logRelease(c.stderr, "closing", b.ID, out, err)
 		strand(c.alerts, releaseSeatOfBead(b), strings.TrimSpace(b.Metadata["state"]), out, c.now, c.stderr)
 	}
-	if it.Closing.Kind == closePoolSlot && c.cfg != nil && ctx.Err() == nil && !c.workDirInUse(store, b) {
-		pruneWorktree(sessionInfoFromBead(b), c.cityPath, c.cfg, c.pruneLiveness(store, b), c.stderr)
-	}
-}
-
-// pruneWorktree is pruneAgentHomeWorktreeIfSafeInfo; a test observes it.
-var pruneWorktree = pruneAgentHomeWorktreeIfSafeInfo
-
-// pruneLiveness is the liveness snapshot the worker_dir auto-prune consults
-// (gc-9hy4l) for closed, gathered per close rather than per pass because a
-// close is rare (storePruneLiveness).
-func (c *closeReleases) pruneLiveness(store beads.Store, closed beads.Bead) worktreeLivenessInputs {
-	return storePruneLiveness(c.cfg, store, closed.ID)
-}
-
-// storePruneLiveness gathers the worker_dir prune's liveness inputs for the
-// session row closedID from the store alone, for close paths that hold no
-// pass snapshot: the pool-slot close cascade and the legacy drain-ack
-// finalize. The inputs are the process-table walk and the worktree dirs every
-// open session row other than closedID records, a row that lost its session
-// label included (loadOpenSessionInfos, the session store's type-and-label
-// union). An open-row list that cannot be read, or reads only in part, leaves
-// the inputs unscanned, which keeps the worktree, as an indeterminate walk
-// does. With auto-prune off it gathers nothing, since the prune reads nothing.
-func storePruneLiveness(cfg *config.City, store beads.Store, closedID string) worktreeLivenessInputs {
-	if cfg == nil || !cfg.Daemon.AutoPruneWorkerDirEnabled() {
-		return worktreeLivenessInputs{}
-	}
-	open, err := loadOpenSessionInfos(store)
-	if err != nil {
-		return worktreeLivenessInputs{}
-	}
-	open = slices.DeleteFunc(open, func(info session.Info) bool { return info.ID == closedID })
-	return worktreeLivenessInputs{live: collectLiveWorktreeStateFn(), sessionDirs: openSessionWorkDirs(open)}
-}
-
-// workDirInUse reports an open session row other than closed's whose work
-// dir is the prune's target (WorkerDirFromInfo: worker_dir, else work_dir),
-// as any of the keys a row records it under (sessionOwnWorkDirs): a successor
-// seat a floor started in the same slot keeps its worktree. The open rows are
-// loadOpenSessionInfos's, a row that lost its session label included. A list
-// that cannot be read, or reads only in part, counts as in use.
-func (c *closeReleases) workDirInUse(store beads.Store, closed beads.Bead) bool {
-	clean := func(dir string) string {
-		if dir = strings.TrimSpace(dir); dir == "" {
-			return ""
-		}
-		return filepath.Clean(resolveWorkDirAgainstCity(c.cityPath, dir))
-	}
-	dir := clean(session.WorkerDirFromInfo(sessionInfoFromBead(closed)))
-	if dir == "" {
-		return false
-	}
-	open, err := loadOpenSessionInfos(store)
-	if err != nil {
-		return true
-	}
-	return slices.ContainsFunc(open, func(info session.Info) bool {
-		return info.ID != closed.ID && slices.ContainsFunc(sessionOwnWorkDirs(info), func(d string) bool { return clean(d) == dir })
-	})
 }
 
 // newCloseReleases is w's close release handles, alerting through alerts.
 func newCloseReleases(w *World, alerts *strandedClaimAlerts, stderr io.Writer) *closeReleases {
-	c := &closeReleases{legs: w.WorkLegs, stores: w.LegStores, cityPath: w.CityPath, now: w.Now, alerts: alerts, stderr: stderr}
+	c := &closeReleases{legs: w.WorkLegs, stores: w.LegStores, now: w.Now, alerts: alerts, stderr: stderr}
 	if w.Env != nil {
 		c.cfg = w.Env.Cfg
 	}

@@ -510,7 +510,7 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot(t *
 	snapshot := newSessionBeadSnapshotFromInfos([]sessionpkg.Info{info})
 	pruneLiveness := worktreeLivenessInputs{
 		live:        liveWorktreeState{scanned: true},
-		sessionDirs: openSessionWorkDirs(snapshot.OpenInfos()),
+		sessionDirs: openSessionWorkDirs(fx.cityPath, snapshot.OpenInfos()),
 	}
 	// Guard the reproduction: the session's worker_dir really is in the set the
 	// pass would carry, so a passing prune proves the self-filter, not an
@@ -543,7 +543,7 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderAnotherOpenSessionInTheSna
 	snapshot := newSessionBeadSnapshotFromInfos([]sessionpkg.Info{info, successor})
 	pruneLiveness := worktreeLivenessInputs{
 		live:        liveWorktreeState{scanned: true},
-		sessionDirs: openSessionWorkDirs(snapshot.OpenInfos()),
+		sessionDirs: openSessionWorkDirs(fx.cityPath, snapshot.OpenInfos()),
 	}
 
 	var stderr bytes.Buffer

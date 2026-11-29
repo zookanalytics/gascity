@@ -55,19 +55,6 @@ const drainFinalizeMetadataKey = "drain_finalize"
 // seat retired by poolSlotDrainRetireDeadline rather than by its own drain.
 const drainFinalizeDeadline = "deadline"
 
-// poolSlotRetireWorktreePrune is the worktree reclaim this path performs after
-// a retirement, as a swappable seam so the pin can observe it without a real
-// worktree on disk. Production value is the same helper the pool-freeable close
-// uses; the deadline path preempts that close, so without this call every
-// retired seat would leak its worktree.
-var poolSlotRetireWorktreePrune = pruneClosedRowWorkerDir
-
-func swapWorktreePruneForTest(fn func(*sessionpkg.Store, string, string, *config.City, func() worktreeLivenessInputs, io.Writer)) func() {
-	prev := poolSlotRetireWorktreePrune
-	poolSlotRetireWorktreePrune = fn
-	return func() { poolSlotRetireWorktreePrune = prev }
-}
-
 // sessionInUnfinalizedDrain reports whether info is still parked in the drain
 // that began at drainAt — as opposed to a seat that drained once, came back,
 // and is working normally with a stale marker.
@@ -355,7 +342,6 @@ func retirePoolSlotAtDrainDeadline(
 	sp runtime.Provider,
 	store beads.Store,
 	sw *SeatWork,
-	snapshot *sessionBeadSnapshot,
 	info sessionpkg.Info,
 	template string,
 	processNames []string,
@@ -454,18 +440,6 @@ func retirePoolSlotAtDrainDeadline(
 		}
 		return nil, false
 	}
-
-	// Pool worktrees are transient by design; the deadline path preempts the
-	// pool-freeable close, which is the only other site that reclaims them.
-	// The prune reads the closed row again, so the record it holds decides.
-	// The liveness inputs are gathered here rather than once per pass because
-	// a deadline retirement is rare: the process-table walk is only paid when
-	// a seat actually retires, and only when auto-prune is enabled and the row
-	// records a worker_dir. An indeterminate scan makes the prune fail closed
-	// (gc-k6uu6).
-	poolSlotRetireWorktreePrune(sessionFrontDoor(store), info.ID, cityPath, cfg, func() worktreeLivenessInputs {
-		return worktreeLivenessInputs{live: collectLiveWorktreeStateFn(), sessionDirs: openSessionWorkDirs(snapshot.OpenInfos())}
-	}, stderr)
 
 	fmt.Fprintf(stderr, "session reconciler: retired pool slot %s at the drain deadline after %s in an unfinalized drain; its runtime name is free again\n", name, drainAge.Round(time.Second)) //nolint:errcheck
 	if rec != nil {

@@ -87,15 +87,19 @@ type sessionWorkDir struct {
 	dir       string
 }
 
-// openSessionWorkDirs lists the absolute working directories each of infos
-// records (sessionRecordedWorktreeDirs), each with its session's id: the
-// active-session side of the worker_dir prune's liveness inputs.
-func openSessionWorkDirs(infos []sessionpkg.Info) []sessionWorkDir {
+// openSessionWorkDirs lists the working directories each of infos records
+// (sessionRecordedWorktreeDirs), each with its session's id, a relative one
+// resolved against cityPath as a session's start resolves it
+// (resolveWorkDirAgainstCity): the active-session side of the worker_dir
+// prune's liveness inputs. A directory that does not resolve to an absolute
+// path is left out.
+func openSessionWorkDirs(cityPath string, infos []sessionpkg.Info) []sessionWorkDir {
 	var out []sessionWorkDir
 	for _, info := range infos {
 		var seen []string
 		for _, dir := range sessionRecordedWorktreeDirs(info) {
-			if dir = strings.TrimSpace(dir); dir == "" || !filepath.IsAbs(dir) || slices.Contains(seen, dir) {
+			dir = resolveWorkDirAgainstCity(cityPath, strings.TrimSpace(dir))
+			if dir == "" || !filepath.IsAbs(dir) || slices.Contains(seen, dir) {
 				continue
 			}
 			seen = append(seen, dir)
@@ -503,30 +507,6 @@ func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg
 	fmt.Fprintf(stderr, "session reconciler: pruned worker_dir %s (session %s)\n", workerDir, info.SessionNameMetadata) //nolint:errcheck
 }
 
-// pruneClosedRowWorkerDir is the worker_dir prune a legacy pool-slot close
-// runs once it has closed the session row id. It reads the row again, so the removal
-// follows the record the closed row holds, a prune_worker_dir written after
-// the caller's snapshot included, and hands that row to pruneWorktree
-// (pruneAgentHomeWorktreeIfSafeInfo), which decides the removal and every
-// safety gate. liveness is gathered only for a closed row that records a
-// worker_dir, so another close costs no process-table walk. A row that
-// reopened since or cannot be read keeps its worktree, and a city whose
-// auto-prune is off reads nothing.
-func pruneClosedRowWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cfg *config.City, liveness func() worktreeLivenessInputs, stderr io.Writer) {
-	if cfg == nil || !cfg.Daemon.AutoPruneWorkerDirEnabled() {
-		return
-	}
-	info, err := sessions.Get(id)
-	if err != nil {
-		fmt.Fprintf(stderr, "worker_dir prune: reading closed session %s: %v\n", id, err) //nolint:errcheck
-		return
-	}
-	if !info.Closed || sessionpkg.WorkerDirFromInfo(info) == "" {
-		return
-	}
-	pruneWorktree(info, cityPath, cfg, liveness(), stderr)
-}
-
 // worktreeRemovalRoot returns the directory the prune runs
 // `git worktree remove` from for workerDir, the worktree gp probes: its
 // repository's main worktree, which the worktree's own list names first. The
@@ -548,6 +528,9 @@ func worktreeRemovalRoot(gp gitProbe, workerDir string) (string, error) {
 	}
 	return entries[0].Path, nil
 }
+
+// pruneWorktree is pruneAgentHomeWorktreeIfSafeInfo; a test observes it.
+var pruneWorktree = pruneAgentHomeWorktreeIfSafeInfo
 
 // closedWorkerDirDispatch runs the worker_dir reclaim of a session the bead
 // event watcher saw close on a goroutine of its own, so a slow git probe does
@@ -614,7 +597,7 @@ func reclaimClosedWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cfg
 		if slices.ContainsFunc(open, func(o sessionpkg.Info) bool { return o.ID == id }) {
 			return nil, fmt.Errorf("session %s is open again", id)
 		}
-		return openSessionWorkDirs(open), nil
+		return openSessionWorkDirs(cityPath, open), nil
 	}
 	dirs, err := openDirs()
 	if err != nil {
