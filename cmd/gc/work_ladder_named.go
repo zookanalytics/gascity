@@ -42,6 +42,9 @@ type ladderNamedWork struct {
 	// assigned is the summary's assigned work, with the store ref each row
 	// was read under and whether the summary holds it ready.
 	assigned []ladderNamedRow
+	// ready is the ready work assigned to named sessions, read whatever
+	// claims they hold (namedAssignedReadyWork).
+	ready []namedAssignedWork
 	// routed is the ready work routed to named sessions' templates.
 	routed []namedRoutedWork
 }
@@ -59,7 +62,7 @@ type ladderNamedRow struct {
 
 // newLadderNamedWork indexes s's work for the pass's named seats.
 func newLadderNamedWork(s *allocSummary) ladderNamedWork {
-	w := ladderNamedWork{routed: s.NamedRouted}
+	w := ladderNamedWork{ready: s.NamedAssigned, routed: s.NamedRouted}
 	for i, b := range s.AssignedWork {
 		r := ladderNamedRow{bead: b}
 		if i < len(s.AssignedStoreRefs) {
@@ -95,9 +98,17 @@ func (p *ladderPass) namedReady(w ladderNamedWork, row beads.Bead) []ladderTarge
 			recheck: p.readyRecheck(row, b.ID),
 		})
 	}
+	assignedOpen := func(b beads.Bead) bool {
+		return strings.EqualFold(strings.TrimSpace(b.Status), "open") && slices.Contains(ids, strings.TrimSpace(b.Assignee))
+	}
 	for _, r := range w.assigned {
-		if r.ready && strings.EqualFold(strings.TrimSpace(r.bead.Status), "open") && slices.Contains(ids, strings.TrimSpace(r.bead.Assignee)) {
+		if r.ready && assignedOpen(r.bead) {
 			add(r.bead, r.storeRef)
+		}
+	}
+	for _, r := range w.ready {
+		if assignedOpen(r.Bead) {
+			add(r.Bead, r.StoreRef)
 		}
 	}
 	template := normalizedSessionTemplate(row, p.cfg)

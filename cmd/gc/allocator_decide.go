@@ -114,8 +114,11 @@ type demandView struct {
 	// NamedDefault is defaultNamedSessionDemand's demand.
 	NamedDefault map[string]bool
 	// NamedRouted is the ready work routed to the named sessions' templates
-	// (namedRoutedReadyWork): the work ladder's input for named seats.
-	NamedRouted []namedRoutedWork
+	// (namedRoutedReadyWork), and NamedAssigned the ready work assigned to the
+	// open configured named sessions (namedAssignedReadyWork): the work
+	// ladder's input for named seats.
+	NamedRouted   []namedRoutedWork
+	NamedAssigned []namedAssignedWork
 	// RelocatedClaimRefs (assignedWorkRelocatedClaimRefs) and WakeClaimRefs
 	// (assignedWorkClaimRefs) are residency-topology reads, resolved per
 	// environment generation.

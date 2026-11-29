@@ -3007,6 +3007,64 @@ func namedRoutedReadyWork(cfg *config.City, targets []defaultScaleCheckTarget, c
 	return out
 }
 
+// namedAssignedWork is one ready row assigned to an identity of an open
+// configured named session: StoreRef is the census ref of the store it was
+// read from, as the assigned-work collector names that store.
+type namedAssignedWork struct {
+	Bead     beads.Bead
+	StoreRef string
+}
+
+// namedAssignedReadyWork is the ready work assigned to env's open configured
+// named sessions: the work ladder's assigned form for a named seat
+// (work_ladder_named.go). It reads each census store's ready snapshot
+// through cache for each identity of those sessions, as the assigned-work
+// collector's Ready probe reads an assignee's
+// (collectAssignedWorkBeadsWithStores). The collector skips that probe for
+// every identity of a session holding work it captured ready, an
+// in_progress claim among it, because such a session is wake demand
+// already. The ladder cannot skip it: the hook passes over a claim on a
+// hold, one an open blocker holds back, or a graph.v2 workflow root, and
+// serves the ready work beside it. A read that fails contributes no rows.
+func namedAssignedReadyWork(env demandGatherEnv, cache *readyDemandCache) []namedAssignedWork {
+	var ids []string
+	seen := make(map[string]bool)
+	for _, info := range env.Sessions.OpenInfos() {
+		if !isNamedSessionInfo(info) {
+			continue
+		}
+		for _, id := range sessionBeadAssigneeIdentitiesForConfigInfo(info, env.Cfg) {
+			if id = strings.TrimSpace(id); id != "" && !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	stores, err := censusStoreCandidates(env.CityPath, env.Cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, censusRefBare)
+	if err != nil {
+		return nil
+	}
+	reads := cache.demandReads()
+	pass, _ := cache.readTrace()
+	var out []namedAssignedWork
+	for _, source := range stores {
+		label := pass.leg(source.store, source.ref)
+		for _, id := range ids {
+			rows, err := cache.liveReady(source.store, label, beads.ReadyQuery{Assignee: id, Limit: reads.ReadyLimit(env.Cfg)})
+			if err != nil && !beads.IsPartialResult(err) {
+				continue
+			}
+			for _, b := range rows {
+				out = append(out, namedAssignedWork{Bead: b, StoreRef: source.ref})
+			}
+		}
+	}
+	return out
+}
+
 // controllerDemandRouteCandidates keeps controller-side readers compatible
 // with pre-ga-eld2x workflow roots. It matches the shell claim/count shape:
 // canonical gc.routed_to first, then gc.run_target only for workflow roots

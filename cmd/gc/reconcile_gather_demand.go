@@ -121,6 +121,7 @@ func gatherDemand(env demandGatherEnv, reads demandReads) (v demandView, err err
 		}
 	}
 	v.NamedRouted = namedRoutedReadyWork(env.Cfg, targets.namedRouteTargets, cache)
+	v.NamedAssigned = namedAssignedReadyWork(env, cache)
 	v.ProbeStores = demandProbeStores(targets)
 	v.RelocatedClaimRefs = assignedWorkRelocatedClaimRefs(env.CityPath, env.Cfg, env.CityStore)
 	v.WakeClaimRefs = assignedWorkClaimRefs(env.CityPath, env.Cfg, env.CityStore)

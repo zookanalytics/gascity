@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -2584,6 +2585,56 @@ func TestWorkLadderJudgesANamedSeatsClaimOverASplitCitysStores(t *testing.T) {
 			c.run(2*time.Minute, 30*time.Second, nil)
 			if !reflect.DeepEqual(c.nudgedAt, tc.want) {
 				t.Fatalf("nudges at %v, want %v", c.nudgedAt, tc.want)
+			}
+		})
+	}
+}
+
+// A named seat's ready assigned work reaches its ladder from the planner's
+// gather whatever claim the seat holds. The assigned-work collector reads no
+// ready work for a session that holds a claim, and the hook passes over a
+// claim on a hold, one an open blocker holds back, and a graph.v2 workflow
+// root, and serves the ready task beside it. So the seat is nudged about
+// that task.
+func TestWorkLadderGathersANamedSeatsReadyWorkPastItsClaim(t *testing.T) {
+	for name, park := range map[string]func(c *namedLadderCity, claim string){
+		"on a hold": func(c *namedLadderCity, claim string) {
+			if err := c.work.Update(claim, beads.UpdateOpts{Labels: []string{"hold:external"}}); err != nil {
+				c.t.Fatal(err)
+			}
+		},
+		"held back by an open blocker": func(c *namedLadderCity, claim string) { c.blockOn(claim, "blocks", true) },
+		"a graph.v2 workflow root": func(c *namedLadderCity, claim string) {
+			if err := c.work.Update(claim, beads.UpdateOpts{Metadata: map[string]string{
+				beadmeta.KindMetadataKey: beadmeta.KindWorkflow, beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+			}}); err != nil {
+				c.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newNamedLadderCity(t)
+			claim := c.assign("claim", nil)
+			c.take(claim, "lead")
+			park(c, claim)
+			ready := c.assign("ready task", nil)
+			v, err := gatherDemand(demandGatherEnv{
+				CityName: "c", CityPath: c.env.CityPath, Cfg: c.env.Cfg, CityStore: c.work,
+				Sessions: newSessionBeadSnapshot([]beads.Bead{c.row()}),
+			}, legacyDemandReads{})
+			if err != nil {
+				t.Fatalf("gatherDemand: %v", err)
+			}
+			if slices.ContainsFunc(v.AssignedWork, func(b beads.Bead) bool { return b.ID == ready }) {
+				t.Fatalf("fixture: the assigned-work collector read %s past the seat's claim", ready)
+			}
+			c.frozen = newAllocSummary(c.now, &World{Census: &sessionCensus{}, Demand: v}, &allocDecision{})
+			c.run(2*time.Minute, 30*time.Second, nil)
+			if want := []time.Duration{halfPast(1)}; !reflect.DeepEqual(c.nudgedAt, want) {
+				t.Fatalf("nudges at %v, want %v: the hook passes over the claim and serves %s", c.nudgedAt, want, ready)
+			}
+			if e := c.entry(ready); e.Kind != workladder.KindReady {
+				t.Fatalf("entry %+v, want %s for %s", e, workladder.KindReady, ready)
 			}
 		})
 	}
