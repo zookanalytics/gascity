@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
@@ -74,7 +75,7 @@ func TestNudgeStalledPoolClaims_NudgesAfterGrace(t *testing.T) {
 	clk := &clock.Fake{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	var out bytes.Buffer
 
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), liveClaimDrain(store, nil), &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), liveClaimDrain(store, nil), &out)
 	if got := sp.CountCalls("Nudge", "session-a"); got != 0 {
 		t.Fatalf("first tick Nudge calls = %d, want 0 inside grace", got)
 	}
@@ -84,7 +85,7 @@ func TestNudgeStalledPoolClaims_NudgesAfterGrace(t *testing.T) {
 	}
 
 	clk.Advance(idleClaimNudgeGrace + time.Second)
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), liveClaimDrain(store, nil), &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), liveClaimDrain(store, nil), &out)
 	if got := sp.CountCalls("Nudge", "session-a"); got != 1 {
 		t.Fatalf("Nudge calls = %d, want 1 after grace", got)
 	}
@@ -115,8 +116,8 @@ func TestNudgeStalledPoolClaims_UsesClaimFallbackWhenNudgeIsBlank(t *testing.T) 
 			base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			var out bytes.Buffer
 
-			nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, base, liveClaimDrain(store, nil), &out)
-			nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, base.Add(idleClaimNudgeGrace+time.Second), liveClaimDrain(store, nil), &out)
+			nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, base, liveClaimDrain(store, nil), &out)
+			nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, base.Add(idleClaimNudgeGrace+time.Second), liveClaimDrain(store, nil), &out)
 
 			for _, call := range sp.SnapshotCalls() {
 				if call.Method == "Nudge" && call.Name == "session-a" {
@@ -137,6 +138,46 @@ func TestPoolClaimBackstopContent_PreservesExplicitNudge(t *testing.T) {
 
 	if got, want := (poolClaimBackstop{cfg: cfg}).content(idleClaimPoolSession()), "Use the configured wake text exactly."; got != want {
 		t.Fatalf("claim nudge = %q, want normalized configured value %q", got, want)
+	}
+}
+
+// TestClaimNudgeRendersForTheSession pins that a recovery resends the nudge
+// rendered for the session it reaches, as its launch typed it, and that a
+// nudge that cannot render reads as no nudge: each recovery then sends its
+// default or nothing, never the raw template text.
+func TestClaimNudgeRendersForTheSession(t *testing.T) {
+	cfg := idleClaimTestCfg()
+	cfg.Agents[0].Nudge = "{{.Session}} ({{.SessionID}}): run gc hook --claim."
+	session := idleClaimPoolSession()
+
+	if got, want := (poolClaimBackstop{cfg: cfg, cityPath: t.TempDir()}).content(session), "session-a (session-bead-a): run gc hook --claim."; got != want {
+		t.Fatalf("claim nudge = %q, want %q", got, want)
+	}
+
+	cfg.Agents[0].Nudge = "You hold {{.Bead}}."
+	if got, known := configuredClaimNudgeFor(t.TempDir(), cfg, session); got != "" || !known {
+		t.Fatalf("configuredClaimNudgeFor(broken nudge) = %q, %v; want \"\", true", got, known)
+	}
+	if got := stalledPoolClaimNudgeFor(t.TempDir(), cfg, session); got != defaultPoolClaimNudge {
+		t.Fatalf("stalled claim nudge for a broken nudge = %q, want the default %q", got, defaultPoolClaimNudge)
+	}
+}
+
+// TestClaimNudgeNamesTheLaunchWorkDir pins that a recovery's nudge names the
+// directory the session's running launch was started in: the task work_dir
+// the start recorded, else the session's own work dir.
+func TestClaimNudgeNamesTheLaunchWorkDir(t *testing.T) {
+	cfg := idleClaimTestCfg()
+	cfg.Agents[0].Nudge = "Work in {{.WorkDir}}."
+	row := idleClaimPoolSession()
+	row.Metadata["work_dir"] = "/wt/agent"
+	backstop := poolClaimBackstop{cfg: cfg, cityPath: t.TempDir()}
+	if got, want := backstop.content(row), "Work in /wt/agent."; got != want {
+		t.Fatalf("claim nudge of a launch in its own work dir = %q, want %q", got, want)
+	}
+	row.Metadata[sessionpkg.LaunchTaskWorkDirMetadataKey] = "/wt/task"
+	if got, want := backstop.content(row), "Work in /wt/task."; got != want {
+		t.Fatalf("claim nudge of a launch in a task work_dir = %q, want %q", got, want)
 	}
 }
 
@@ -174,7 +215,7 @@ func TestNudgeStalledPoolClaims_MatchesTriggerStoreRefForDuplicateIDs(t *testing
 	clk := &clock.Fake{Time: base.Add(idleClaimNudgeGrace + time.Second)}
 	var out bytes.Buffer
 
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, storeRefs, clk.Now(), liveClaimDrain(store, nil), &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, storeRefs, clk.Now(), liveClaimDrain(store, nil), &out)
 	if got := sp.CountCalls("Nudge", "session-a"); got != 1 {
 		t.Fatalf("Nudge calls = %d, want 1 for the open rig-scoped trigger", got)
 	}
@@ -196,7 +237,7 @@ func TestNudgeStalledPoolClaims_NeverTouchesWorkingSlot(t *testing.T) {
 	clk := &clock.Fake{Time: time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)}
 	var out bytes.Buffer
 
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), poolClaimDrain{}, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), poolClaimDrain{}, &out)
 	if got := sp.CountCalls("Nudge", "session-a"); got != 0 {
 		t.Fatalf("working slot Nudge calls = %d, want 0", got)
 	}
@@ -225,7 +266,7 @@ func TestNudgeStalledPoolClaims_GivesUpAtCap(t *testing.T) {
 	clk := &clock.Fake{Time: base.Add(time.Hour)}
 	var out bytes.Buffer
 
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), poolClaimDrain{}, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), poolClaimDrain{}, &out)
 	if got := sp.CountCalls("Nudge", "session-a"); got != 0 {
 		t.Fatalf("Nudge calls past cap = %d, want 0", got)
 	}
@@ -255,7 +296,7 @@ func TestNudgeStalledPoolClaims_DeliveryFailureConsumesAttempt(t *testing.T) {
 	var out bytes.Buffer
 	live := liveClaimDrain(store, nil)
 
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
 	if sp.nudgeCalls != 1 {
 		t.Fatalf("delivery calls = %d, want 1 failed attempt", sp.nudgeCalls)
 	}
@@ -270,7 +311,7 @@ func TestNudgeStalledPoolClaims_DeliveryFailureConsumesAttempt(t *testing.T) {
 	// The reservation paces the next retry exactly as a delivered nudge would:
 	// nothing more is attempted until the backoff elapses.
 	clk.Advance(idleClaimNudgeBackoff - time.Second)
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
 	if sp.nudgeCalls != 1 {
 		t.Fatalf("inside-backoff delivery calls = %d, want unchanged 1", sp.nudgeCalls)
 	}
@@ -278,7 +319,7 @@ func TestNudgeStalledPoolClaims_DeliveryFailureConsumesAttempt(t *testing.T) {
 	for want := 2; want <= idleClaimNudgeMaxAttempts; want++ {
 		session = mustGetTestBead(t, store, session.ID)
 		clk.Advance(idleClaimNudgeBackoff + time.Second)
-		nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+		nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
 		if sp.nudgeCalls != want {
 			t.Fatalf("attempt %d delivery calls = %d, want %d", want, sp.nudgeCalls, want)
 		}
@@ -288,7 +329,7 @@ func TestNudgeStalledPoolClaims_DeliveryFailureConsumesAttempt(t *testing.T) {
 	// being claimed: the lane stops attempting and leaves the cap in place.
 	session = mustGetTestBead(t, store, session.ID)
 	clk.Advance(time.Hour)
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
 	if sp.nudgeCalls != idleClaimNudgeMaxAttempts {
 		t.Fatalf("past-cap delivery calls = %d, want %d", sp.nudgeCalls, idleClaimNudgeMaxAttempts)
 	}
@@ -308,10 +349,10 @@ func TestNudgeStalledPoolClaims_SkipsNonPool(t *testing.T) {
 	clk := &clock.Fake{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	var out bytes.Buffer
 
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), poolClaimDrain{}, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), poolClaimDrain{}, &out)
 	clk.Advance(time.Hour)
 	session = mustGetTestBead(t, store, session.ID)
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), poolClaimDrain{}, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), poolClaimDrain{}, &out)
 	if got := sp.CountCalls("Nudge", "session-a"); got != 0 {
 		t.Fatalf("non-pool Nudge calls = %d, want 0", got)
 	}
@@ -379,7 +420,7 @@ func TestNudgeStalledPoolClaims_DrainsAWedgedSlotAtCap(t *testing.T) {
 	open := []beads.Bead{{ID: "work-a", Status: "open"}}
 	drains := &drainRecorder{}
 	var out bytes.Buffer
-	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{session}, open, nil, now, liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{session}, open, nil, now, liveClaimDrain(store, drains.request), &out)
 	session = mustGetTestBead(t, store, session.ID)
 	if len(drains.ids) != 1 || drains.ids[0] != session.ID || sp.CountCalls("Nudge", "session-a") != 0 {
 		t.Fatalf("drains %v nudges %d, want one drain and no nudge", drains.ids, sp.CountCalls("Nudge", "session-a"))
@@ -389,13 +430,13 @@ func TestNudgeStalledPoolClaims_DrainsAWedgedSlotAtCap(t *testing.T) {
 		t.Fatalf("metadata %v log %q, want the latch for tok-1, the cap kept, and the drain logged", session.Metadata, out.String())
 	}
 	sp.SetActivity("session-a", now)
-	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{session}, open, nil, now.Add(5*time.Minute), liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{session}, open, nil, now.Add(5*time.Minute), liveClaimDrain(store, drains.request), &out)
 	if len(drains.ids) != 1 {
 		t.Fatalf("drains %v, want the latch to hold", drains.ids)
 	}
 	later := now.Add(executionStalledLatchRetryAfter + time.Second)
 	sp.SetActivity("session-a", later.Add(-time.Hour))
-	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, open, nil, later, liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, open, nil, later, liveClaimDrain(store, drains.request), &out)
 	if len(drains.ids) != 2 {
 		t.Fatalf("drains %v, want a retry past the window", drains.ids)
 	}
@@ -415,7 +456,7 @@ func TestNudgeStalledPoolClaims_WaitsOutTheLastBackoffBeforeDraining(t *testing.
 	sp := quietClaimFake(t, base)
 	run := func(at time.Time) {
 		sp.SetActivity("session-a", at.Add(-time.Hour))
-		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, open, nil, at, liveClaimDrain(store, drains.request), &out)
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, open, nil, at, liveClaimDrain(store, drains.request), &out)
 	}
 	for _, after := range []time.Duration{10 * time.Second, idleClaimNudgeBackoff - time.Second} {
 		run(base.Add(after))
@@ -449,7 +490,7 @@ func TestNudgeStalledPoolClaims_NewIncarnationGetsItsOwnBudget(t *testing.T) {
 	sp := quietClaimFake(t, now)
 	tick := func(at time.Time) {
 		sp.SetActivity("session-a", at.Add(-time.Hour))
-		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, open, nil, at, liveClaimDrain(store, drains.request), &out)
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, open, nil, at, liveClaimDrain(store, drains.request), &out)
 	}
 	tick(now)
 	if got := mustGetTestBead(t, store, s.ID); len(drains.ids) != 0 || got.Metadata[idleClaimNudgeCountKey] != "0" || got.Metadata[idleClaimNudgeStalledTokenKey] != "" {
@@ -482,7 +523,7 @@ func TestNudgeStalledPoolClaims_AssignedTriggerIsClaimed(t *testing.T) {
 		sp := quietClaimFake(t, now)
 		drains := &drainRecorder{}
 		var out bytes.Buffer
-		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, []beads.Bead{pinned}, nil, now, liveClaimDrain(store, drains.request), &out)
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, []beads.Bead{pinned}, nil, now, liveClaimDrain(store, drains.request), &out)
 		if len(drains.ids) != 0 || sp.CountCalls("Nudge", "session-a") != 0 {
 			t.Fatalf("assigned to %q: drains %v nudges %d, want neither", assignee, drains.ids, sp.CountCalls("Nudge", "session-a"))
 		}
@@ -505,7 +546,7 @@ func TestNudgeStalledPoolClaims_ClaimedSinceTheSnapshotIsNotDrained(t *testing.T
 		sp := quietClaimFake(t, now)
 		drains := &drainRecorder{}
 		var out bytes.Buffer
-		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, snapshot, nil, now, liveClaimDrain(store, drains.request), &out)
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, snapshot, nil, now, liveClaimDrain(store, drains.request), &out)
 		if len(drains.ids) != 0 || mustGetTestBead(t, store, s.ID).Metadata[idleClaimNudgeStalledKey] != "" {
 			t.Fatalf("%s: drains %v, want no drain and no latch", name, drains.ids)
 		}
@@ -526,7 +567,7 @@ func TestNudgeStalledPoolClaims_BusySlotIsNotDrained(t *testing.T) {
 		}
 		drains := &drainRecorder{}
 		var out bytes.Buffer
-		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, drains.request), &out)
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, drains.request), &out)
 		if len(drains.ids) != 0 {
 			t.Fatalf("%s: drains %v, want none for a slot not proven quiet", name, drains.ids)
 		}
@@ -542,7 +583,7 @@ func TestNudgeStalledPoolClaims_ClearRemovesTheLatch(t *testing.T) {
 	s.Metadata[idleClaimNudgeStalledTokenKey] = "tok-1"
 	store := beads.NewMemStoreFrom(0, []beads.Bead{s}, nil)
 	var out bytes.Buffer
-	nudgeStalledPoolClaims(runningIdleClaimFake(t, "session-a"), idleClaimTestCfg(), store, []beads.Bead{s}, nil, nil, base.Add(time.Hour), poolClaimDrain{}, &out)
+	nudgeStalledPoolClaims(runningIdleClaimFake(t, "session-a"), idleClaimTestCfg(), "", store, []beads.Bead{s}, nil, nil, base.Add(time.Hour), poolClaimDrain{}, &out)
 	if got := mustGetTestBead(t, store, s.ID); got.Metadata[idleClaimNudgeStalledKey] != "" || got.Metadata[idleClaimNudgeStalledTokenKey] != "" || got.Metadata[idleClaimNudgeTriggerKey] != "" {
 		t.Fatalf("metadata %v, want the marker and the latch cleared", got.Metadata)
 	}
@@ -561,11 +602,11 @@ func TestNudgeStalledPoolClaims_UnresolvedTemplateDrainsAfterGrace(t *testing.T)
 	var out bytes.Buffer
 	at := base.Add(idleClaimNudgeGrace + time.Second)
 	sp := quietClaimFake(t, at)
-	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{session}, open, nil, base, liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{session}, open, nil, base, liveClaimDrain(store, drains.request), &out)
 	if len(drains.ids) != 0 {
 		t.Fatalf("drains %v at first sight, want the grace first", drains.ids)
 	}
-	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, open, nil, at, liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, open, nil, at, liveClaimDrain(store, drains.request), &out)
 	if len(drains.ids) != 1 || sp.CountCalls("Nudge", "session-a") != 0 {
 		t.Fatalf("drains %v nudges %d, want a drain after the grace and no nudge", drains.ids, sp.CountCalls("Nudge", "session-a"))
 	}
@@ -592,8 +633,8 @@ func TestNudgeStalledPoolClaims_RigPoolWithoutNudgeGetsTheDefault(t *testing.T) 
 	}}
 	store := beads.NewMemStoreFrom(0, []beads.Bead{session, step}, nil)
 	var out bytes.Buffer
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, []beads.Bead{step}, []string{"city:c"}, base, liveClaimDrain(store, nil), &out)
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, []beads.Bead{step}, []string{"city:c"}, base.Add(idleClaimNudgeGrace+time.Second), liveClaimDrain(store, nil), &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, []beads.Bead{step}, []string{"city:c"}, base, liveClaimDrain(store, nil), &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, []beads.Bead{step}, []string{"city:c"}, base.Add(idleClaimNudgeGrace+time.Second), liveClaimDrain(store, nil), &out)
 	if got := sp.CountCalls("Nudge", "beads--claude-max-gw-2-pool"); got != 1 {
 		t.Fatalf("nudges = %d (log %q), want the default claim nudge delivered", got, out.String())
 	}
@@ -646,7 +687,7 @@ func runWedgedSlot(t *testing.T, env *reconcilerTestEnv, work beads.Bead, ticks 
 			t.Fatal(err)
 		}
 		w, _ := env.store.Get(work.ID)
-		nudgeStalledPoolClaims(env.sp, env.cfg, beads.SessionStore{Store: env.store}, raw, []beads.Bead{w}, []string{"city"}, env.clk.Now(), liveClaimDrain(env.store, request), &out)
+		nudgeStalledPoolClaims(env.sp, env.cfg, "", beads.SessionStore{Store: env.store}, raw, []beads.Bead{w}, []string{"city"}, env.clk.Now(), liveClaimDrain(env.store, request), &out)
 		raw, _ = loadSessionBeads(env.store)
 		env.reconcile(raw)
 		env.clk.Advance(time.Minute)
@@ -777,7 +818,7 @@ func TestNudgeStalledPoolClaims_AnotherIncarnationsMarkerIsANewAssignment(t *tes
 	sp := quietClaimFake(t, now)
 	drains := &drainRecorder{}
 	var out bytes.Buffer
-	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, drains.request), &out)
 	got := mustGetTestBead(t, store, s.ID)
 	if len(drains.ids) != 0 || got.Metadata[idleClaimNudgeCountKey] != "0" || got.Metadata[idleClaimNudgeTokenKey] != "tok-2" {
 		t.Fatalf("drains %v metadata %v, want a fresh observation for tok-2 and no drain", drains.ids, got.Metadata)
@@ -796,8 +837,8 @@ func TestNudgeStalledPoolClaims_TemplateAssignedTriggerIsUnclaimed(t *testing.T)
 	store := beads.NewMemStoreFrom(0, append([]beads.Bead{s}, work...), nil)
 	sp := runningIdleClaimFake(t, "session-a")
 	var out bytes.Buffer
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{s}, work, nil, base, liveClaimDrain(store, nil), &out)
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, work, nil, base.Add(idleClaimNudgeGrace+time.Second), liveClaimDrain(store, nil), &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{s}, work, nil, base, liveClaimDrain(store, nil), &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, work, nil, base.Add(idleClaimNudgeGrace+time.Second), liveClaimDrain(store, nil), &out)
 	if got := sp.CountCalls("Nudge", "session-a"); got != 1 {
 		t.Fatalf("nudges = %d, want the template-assigned trigger treated as unclaimed", got)
 	}
@@ -859,7 +900,7 @@ func TestNudgeStalledPoolClaims_ClaimedSinceTheSnapshotIsNotNudged(t *testing.T)
 			store := beads.NewMemStoreFrom(0, []beads.Bead{s, live}, nil)
 			sp := quietClaimFake(t, now)
 			var out bytes.Buffer
-			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
+			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
 			if got := sp.CountCalls("Nudge", "session-a"); got != 0 {
 				t.Fatalf("Nudge calls = %d (log %q), want 0 for a trigger the live store shows claimed", got, out.String())
 			}
@@ -888,14 +929,14 @@ func TestNudgeStalledPoolClaims_UnconfirmedTriggerHoldsTheNudge(t *testing.T) {
 			store := beads.NewMemStoreFrom(0, []beads.Bead{s, {ID: "work-a", Status: "open"}}, nil)
 			sp := quietClaimFake(t, now)
 			var out bytes.Buffer
-			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, snapshot, nil, now, drain, &out)
+			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, snapshot, nil, now, drain, &out)
 			if got := sp.CountCalls("Nudge", "session-a"); got != 0 {
 				t.Fatalf("Nudge calls = %d, want the nudge held on unconfirmed evidence", got)
 			}
 			if got := mustGetTestBead(t, store, s.ID).Metadata[idleClaimNudgeCountKey]; got != "0" {
 				t.Fatalf("attempt count = %q, want 0: a hold spends nothing", got)
 			}
-			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
+			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
 			if got := sp.CountCalls("Nudge", "session-a"); got != 1 {
 				t.Fatalf("Nudge calls = %d, want the confirmed-open trigger nudged", got)
 			}
@@ -938,7 +979,7 @@ func TestNudgeStalledPoolClaims_BusySlotIsNotNudged(t *testing.T) {
 				sp = tc.snapshot
 			}
 			var out bytes.Buffer
-			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
+			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
 			if got := fake.CountCalls("Nudge", "session-a"); got != 0 {
 				t.Fatalf("Nudge calls = %d, want none delivered into a busy session", got)
 			}
@@ -950,7 +991,7 @@ func TestNudgeStalledPoolClaims_BusySlotIsNotNudged(t *testing.T) {
 			if tc.snapshot != nil {
 				tc.snapshot.idle, tc.snapshot.err = true, nil
 			}
-			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
+			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
 			if got := fake.CountCalls("Nudge", "session-a"); got != 1 {
 				t.Fatalf("Nudge calls = %d, want the quiet slot nudged", got)
 			}
@@ -999,7 +1040,7 @@ func TestNudgeStalledPoolClaims_BusyAtDeliveryRefundsTheAttempt(t *testing.T) {
 	for tick := 0; tick < ticks; tick++ {
 		at := now.Add(time.Duration(tick) * (idleClaimNudgeBackoff + time.Second))
 		sp.SetActivity("session-a", at.Add(-time.Hour))
-		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, at, liveClaimDrain(store, drains.request), &out)
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, at, liveClaimDrain(store, drains.request), &out)
 	}
 	if sp.deferred != ticks || sp.CountCalls("Nudge", "session-a") != 0 {
 		t.Fatalf("deferred %d delivered %d, want all %d ticks deferred and nothing delivered (log %q)", sp.deferred, sp.CountCalls("Nudge", "session-a"), ticks, out.String())
@@ -1018,7 +1059,7 @@ func TestNudgeStalledPoolClaims_BusyAtDeliveryRefundsTheAttempt(t *testing.T) {
 	sp.busy = false
 	later := now.Add(time.Duration(ticks) * (idleClaimNudgeBackoff + time.Second))
 	sp.SetActivity("session-a", later.Add(-time.Hour))
-	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, later, liveClaimDrain(store, drains.request), &out)
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, later, liveClaimDrain(store, drains.request), &out)
 	if got := mustGetTestBead(t, store, s.ID).Metadata[idleClaimNudgeCountKey]; sp.CountCalls("Nudge", "session-a") != 1 || got != "1" {
 		t.Fatalf("delivered %d count %q, want attempt 1 delivered once the session is quiet", sp.CountCalls("Nudge", "session-a"), got)
 	}
@@ -1081,7 +1122,7 @@ func TestNudgeStalledPoolClaims_HoldsOnlyALiveTurn(t *testing.T) {
 			fake := quietClaimFake(t, now)
 			sp := &liveTurnProvider{Fake: fake, running: tc.running, err: tc.err}
 			var out bytes.Buffer
-			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
+			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, snapshot, nil, now, liveClaimDrain(store, nil), &out)
 			got := mustGetTestBead(t, store, s.ID)
 			nudges := fake.CountCalls("Nudge", "session-a")
 			if tc.hold == "" {
@@ -1136,7 +1177,7 @@ func TestTurnHoldForIndeterminateHoldsNothing(t *testing.T) {
 		fake := quietClaimFake(t, now)
 		sp := &liveTurnProvider{Fake: fake, err: indeterminate}
 		var out bytes.Buffer
-		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, nil), &out)
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, nil), &out)
 		got := mustGetTestBead(t, store, s.ID)
 		if fake.CountCalls("Nudge", "session-a") != 1 || got.Metadata[idleClaimNudgeHoldKey] != "" {
 			t.Fatalf("nudges %d hold %q, want the quiet gemini slot nudged (log %q)", fake.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeHoldKey], out.String())
@@ -1163,7 +1204,7 @@ func TestNudgeStalledPoolClaims_BusyHoldIsBounded(t *testing.T) {
 	snapshot := []beads.Bead{{ID: "work-a", Status: "open"}}
 	var out bytes.Buffer
 	tick := func(at time.Time) beads.Bead {
-		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, at, liveClaimDrain(store, nil), &out)
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, at, liveClaimDrain(store, nil), &out)
 		return mustGetTestBead(t, store, s.ID)
 	}
 
@@ -1203,7 +1244,7 @@ func TestNudgeStalledPoolClaims_DrainReadsTheLiveTurn(t *testing.T) {
 			sp := &liveTurnProvider{Fake: quietClaimFake(t, now), running: running}
 			drains := &drainRecorder{}
 			var out bytes.Buffer
-			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, drains.request), &out)
+			nudgeStalledPoolClaims(sp, idleClaimTestCfg(), "", store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, drains.request), &out)
 			want := 1
 			if running {
 				want = 0
@@ -1238,13 +1279,13 @@ func TestNudgeStalledPoolClaims_NudgesCollapsedSingletonPoolSeat(t *testing.T) {
 	clk := &clock.Fake{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	var out bytes.Buffer
 
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
 	session = mustGetTestBead(t, store, session.ID)
 	if got := session.Metadata[idleClaimNudgeTriggerKey]; got != trigger.ID {
 		t.Fatalf("idle claim marker trigger = %q, want %s", got, trigger.ID)
 	}
 	clk.Advance(idleClaimNudgeGrace + time.Second)
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
 	if got := sp.CountCalls("Nudge", name); got != 1 {
 		t.Fatalf("Nudge calls = %d, want 1 after grace", got)
 	}
@@ -1266,9 +1307,9 @@ func TestNudgeStalledPoolClaims_IgnoresPlainNamedSession(t *testing.T) {
 	clk := &clock.Fake{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	var out bytes.Buffer
 
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
 	clk.Advance(idleClaimNudgeGrace + time.Second)
-	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	nudgeStalledPoolClaims(sp, cfg, "", store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
 	if got := sp.CountCalls("Nudge", name); got != 0 {
 		t.Fatalf("Nudge calls = %d, want 0 for a plain named session", got)
 	}

@@ -80,7 +80,7 @@ func prepareAdoption(_ context.Context, r effectReads, v txView) (*preparedStart
 	}
 	repaired := foldInfo(v.Row, concretePoolWorkDirRepairPatch(startCandidate{info: v.Row, tp: res.TP}, v.World.CityPath, v.World.Env.Cfg))
 	launch := recordedLaunchWorkDir(repaired, v.World.CityPath, res.TP.WorkDir)
-	return prepareRow(r, v.World, v.Row, res.TP, launch, transcriptIn(v.World, repaired, res.TP, launch.dir))
+	return prepareRow(r, v.World, v.Row, res.TP, launch, transcriptIn(v.World, repaired, res.TP, launch.dir), false)
 }
 
 // transcriptIn is the state of row's session key's transcript in dir,
@@ -114,18 +114,21 @@ var errTemplateUnresolved = errors.New("v2 start: the row's template is unresolv
 
 // prepareRow is legacy's prepare of row as template tp, launched in the work
 // dir the effect chose or read (launch), with the effect's transcript state
-// there (S-1), through the read-only stores: it writes nothing.
-func prepareRow(r effectReads, w *World, row session.Info, tp TemplateParams, launch launchWorkDirChoice, transcript sessTranscriptState) (*preparedStart, error) {
+// there (S-1), through the read-only stores: it writes nothing. callerWake
+// is the start's startCandidate.callerWake.
+func prepareRow(r effectReads, w *World, row session.Info, tp TemplateParams, launch launchWorkDirChoice, transcript sessTranscriptState, callerWake bool) (*preparedStart, error) {
 	// The claimed-work probe reads the seat's work through the city work
 	// legs (NEW2-1), never the sessions store. The trigger, its root and its
 	// drain source are read by id through the same legs (legsTriggerResolver),
 	// as legacy's start reads them through withTriggerBeadResolver: r.city is
 	// the sessions store, which on a split city holds none of them.
+	seat := seatWorkFor(r.legs, releaseScope(row, w.Env.Cfg))
 	sources := dispatchOptionSources{
-		claimedWork: reachableClaimedWorkProbe(seatWorkFor(r.legs, releaseScope(row, w.Env.Cfg))),
+		claimedWork: reachableClaimedWorkProbe(seat),
 		trigger:     legsTriggerResolver(r.legs),
+		openWork:    liveOpenWorkProbe(seat),
 	}
-	prepared, _, err := buildPreparedStartWithTranscript(startCandidate{info: row, tp: tp}, w.CityPath, w.Env.Cfg, r.city, nil, sources, &launch, &transcript)
+	prepared, _, err := buildPreparedStartWithTranscript(startCandidate{info: row, tp: tp, callerWake: callerWake}, w.CityPath, w.Env.Cfg, r.city, nil, sources, &launch, &transcript)
 	return prepared, err
 }
 

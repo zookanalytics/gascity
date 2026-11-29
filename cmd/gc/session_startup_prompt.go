@@ -24,10 +24,12 @@ type startupPromptCity struct {
 // info delivered for a launch that resumes it. resolved and transport are the
 // provider and transport the caller resolved for this launch. On a provider
 // and runtime that pass the prompt into the agent's system prompt, every such
-// launch does, and the post-start nudge is the opener (the session's beacon
-// and the default instruction: these resolvers carry no configured nudge)
-// when the conversation began with the prompt there, or the prompt itself
-// when it did not. Elsewhere the prompt rides the post-start nudge. Either way
+// launch does. These launches are a caller's (an attach, a submit, an
+// interrupting submit), so a conversation that began with the prompt there is
+// resumed with nothing typed (startupPromptSource.CallerWake) and takes its
+// next turn from what the caller sends; one that did not gets the prompt
+// itself as the post-start nudge. Elsewhere the prompt rides the post-start
+// nudge. Either way
 // the launch env carries GC_STARTUP_PROMPT_DELIVERED,
 // so the SessionStart hook adds context without repeating a prompt it cannot
 // inline past the provider's size cap. It applies the reconciler's promptDelivery
@@ -75,6 +77,7 @@ func (c startupPromptCity) applyTo(info session.Info, resolved *config.ResolvedP
 		CityRuntimes:                c.cfg.Runtimes,
 		Fork:                        strings.TrimSpace(info.BrainParentSID) != "",
 		ConversationHasSystemPrompt: info.SystemPromptCarriesPrompt(),
+		CallerWake:                  true,
 	}, startupPromptResumeLaunch)
 	if err != nil {
 		return runtime.Config{}, err

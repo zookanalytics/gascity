@@ -197,6 +197,13 @@ type startCandidate struct {
 	// (preWakeCommitUnder); the runtime-only start runs under it. Zero for a
 	// start with no session row, which has none.
 	inc sessionpkg.Incarnation
+
+	// callerWake reports that the awake decision woke the session for a
+	// caller's reasons alone (wakeRestsOnCaller), so a resume of a
+	// conversation whose prompt rides the system prompt types nothing. Every
+	// start not taught it (a heal, a respawn, a drift relaunch) keeps false and
+	// types the opener.
+	callerWake bool
 }
 
 // name reads the RAW session_name metadata off the typed twin
@@ -591,6 +598,14 @@ func withTriggerBeadResolver(resolve warmClaimTriggerResolver) startExecutionOpt
 func withClaimedWorkProbe(probe claimedWorkProbe) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.dispatchOptionSources.claimedWork = probe
+	}
+}
+
+// withOpenWorkProbe installs the live assigned-work read a resume for a
+// caller's wake makes before it types nothing (dispatchOptionSources.openWork).
+func withOpenWorkProbe(probe openWorkProbe) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.dispatchOptionSources.openWork = probe
 	}
 }
 
@@ -1372,6 +1387,23 @@ func buildPreparedStartWithTranscript(
 	// those already-rendered strings so scaffold staging lands next to the
 	// session it actually launches into, not the directory templating assumed.
 	agentCfg.PreStart = retargetPreStartWorkDir(agentCfg.PreStart, preOverrideWorkDir, agentCfg.WorkDir)
+	// The nudge was rendered for the pre-override directory too. A nudge that
+	// names {{.WorkDir}} renders again for the directory the session launches
+	// in, and the startup prompt is planned again with it; the resume plan
+	// below reads it from tp.
+	nudge, err := tp.nudgeIn(agentCfg.WorkDir)
+	if err != nil {
+		return nil, candidate.info, fmt.Errorf("agent %q: expand nudge %q: %w", tp.DisplayName(), tp.NudgeTemplate, err)
+	}
+	if nudge != tp.Hints.Nudge {
+		tp.Hints.Nudge = nudge
+		plan, planErr := planStartupPrompt(launchStartupPromptSource(tp, candidate.info), startupPromptFreshLaunch)
+		if planErr != nil {
+			return nil, candidate.info, planErr
+		}
+		plan.applyTo(&agentCfg)
+		delivery = plan.Delivery
+	}
 	// Pre-flight stale-resume guard: if the bead carries a session_key whose
 	// keyed transcript is no longer on disk (provider session retention
 	// disabled, manual cleanup, worktree rebuild), a resume would hard-fail
@@ -1498,7 +1530,9 @@ func buildPreparedStartWithTranscript(
 	// make the stored hash never match the re-derivation and re-prime forever.
 	promptHash := sessionpkg.PromptHash(tp.Prompt)
 	if !firstStart && !forceFresh && hasResumeKey {
-		launchStartupPromptSource(tp, candidate.info).resumePlan().applyTo(&agentCfg)
+		src := launchStartupPromptSource(tp, candidate.info)
+		src.CallerWake = candidate.callerWake && !workWaitsFor(dispatchSources.openWork, candidate.info)
+		src.resumePlan().applyTo(&agentCfg)
 	}
 	// A launch that passes the rendered prompt as the system prompt names its
 	// conversation for the start commit's record (startSystemPromptSessionKey).
@@ -3011,7 +3045,7 @@ func startPreparedStartCandidate(
 				// already has.
 				if store != nil {
 					if raw, err := store.Get(item.candidate.info.ID); err == nil {
-						deliverWarmBindClaimNudge(ctx, sp, store, cfg, &raw, warmBindClaimText(cfg, raw), warmClaim)
+						deliverWarmBindClaimNudge(ctx, sp, store, cfg, &raw, warmBindClaimText(cityPath, cfg, raw), warmClaim)
 					}
 				}
 				return false, nil
@@ -3554,6 +3588,18 @@ func launchStartupPromptSource(tp TemplateParams, info sessionpkg.Info) startupP
 	src.Fork = strings.TrimSpace(info.BrainParentSID) != ""
 	src.ConversationHasSystemPrompt = info.SystemPromptCarriesPrompt()
 	return src
+}
+
+// workWaitsFor reports whether work waits for the session described by info,
+// read live through probe at the start, so a caller's wake that a routing
+// raced still types the opener. A read that fails, or no probe, cannot rule
+// work out and reads as work.
+func workWaitsFor(probe openWorkProbe, info sessionpkg.Info) bool {
+	if probe == nil {
+		return true
+	}
+	has, err := probe(info)
+	return err != nil || has
 }
 
 // startSystemPromptSessionKey is what a successful start or warm relaunch of

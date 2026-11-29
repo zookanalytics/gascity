@@ -136,6 +136,7 @@ const (
 func nudgeStalledPoolClaims(
 	sp runtime.Provider,
 	cfg *config.City,
+	cityPath string,
 	store beads.Store,
 	sessionBeads []beads.Bead,
 	claimWork []beads.Bead,
@@ -157,12 +158,13 @@ func nudgeStalledPoolClaims(
 	// same-ID beads in different stores apart, so this predicate carries its own
 	// store-scoped snapshot and leaves the engine's ID map empty.
 	runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, idleClaimNudgeLabel, poolClaimBackstop{
-		cfg:    cfg,
-		work:   newIdleClaimWorkSnapshot(claimWork, claimWorkStoreRefs),
-		now:    now,
-		sp:     sp,
-		drain:  drain,
-		stdout: stdout,
+		cfg:      cfg,
+		cityPath: cityPath,
+		work:     newIdleClaimWorkSnapshot(claimWork, claimWorkStoreRefs),
+		now:      now,
+		sp:       sp,
+		drain:    drain,
+		stdout:   stdout,
 	})
 }
 
@@ -199,6 +201,7 @@ func poolClaimDrainOver(legs WorkLegs, request func(beads.Bead) error) poolClaim
 func nudgeStalledPoolContinuations(
 	sp runtime.Provider,
 	cfg *config.City,
+	cityPath string,
 	store beads.Store,
 	sessionBeads []beads.Bead,
 	candidates []ContinuationClaimCandidate,
@@ -222,6 +225,7 @@ func nudgeStalledPoolContinuations(
 		continuationClaimNudgeLabel,
 		poolContinuationBackstop{
 			cfg:        cfg,
+			cityPath:   cityPath,
 			candidates: newPoolContinuationCandidateSnapshot(sessionBeads, candidates),
 			sp:         sp,
 			now:        now,
@@ -234,11 +238,14 @@ func nudgeStalledPoolContinuations(
 // re-delivers the claim nudge to a slot whose assigned trigger bead is still
 // unclaimed. See nudgeStalledPoolClaims for the full rationale and scope.
 type poolClaimBackstop struct {
-	cfg   *config.City
-	work  idleClaimWorkSnapshot
-	now   time.Time
-	sp    runtime.Provider
-	drain poolClaimDrain
+	cfg *config.City
+	// cityPath is the city's directory, for rendering the agent's nudge
+	// (configuredClaimNudgeFor).
+	cityPath string
+	work     idleClaimWorkSnapshot
+	now      time.Time
+	sp       runtime.Provider
+	drain    poolClaimDrain
 	// stdout logs a nudge that goes past a busy hold (boundedBusyHold).
 	stdout io.Writer
 }
@@ -248,7 +255,10 @@ type poolClaimBackstop struct {
 // step. The snapshot is keyed by the session bead's durable ID, not by a
 // mutable alias or runtime name.
 type poolContinuationBackstop struct {
-	cfg        *config.City
+	cfg *config.City
+	// cityPath is the city's directory, for rendering the agent's nudge
+	// (configuredClaimNudgeFor).
+	cityPath   string
 	candidates poolContinuationCandidateSnapshot
 	sp         runtime.Provider
 	now        time.Time
@@ -297,7 +307,7 @@ func (p poolContinuationBackstop) state(s beads.Bead, target backstopTarget) (sa
 }
 
 func (p poolContinuationBackstop) content(s beads.Bead) string {
-	return claimNudgeFor(p.cfg, s)
+	return claimNudgeFor(p.cityPath, p.cfg, s)
 }
 
 func (p poolContinuationBackstop) revalidate(s beads.Bead, sessName string, target backstopTarget) (backstopResolution, string) {
@@ -559,7 +569,7 @@ func (p poolClaimBackstop) state(s beads.Bead, target backstopTarget) (same bool
 }
 
 func (p poolClaimBackstop) content(s beads.Bead) string {
-	return stalledPoolClaimNudgeFor(p.cfg, s)
+	return stalledPoolClaimNudgeFor(p.cityPath, p.cfg, s)
 }
 
 // revalidate confirms, immediately before an attempt is reserved, what resolve
@@ -924,13 +934,13 @@ func isUnclaimedTrigger(cfg *config.City, w beads.Bead) bool {
 
 // claimNudgeFor resolves the slot's configured startup nudge (the worker's
 // `gc hook --claim` line) from the agent template behind this session bead.
-func claimNudgeFor(cfg *config.City, session beads.Bead) string {
-	nudge, _ := configuredClaimNudgeFor(cfg, session)
+func claimNudgeFor(cityPath string, cfg *config.City, session beads.Bead) string {
+	nudge, _ := configuredClaimNudgeFor(cityPath, cfg, session)
 	return nudge
 }
 
-func stalledPoolClaimNudgeFor(cfg *config.City, session beads.Bead) string {
-	nudge, known := configuredClaimNudgeFor(cfg, session)
+func stalledPoolClaimNudgeFor(cityPath string, cfg *config.City, session beads.Bead) string {
+	nudge, known := configuredClaimNudgeFor(cityPath, cfg, session)
 	if !known {
 		return ""
 	}
@@ -947,15 +957,21 @@ func stalledPoolClaimNudgeFor(cfg *config.City, session beads.Bead) string {
 // default stands in for it, since an ack on the nudge's no-work answer is how
 // started work was lost (mc-ilr3b), and the hook's fence holds only a claim
 // whose start was recorded.
-func heldClaimNudgeFor(cfg *config.City, session beads.Bead, beadID string) string {
-	nudge, known := configuredClaimNudgeFor(cfg, session)
+func heldClaimNudgeFor(cityPath string, cfg *config.City, session beads.Bead, beadID string) string {
+	nudge, known := configuredClaimNudgeFor(cityPath, cfg, session)
 	if known && (nudge == "" || strings.Contains(nudge, "--drain-ack")) {
 		return fmt.Sprintf(defaultHeldClaimNudge, strings.TrimSpace(beadID))
 	}
 	return nudge
 }
 
-func configuredClaimNudgeFor(cfg *config.City, session beads.Bead) (string, bool) {
+// configuredClaimNudgeFor is the nudge of the agent behind session, rendered
+// for that session as its launch renders it (renderAgentNudge), and whether
+// the session's template names a configured agent. A nudge that fails to
+// render reads as no nudge, so a recovery sends its default or nothing and
+// never raw template text; the agent's resolve fails on the same render,
+// naming the agent and the field.
+func configuredClaimNudgeFor(cityPath string, cfg *config.City, session beads.Bead) (string, bool) {
 	template := normalizedSessionTemplate(session, cfg)
 	if template == "" {
 		return "", false
@@ -964,7 +980,25 @@ func configuredClaimNudgeFor(cfg *config.City, session beads.Bead) (string, bool
 	if agent == nil {
 		return "", false
 	}
-	return strings.TrimSpace(agent.Nudge), true
+	nudge, err := renderAgentNudge(agent.Nudge, claimNudgeContext(cityPath, cfg, agent, session))
+	if err != nil {
+		return "", true
+	}
+	return strings.TrimSpace(nudge), true
+}
+
+// claimNudgeContext is the context the nudge of session's agent renders with:
+// the values resolveTemplate gives the session's launch, read from the
+// session's own record, with the directory its running launch was started in
+// (recordedLaunchWorkDir) as its {{.WorkDir}}.
+func claimNudgeContext(cityPath string, cfg *config.City, agent *config.Agent, session beads.Bead) SessionSetupContext {
+	qualifiedName := firstNonEmptyGCString(sessionBeadAgentName(session), agent.QualifiedName())
+	ctx := sessionSetupContextForAgent(cityPath, loadedCityName(cfg, cityPath), qualifiedName, agent, cfg.Rigs)
+	ctx.Session = strings.TrimSpace(session.Metadata["session_name"])
+	ctx.SessionID = session.ID
+	ctx.WorkDir = recordedLaunchWorkDir(sessionInfoFromBead(session), cityPath, "").dir
+	ctx.ConfigDir = resolveConfigDir(cityPath, agent.SourceDir)
+	return ctx
 }
 
 // writeIdleClaimMarker persists the backstop state machine onto the session

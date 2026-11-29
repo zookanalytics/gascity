@@ -111,11 +111,11 @@ func buildWarmClaimTriggerProbe(cfg *config.City, resolve warmClaimTriggerResolv
 // claim backstop sends later (stalledPoolClaimNudgeFor). A template that
 // suppresses its startup prompt (the deterministic control dispatcher) gets
 // none, as at cold start.
-func warmBindClaimText(cfg *config.City, s beads.Bead) string {
+func warmBindClaimText(cityPath string, cfg *config.City, s beads.Bead) string {
 	if suppressStartupPromptForAgent(findAgentByTemplate(cfg, normalizedSessionTemplate(s, cfg))) {
 		return ""
 	}
-	return stalledPoolClaimNudgeFor(cfg, s)
+	return stalledPoolClaimNudgeFor(cityPath, cfg, s)
 }
 
 // deliverWarmBindClaimNudge delivers a pool slot's claim nudge to an already

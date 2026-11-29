@@ -1849,7 +1849,7 @@ func TestPoolClaimBackstopClearWithdrawsTheWarmBindNotice(t *testing.T) {
 	warm := noticeOpID(t, f, warmBindNoticePurpose, "w-1", "", 1)
 	var out bytes.Buffer
 	tick := func(work beads.Bead) {
-		nudgeStalledPoolClaims(f.sp, f.cfg, f.store, []beads.Bead{f.row(t)}, []beads.Bead{work}, nil, f.clk.Now(), poolClaimDrain{}, &out)
+		nudgeStalledPoolClaims(f.sp, f.cfg, "", f.store, []beads.Bead{f.row(t)}, []beads.Bead{work}, nil, f.clk.Now(), poolClaimDrain{}, &out)
 	}
 	tick(beads.Bead{ID: "w-1", Status: "open"})
 	if got := f.meta(t, idleClaimNudgeTriggerKey); got != "w-1" {
@@ -1889,7 +1889,7 @@ func TestPoolClaimBackstopClearWithdrawsAWarmBindNoticeItNeverPaced(t *testing.T
 	}
 	var out bytes.Buffer
 	tick := func() {
-		nudgeStalledPoolClaims(f.sp, f.cfg, f.store, []beads.Bead{f.row(t)},
+		nudgeStalledPoolClaims(f.sp, f.cfg, "", f.store, []beads.Bead{f.row(t)},
 			[]beads.Bead{{ID: "w-1", Status: "in_progress", Assignee: f.name}}, nil, f.clk.Now(), poolClaimDrain{}, &out)
 	}
 

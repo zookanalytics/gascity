@@ -583,7 +583,6 @@ func TestBuildAssignedSkillsPromptFragmentPartitions(t *testing.T) {
 
 	mustContain := []string{
 		"## Skills available to this session",
-		"You are `mayor`",
 		"### Assigned to you",
 		"`mayor-planning` — Mayor-only strategy",
 		"`planning` — Mayor's planning override",
@@ -602,6 +601,32 @@ func TestBuildAssignedSkillsPromptFragmentPartitions(t *testing.T) {
 	// conflicting shared entry.
 	if strings.Contains(got, "Shared planning") {
 		t.Errorf("shared section still lists the shadowed city planning entry:\n%s", got)
+	}
+}
+
+// TestBuildAssignedSkillsPromptFragmentNamesNoSession pins that two
+// instances of one pool agent get the same appendix: it is part of the
+// prompt every session of the agent shares, so it must not name the session.
+func TestBuildAssignedSkillsPromptFragmentNamesNoSession(t *testing.T) {
+	t.Parallel()
+	city := &materialize.CityCatalog{
+		Entries: []materialize.SkillEntry{{Name: "gc-work", Source: "/x", Origin: "core", Description: "Working with beads"}},
+	}
+	agentCat := materialize.AgentCatalog{
+		Entries: []materialize.SkillEntry{{Name: "triage", Source: "/a", Origin: "agent", Description: "Sort the queue"}},
+	}
+	first := buildAssignedSkillsPromptFragment(&config.Agent{Name: "worker-1", Dir: "gascity", PoolName: "gascity/worker"}, city, agentCat)
+	second := buildAssignedSkillsPromptFragment(&config.Agent{Name: "worker-2", Dir: "gascity", PoolName: "gascity/worker"}, city, agentCat)
+	if first == "" {
+		t.Fatal("fragment is empty, want the skills listed")
+	}
+	if first != second {
+		t.Fatalf("two instances of one pool get different appendices:\n%s\n---\n%s", first, second)
+	}
+	for _, name := range []string{"worker-1", "gascity/worker"} {
+		if strings.Contains(first, name) {
+			t.Errorf("fragment names %q, want no session or agent name:\n%s", name, first)
+		}
 	}
 }
 

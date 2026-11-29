@@ -149,7 +149,7 @@ func (f *executionBackstopFixture) tick(t *testing.T) {
 	if f.sessionStore != nil {
 		sessionStore = f.sessionStore
 	}
-	nudgeStalledPoolExecution(sp, f.cfg, sessionStore, sessions, work, stores, refs, false, f.now, rec,
+	nudgeStalledPoolExecution(sp, f.cfg, "", sessionStore, sessions, work, stores, refs, false, f.now, rec,
 		func(sessionBead beads.Bead) error {
 			f.drained = append(f.drained, strings.TrimSpace(sessionBead.Metadata["session_name"]))
 			return nil

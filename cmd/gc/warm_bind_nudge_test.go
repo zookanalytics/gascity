@@ -52,7 +52,7 @@ func TestWarmBindClaimText(t *testing.T) {
 		config.ControlDispatcherAgentName: "",
 	} {
 		s := beads.Bead{ID: "s-1", Metadata: map[string]string{"template": template}}
-		if got := warmBindClaimText(cfg, s); got != want {
+		if got := warmBindClaimText("", cfg, s); got != want {
 			t.Errorf("template %q: text = %q, want %q", template, got, want)
 		}
 	}

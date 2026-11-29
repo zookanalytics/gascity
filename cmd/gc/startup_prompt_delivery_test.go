@@ -203,8 +203,11 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 		flag   = "--append-system-prompt-file"
 		claim  = "Claim your work."
 	)
-	prompt := beacon + "\n\n# Role\n\nDo the work."
-	oversized := beacon + "\n\n" + repeatToBytes("a", maxPromptSuffixRawBytes)
+	role := "# Role\n\nDo the work."
+	prompt := beacon + "\n\n" + role
+	oversizedRole := repeatToBytes("a", maxPromptSuffixRawBytes)
+	oversized := beacon + "\n\n" + oversizedRole
+	primeOnly := beacon + "\n\nRun `gc prime` to initialize your context."
 	claude := &config.ResolvedProvider{Name: "claude", PromptMode: "arg", SystemPromptFileFlag: flag}
 	claudeNone := &config.ResolvedProvider{Name: "claude", PromptMode: "none", SystemPromptFileFlag: flag}
 	claudeFlag := &config.ResolvedProvider{Name: "claude", PromptMode: "flag", PromptFlag: "--prompt", SystemPromptFileFlag: flag}
@@ -233,35 +236,35 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			name:       "fresh: the prompt rides the system prompt and the opener is the first message",
 			src:        src(nil),
 			wantSuffix: shellquote.Quote(defaultOpener),
-			wantSystem: prompt,
+			wantSystem: role,
 			wantMarked: true,
 		},
 		{
 			name:       "fresh with a nudge: the opener carries it and nothing is typed after",
 			src:        src(func(s *startupPromptSource) { s.HintNudge = claim }),
 			wantSuffix: shellquote.Quote(opener(claim)),
-			wantSystem: prompt,
+			wantSystem: role,
 			wantMarked: true,
 		},
 		{
 			name:       "fresh on the default session provider",
 			src:        src(func(s *startupPromptSource) { s.RuntimeName = "" }),
 			wantSuffix: shellquote.Quote(defaultOpener),
-			wantSystem: prompt,
+			wantSystem: role,
 			wantMarked: true,
 		},
 		{
 			name:       "fresh on herdr",
 			src:        src(func(s *startupPromptSource) { s.RuntimeName = "herdr" }),
 			wantSuffix: shellquote.Quote(defaultOpener),
-			wantSystem: prompt,
+			wantSystem: role,
 			wantMarked: true,
 		},
 		{
 			name:       "fresh none mode types the opener",
 			src:        src(func(s *startupPromptSource) { s.ResolvedProvider = claudeNone; s.HintNudge = claim }),
 			wantNudge:  opener(claim),
-			wantSystem: prompt,
+			wantSystem: role,
 			wantMarked: true,
 		},
 		{
@@ -269,14 +272,14 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			src:        src(func(s *startupPromptSource) { s.ResolvedProvider = claudeFlag }),
 			wantSuffix: shellquote.Quote(defaultOpener),
 			wantFlag:   "--prompt",
-			wantSystem: prompt,
+			wantSystem: role,
 			wantMarked: true,
 		},
 		{
 			name:       "fresh oversized prompt rides the file with no argv fallback",
 			src:        src(func(s *startupPromptSource) { s.Prompt = oversized }),
 			wantSuffix: shellquote.Quote(defaultOpener),
-			wantSystem: oversized,
+			wantSystem: oversizedRole,
 			wantMarked: true,
 		},
 		{
@@ -284,7 +287,7 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			src:        src(func(s *startupPromptSource) { s.ConversationHasSystemPrompt = true; s.HintNudge = claim }),
 			launch:     startupPromptResumeLaunch,
 			wantNudge:  opener(claim),
-			wantSystem: prompt,
+			wantSystem: role,
 			wantMarked: true,
 		},
 		{
@@ -292,7 +295,7 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			src:        src(func(s *startupPromptSource) { s.ConversationHasSystemPrompt = true }),
 			launch:     startupPromptResumeLaunch,
 			wantNudge:  defaultOpener,
-			wantSystem: prompt,
+			wantSystem: role,
 			wantMarked: true,
 		},
 		{
@@ -300,7 +303,46 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			src:        src(func(s *startupPromptSource) { s.HintNudge = claim }),
 			launch:     startupPromptResumeLaunch,
 			wantNudge:  prompt + startupPromptNudgeSeparator + claim,
-			wantSystem: prompt,
+			wantSystem: role,
+			wantMarked: true,
+		},
+		{
+			name: "a caller's resume of a system-prompt conversation types nothing",
+			src: src(func(s *startupPromptSource) {
+				s.ConversationHasSystemPrompt, s.CallerWake, s.HintNudge = true, true, claim
+			}),
+			launch:     startupPromptResumeLaunch,
+			wantSystem: role,
+			wantMarked: true,
+		},
+		{
+			name:       "a caller's resume of a conversation that began without it still replays the prompt",
+			src:        src(func(s *startupPromptSource) { s.CallerWake, s.HintNudge = true, claim }),
+			launch:     startupPromptResumeLaunch,
+			wantNudge:  prompt + startupPromptNudgeSeparator + claim,
+			wantSystem: role,
+			wantMarked: true,
+		},
+		{
+			name:       "a caller's start of a fresh conversation still types the opener",
+			src:        src(func(s *startupPromptSource) { s.CallerWake, s.HintNudge = true, claim }),
+			wantSuffix: shellquote.Quote(opener(claim)),
+			wantSystem: role,
+			wantMarked: true,
+		},
+		{
+			name:       "a prompt with no beacon, as the CLI and API resumes render it, rides the file whole",
+			src:        src(func(s *startupPromptSource) { s.Prompt = role; s.ConversationHasSystemPrompt = true }),
+			launch:     startupPromptResumeLaunch,
+			wantNudge:  defaultOpener,
+			wantSystem: role,
+			wantMarked: true,
+		},
+		{
+			name:       "the prime instruction a beacon carries rides the file without the beacon",
+			src:        src(func(s *startupPromptSource) { s.Prompt = primeOnly }),
+			wantSuffix: shellquote.Quote(defaultOpener),
+			wantSystem: "Run `gc prime` to initialize your context.",
 			wantMarked: true,
 		},
 		{
@@ -388,6 +430,87 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 				t.Errorf("Delivery.Delivered = %v, want %v", plan.Delivery.Delivered, tc.wantMarked)
 			}
 		})
+	}
+}
+
+// TestWakeRestsOnCaller pins which awake decisions are a caller's alone: an
+// explicit wake, a pin and an attachment, and a manual session's wake only
+// with an explicit wake pending; never with work assigned, and never for a
+// reason Gas City wakes a session for of its own.
+func TestWakeRestsOnCaller(t *testing.T) {
+	for _, tc := range []struct {
+		reason              string
+		assignedWork        bool
+		explicitWake, wants bool
+	}{
+		{reason: "explicit-wake", wants: true},
+		{reason: "pin", wants: true},
+		{reason: "attached", wants: true},
+		{reason: "manual", explicitWake: true, wants: true},
+		{reason: "manual"},
+		{reason: "explicit-wake", assignedWork: true},
+		{reason: "pin", assignedWork: true},
+		{reason: "manual", assignedWork: true, explicitWake: true},
+		{reason: "named-always", explicitWake: true},
+		{reason: "named-demand"},
+		{reason: "routed-demand"},
+		{reason: "work-query"},
+		{reason: "scaled:demand"},
+		{reason: "assigned-work"},
+		{reason: "min-active"},
+		{reason: "reset-pending"},
+		{reason: "wait-ready"},
+		{reason: "pending-create"},
+		{reason: "pending"},
+		{reason: "on-demand:running"},
+	} {
+		if got := wakeRestsOnCaller(tc.reason, tc.assignedWork, tc.explicitWake); got != tc.wants {
+			t.Errorf("wakeRestsOnCaller(%q, work=%v, explicit=%v) = %v, want %v", tc.reason, tc.assignedWork, tc.explicitWake, got, tc.wants)
+		}
+	}
+}
+
+// TestSystemPromptFileIsTheSameForEverySessionOfARole pins that the file a
+// launch passes holds the role's text alone: two sessions of one agent, whose
+// beacons name different sessions and launch times, pass the same bytes, fresh
+// starts and resumes alike, so the second session reads the role prompt from
+// the provider's prompt cache. Each first message still opens on its own
+// session's beacon.
+func TestSystemPromptFileIsTheSameForEverySessionOfARole(t *testing.T) {
+	const role = "# Role\n\nDo the work."
+	claude := &config.ResolvedProvider{Name: "claude", PromptMode: "arg", SystemPromptFileFlag: "--append-system-prompt-file"}
+	session := func(beacon string) startupPromptSource {
+		return startupPromptSource{
+			Prompt:                      beacon + "\n\n" + role,
+			Beacon:                      beacon,
+			ResolvedProvider:            claude,
+			RuntimeName:                 "tmux",
+			ConversationHasSystemPrompt: true,
+		}
+	}
+	first := session("[city] gascity/worker-1 \u2022 2026-11-28T10:00:00")
+	second := session("[city] gascity/worker-2 \u2022 2026-11-28T10:42:17")
+	for _, launch := range []startupPromptLaunch{startupPromptFreshLaunch, startupPromptResumeLaunch} {
+		a, err := planStartupPrompt(first, launch)
+		if err != nil {
+			t.Fatalf("planStartupPrompt(first, %d): %v", launch, err)
+		}
+		b, err := planStartupPrompt(second, launch)
+		if err != nil {
+			t.Fatalf("planStartupPrompt(second, %d): %v", launch, err)
+		}
+		if a.SystemPrompt != role || b.SystemPrompt != role {
+			t.Fatalf("launch %d: system prompts %q and %q, want both the role text %q", launch, a.SystemPrompt, b.SystemPrompt, role)
+		}
+		firstMessage := func(p startupPromptPlan) string {
+			if p.PromptSuffix != "" {
+				return p.PromptSuffix
+			}
+			return p.Nudge
+		}
+		if !strings.Contains(firstMessage(a), "worker-1") || !strings.Contains(firstMessage(b), "worker-2") {
+			t.Fatalf("launch %d: first messages %q and %q, want each to open on its own beacon", launch, firstMessage(a), firstMessage(b))
+		}
 	}
 }
 
@@ -484,8 +607,9 @@ func TestStartupPromptPlanApplyOwnsPayloadAndMarker(t *testing.T) {
 	})
 
 	t.Run("a plan writes the system prompt and a plan without one clears it", func(t *testing.T) {
+		const role = "# Role"
 		src := startupPromptSource{
-			Prompt:           "[c] a \u2022 t\n\n# Role",
+			Prompt:           "[c] a \u2022 t\n\n" + role,
 			Beacon:           "[c] a \u2022 t",
 			ResolvedProvider: &config.ResolvedProvider{PromptMode: "arg", SystemPromptFileFlag: "--append-system-prompt-file"},
 			RuntimeName:      "tmux",
@@ -496,8 +620,8 @@ func TestStartupPromptPlanApplyOwnsPayloadAndMarker(t *testing.T) {
 		}
 		var cfg runtime.Config
 		plan.applyTo(&cfg)
-		if cfg.SystemPrompt != src.Prompt || cfg.SystemPromptFileFlag != "--append-system-prompt-file" {
-			t.Fatalf("system prompt = %q via %q, want the prompt via the provider flag", cfg.SystemPrompt, cfg.SystemPromptFileFlag)
+		if cfg.SystemPrompt != role || cfg.SystemPromptFileFlag != "--append-system-prompt-file" {
+			t.Fatalf("system prompt = %q via %q, want the role text past the beacon via the provider flag", cfg.SystemPrompt, cfg.SystemPromptFileFlag)
 		}
 		src.ResolvedProvider = &config.ResolvedProvider{PromptMode: "arg"}
 		plan, err = planStartupPrompt(src, startupPromptResumeLaunch)

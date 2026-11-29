@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -284,7 +286,8 @@ func TestReconcilerSystemPromptConversationRecordAndWakeOpener(t *testing.T) {
 	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
 
 	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-	prepareWith := func(t *testing.T, family string, metadata map[string]string, edit func(*TemplateParams)) *preparedStart {
+	noWork := func(sessionpkg.Info) (bool, error) { return false, nil }
+	prepareWith := func(t *testing.T, family string, metadata map[string]string, edit func(*TemplateParams), callerWake bool, openWork ...openWorkProbe) *preparedStart {
 		t.Helper()
 		tc := phase2ProviderCaseForFamily(t, family)
 		store := beads.NewMemStore()
@@ -297,10 +300,15 @@ func TestReconcilerSystemPromptConversationRecordAndWakeOpener(t *testing.T) {
 		if edit != nil {
 			edit(&tp)
 		}
-		prepared, err := prepareStartCandidate(startCandidate{
-			info: sessiontest.SeedBead(t, session),
-			tp:   tp,
-		}, &config.City{}, store, &clock.Fake{Time: now})
+		sources := dispatchOptionSources{}
+		if len(openWork) > 0 {
+			sources.openWork = openWork[0]
+		}
+		prepared, err := prepareStartCandidateForCity(startCandidate{
+			info:       sessiontest.SeedBead(t, session),
+			tp:         tp,
+			callerWake: callerWake,
+		}, "", "", &config.City{}, nil, store, &clock.Fake{Time: now}, io.Discard, nil, sources)
 		if err != nil {
 			t.Fatalf("prepareStartCandidate(%s): %v", family, err)
 		}
@@ -308,7 +316,7 @@ func TestReconcilerSystemPromptConversationRecordAndWakeOpener(t *testing.T) {
 	}
 	prepare := func(t *testing.T, family string, metadata map[string]string) *preparedStart {
 		t.Helper()
-		return prepareWith(t, family, metadata, nil)
+		return prepareWith(t, family, metadata, nil, false)
 	}
 	recorded := func(prepared *preparedStart) (string, bool) {
 		v, ok := startCommitPatch(prepared, prepared.candidate.info, now)[sessionpkg.SystemPromptSessionKeyMetadataKey]
@@ -347,6 +355,52 @@ func TestReconcilerSystemPromptConversationRecordAndWakeOpener(t *testing.T) {
 		}
 	})
 
+	t.Run("a caller's wake of the recorded conversation types nothing", func(t *testing.T) {
+		prepared := prepareWith(t, "claude", map[string]string{
+			"started_config_hash": "already-started", "session_key": "k1", sessionpkg.SystemPromptSessionKeyMetadataKey: "k1",
+		}, nil, true, noWork)
+		if prepared.cfg.Nudge != "" || prepared.cfg.PromptSuffix != "" {
+			t.Fatalf("caller's wake = suffix %q, nudge %q; want nothing typed", prepared.cfg.PromptSuffix, prepared.cfg.Nudge)
+		}
+		if prepared.cfg.SystemPrompt != "Base worker prompt" || prepared.cfg.Env[startupPromptDeliveredEnv] != "1" {
+			t.Fatalf("caller's wake = system prompt %q, marker %q; want the file to ride, marked delivered", prepared.cfg.SystemPrompt, prepared.cfg.Env[startupPromptDeliveredEnv])
+		}
+		if got, ok := recorded(prepared); ok {
+			t.Fatalf("caller's wake commit writes the record %q, want it left alone", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		work openWorkProbe
+	}{
+		{name: "work found waiting at the start", work: func(sessionpkg.Info) (bool, error) { return true, nil }},
+		{name: "a work read that fails", work: func(sessionpkg.Info) (bool, error) { return false, errors.New("store unreachable") }},
+		{name: "no work probe", work: nil},
+	} {
+		t.Run("a caller's wake types the opener on "+tc.name, func(t *testing.T) {
+			var probes []openWorkProbe
+			if tc.work != nil {
+				probes = append(probes, tc.work)
+			}
+			prepared := prepareWith(t, "claude", map[string]string{
+				"started_config_hash": "already-started", "session_key": "k1", sessionpkg.SystemPromptSessionKeyMetadataKey: "k1",
+			}, nil, true, probes...)
+			if want := phase2Beacon(prepared) + "\n\nnudge-claude"; prepared.cfg.Nudge != want {
+				t.Fatalf("wake nudge = %q, want the opener %q", prepared.cfg.Nudge, want)
+			}
+		})
+	}
+
+	t.Run("a caller's wake of an older conversation still replays the prompt", func(t *testing.T) {
+		prepared := prepareWith(t, "claude", map[string]string{
+			"started_config_hash": "already-started", "session_key": "k2", sessionpkg.SystemPromptSessionKeyMetadataKey: "k1",
+		}, nil, true, noWork)
+		if want := "Base worker prompt" + startupPromptNudgeSeparator + "nudge-claude"; prepared.cfg.Nudge != want {
+			t.Fatalf("caller's wake nudge = %q, want the replay %q", prepared.cfg.Nudge, want)
+		}
+	})
+
 	t.Run("wake of an older conversation replays the prompt", func(t *testing.T) {
 		prepared := prepare(t, "claude", map[string]string{
 			"started_config_hash": "already-started", "session_key": "k2", sessionpkg.SystemPromptSessionKeyMetadataKey: "k1",
@@ -369,7 +423,7 @@ func TestReconcilerSystemPromptConversationRecordAndWakeOpener(t *testing.T) {
 			off := *tp.ResolvedProvider
 			off.SystemPromptFileFlag = ""
 			tp.ResolvedProvider = &off
-		})
+		}, false)
 		if prepared.cfg.SystemPrompt != "" {
 			t.Fatalf("SystemPrompt = %q, want none with the flag switched off", prepared.cfg.SystemPrompt)
 		}
@@ -390,6 +444,77 @@ func TestReconcilerSystemPromptConversationRecordAndWakeOpener(t *testing.T) {
 			t.Fatalf("commit records %q (written %v), want the stale record cleared", got, ok)
 		}
 	})
+}
+
+// A caller's wake reads the session's assigned work live where the start
+// prepares its launch (liveOpenWorkProbe): legacy's prepare through the
+// reconcile's dispatch option sources, and v2's through prepareRow. Work
+// routed after the pass read the seat still types the opener into a
+// system-prompt conversation, and a session with no work assigned resumes
+// with nothing typed.
+func TestCallerWakeReadsAssignedWorkLiveAtTheStart(t *testing.T) {
+	prevProbe := staleResumeKeyProbe
+	staleResumeKeyProbe = func([]string, string, string, string) (present, probeable bool) { return true, true }
+	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
+
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	tc := phase2ProviderCaseForFamily(t, "claude")
+	for _, path := range []string{"legacy", "v2"} {
+		for _, routed := range []bool{false, true} {
+			name := path + "/no work routed"
+			if routed {
+				name = path + "/work routed after the pass read the seat"
+			}
+			t.Run(name, func(t *testing.T) {
+				store := beads.NewMemStore()
+				session, err := store.Create(beads.Bead{Title: "phase2-claude", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{
+					"session_name": "phase2-claude", "template": "worker",
+					"started_config_hash": "already-started", "session_key": "k1", sessionpkg.SystemPromptSessionKeyMetadataKey: "k1",
+				}})
+				if err != nil {
+					t.Fatalf("Create session bead: %v", err)
+				}
+				info := sessiontest.SeedBead(t, session)
+				sw := testSeatWork("", nil, store, nil)
+				if has, err := sessionHasOpenAssignedWorkForConfigInfo(sw, info); err != nil || has {
+					t.Fatalf("the pass's read = %v (err %v), want no work yet", has, err)
+				}
+				if routed {
+					if _, err := store.Create(beads.Bead{Title: "routed task", Type: "task", Assignee: session.ID}); err != nil {
+						t.Fatalf("Create work bead: %v", err)
+					}
+					if has, err := sessionHasOpenAssignedWorkForConfigInfo(sw, info); err != nil || has {
+						t.Fatalf("the pass's snapshot after the routing = %v (err %v), want it stale, so only a live read finds the work", has, err)
+					}
+				}
+				tp := phase2TemplateParams(t, tc, "Worker role prompt")
+				var prepared *preparedStart
+				switch path {
+				case "legacy":
+					prepared, err = prepareStartCandidateForCity(startCandidate{info: info, tp: tp, callerWake: true},
+						"", "", &config.City{}, nil, store, &clock.Fake{Time: now}, io.Discard, nil, reconcileDispatchOptionSources(startExecutionOptions{}, sw))
+				case "v2":
+					reads := effectReads{city: store, legs: sw.Legs()}
+					w := &World{Env: &reconcileEnv{Cfg: &config.City{}}}
+					launch, choiceErr := launchWorkDirChoiceOf(reads, w, info, tp)
+					if choiceErr != nil {
+						t.Fatalf("launchWorkDirChoiceOf: %v", choiceErr)
+					}
+					prepared, err = prepareRow(reads, w, info, tp, launch, sessTranscriptPresent, true)
+				}
+				if err != nil {
+					t.Fatalf("%s prepare: %v", path, err)
+				}
+				want := ""
+				if routed {
+					want = phase2Beacon(prepared) + "\n\nnudge-claude"
+				}
+				if prepared.cfg.Nudge != want || prepared.cfg.PromptSuffix != "" {
+					t.Fatalf("caller's wake = suffix %q, nudge %q; want nudge %q", prepared.cfg.PromptSuffix, prepared.cfg.Nudge, want)
+				}
+			})
+		}
+	}
 }
 
 // A Claude session's launch reads the runtime the session runs on as its

@@ -246,7 +246,8 @@ func TestStartupPromptContractWorkerResumeCarriesPromptInNudgeNotArgv(t *testing
 // conversation's recorded system prompt holds it: a resume of a conversation
 // begun without the record, and every worker resume of one, wake_mode=fresh
 // included. A reconciler fresh start's first message and a wake of a recorded
-// conversation are the opener.
+// conversation are the opener, and a worker resume of a recorded
+// conversation, which is a caller's, types nothing.
 func TestStartupPromptContractSystemPromptRidesEveryLaunch(t *testing.T) {
 	prevProbe := staleResumeKeyProbe
 	staleResumeKeyProbe = func([]string, string, string, string) (present, probeable bool) { return true, true }
@@ -265,13 +266,14 @@ func TestStartupPromptContractSystemPromptRidesEveryLaunch(t *testing.T) {
 	modes := []struct {
 		mode launchMode
 		// opener says the reconciler's first turn is the opener alone, and
-		// workerOpener the worker resolvers'; otherwise it replays the prompt.
-		opener, workerOpener bool
+		// workerNothing that the worker resolvers type nothing; otherwise the
+		// launch replays the prompt.
+		opener, workerNothing bool
 	}{
 		{mode: launchModes[0], opener: true},
 		{mode: launchModes[1]},
 		{mode: launchModes[2], opener: true},
-		{mode: launchMode{name: "resume of a system-prompt conversation", startedHash: "cfg", sessionKey: "warm", systemPromptKey: "warm"}, opener: true, workerOpener: true},
+		{mode: launchMode{name: "resume of a system-prompt conversation", startedHash: "cfg", sessionKey: "warm", systemPromptKey: "warm"}, opener: true, workerNothing: true},
 	}
 	for _, builder := range builders {
 		for _, m := range modes {
@@ -279,9 +281,9 @@ func TestStartupPromptContractSystemPromptRidesEveryLaunch(t *testing.T) {
 				// The worker resolvers resume; a first start is the reconciler's.
 				continue
 			}
-			wantOpener := m.opener
+			wantOpener, wantNothing := m.opener, false
 			if builder.name != "reconciler" {
-				wantOpener = m.workerOpener
+				wantOpener, wantNothing = false, m.workerNothing
 			}
 			t.Run(builder.name+"/"+m.mode.name, func(t *testing.T) {
 				cfg := builder.build(t, city, m.mode, contractPromptBody)
@@ -294,6 +296,12 @@ func TestStartupPromptContractSystemPromptRidesEveryLaunch(t *testing.T) {
 				turn := cfg.Nudge
 				if cfg.PromptSuffix != "" {
 					turn = shellquote.Split(cfg.PromptSuffix)[0]
+				}
+				if wantNothing {
+					if turn != "" {
+						t.Errorf("first turn = %q, want nothing typed", abbreviate(turn))
+					}
+					return
 				}
 				if got := strings.Contains(turn, contractPromptBody); got == wantOpener {
 					t.Errorf("first turn carries the prompt = %v, want %v (turn %q)", got, !wantOpener, abbreviate(turn))
@@ -311,7 +319,8 @@ func TestStartupPromptContractSystemPromptRidesEveryLaunch(t *testing.T) {
 // session provider is built: GC_SESSION over city.toml's [session] provider.
 // On k8s a resume replays the prompt, even into a conversation the record
 // names, because no file rides; subprocess, which cannot carry a nudge, gets no
-// delivery; tmux over a city.toml runtime passes the file and types the opener.
+// delivery; tmux over a city.toml runtime passes the file and, the resume
+// being a caller's, types nothing.
 func TestStartupPromptContractWorkerResumeFollowsTheSessionRuntime(t *testing.T) {
 	recorded := launchMode{name: "resume of a system-prompt conversation", startedHash: "cfg", sessionKey: "warm", systemPromptKey: "warm"}
 	for _, tc := range []struct {
@@ -336,8 +345,8 @@ func TestStartupPromptContractWorkerResumeFollowsTheSessionRuntime(t *testing.T)
 					if !strings.Contains(cfg.SystemPrompt, contractPromptBody) || cfg.SystemPromptFileFlag != "--append-system-prompt-file" {
 						t.Fatalf("system prompt = %q via %q, want the prompt via Claude's flag", abbreviate(cfg.SystemPrompt), cfg.SystemPromptFileFlag)
 					}
-					if strings.Contains(cfg.Nudge, contractPromptBody) || !strings.HasSuffix(cfg.Nudge, startupOpenerInstruction) || !marked {
-						t.Fatalf("nudge = %q, marked %v; want only the opener, marked delivered", abbreviate(cfg.Nudge), marked)
+					if cfg.Nudge != "" || !marked {
+						t.Fatalf("nudge = %q, marked %v; want nothing typed, marked delivered", abbreviate(cfg.Nudge), marked)
 					}
 				case tc.wantNone:
 					if cfg.SystemPrompt != "" || cfg.SystemPromptFileFlag != "" || strings.Contains(cfg.Nudge, contractPromptBody) || marked {

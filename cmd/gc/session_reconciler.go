@@ -2055,7 +2055,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// Starts and launch-drift relaunches read the same dispatch option sources, so
 	// a relaunch applies the trigger-bead pins its fresh start would.
 	dispatchSources := reconcileDispatchOptionSources(reconcileOpts, sw)
-	effectiveStartOptions = append(append([]startExecutionOption(nil), effectiveStartOptions...), withClaimedWorkProbe(dispatchSources.claimedWork))
+	effectiveStartOptions = append(append([]startExecutionOption(nil), effectiveStartOptions...), withClaimedWorkProbe(dispatchSources.claimedWork), withOpenWorkProbe(dispatchSources.openWork))
 	if startupTimeout <= 0 && cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 	}
@@ -4993,6 +4993,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				tp:         target.tp,
 				order:      len(startCandidates),
 				configured: configuredNames[name],
+				callerWake: wakeRestsOnCaller(decision.Reason, decision.HasAssignedWork || decision.AssignedWorkBeadID != "", explicitWakePendingInfo(target.info)),
 			})
 		}
 
@@ -7528,6 +7529,25 @@ type claimedWorkProbe func(info sessionpkg.Info) (bool, error)
 type dispatchOptionSources struct {
 	trigger     warmClaimTriggerResolver
 	claimedWork claimedWorkProbe
+	// openWork reads live whether open or in-progress work is assigned to a
+	// session (liveOpenWorkProbe): a resume for a caller's wake types nothing
+	// only when it answers no.
+	openWork openWorkProbe
+}
+
+// openWorkProbe reports whether open or in-progress work is assigned to the
+// session described by info, read live.
+type openWorkProbe func(info sessionpkg.Info) (bool, error)
+
+// liveOpenWorkProbe is an openWorkProbe over sw's legs, which reads the
+// session's assigned work afresh (SeatWork.fresh) at each call, so a routing
+// written before a caller's wake is seen even when the pass's work snapshot
+// predates it.
+func liveOpenWorkProbe(sw *SeatWork) openWorkProbe {
+	return func(info sessionpkg.Info) (bool, error) {
+		cfg := sw.Legs().cfg
+		return sessionHasOpenAssignedWorkForConfigInfo(sw.fresh(releaseScope(info, cfg)), info)
+	}
 }
 
 // reconcileDispatchOptionSources returns the dispatch option sources a reconcile
@@ -7540,6 +7560,9 @@ func reconcileDispatchOptionSources(opts startExecutionOptions, sw *SeatWork) di
 	sources := opts.dispatchOptionSources
 	if sources.claimedWork == nil {
 		sources.claimedWork = reachableClaimedWorkProbe(sw)
+	}
+	if sources.openWork == nil {
+		sources.openWork = liveOpenWorkProbe(sw)
 	}
 	return sources
 }
