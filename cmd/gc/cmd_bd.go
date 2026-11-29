@@ -103,8 +103,8 @@ invocation the generated work query builds, not with all of "bd ready" —
 "gc ready --help" lists what it takes. A city that relocates no class is
 unaffected.
 
-All arguments after "gc bd" are forwarded to bd unchanged, with two
-exceptions. A "list" that filters on the wisps (ephemeral) tier —
+All arguments after "gc bd" are forwarded to bd unchanged, apart from the
+flags gc adds below. A "list" that filters on the wisps (ephemeral) tier —
 "--type=molecule", "--type=wisp", "--mol-type", "--wisp-type" — also gets
 "--include-infra". bd skips that tier on any list without the flag, so those
 filters would otherwise return [] and exit 0 on a ledger full of live
@@ -117,7 +117,13 @@ edits the reconciler's own state. Each exclusion is dropped when the argv
 already names what it would hide ("--type session", "--label
 order-tracking") or already excludes it. The label exclusion is also
 dropped when "--skip-labels" is set, which bd will not combine with
-"--exclude-label". "heartbeat
+"--exclude-label". A filter that bd reads as one comma-separated value,
+"--status" on "list" (or its alias "--state"), "search" and "human list",
+or "--id" on "list" and "count", also gets one flag that carries all of its
+values when the argv gives it more than once with different values, none
+of them empty: "list --status=open --status=in_progress" reaches bd with
+"--status=open,in_progress" added. OSS bd keeps only one value of such a
+flag, so it would otherwise list the rows of one status and exit 0. "heartbeat
 <issue-id>" forwards to bd's native heartbeat, which refreshes the claim's
 lease and fails loudly when the caller no longer owns it. "show <id>
 --watch" (or "show --current --watch", or the "view" alias) is served by gc
@@ -491,6 +497,11 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// order-tracking beads, which bd would otherwise list as claimable work.
 	// See bd_ready_internal.go.
 	bdArgs = rewriteBdReadyInternalArgs(bdArgs)
+
+	// A comma-list filter given more than once (`list --status=open
+	// --status=in_progress`) gets one flag carrying all of its values, which
+	// bd would otherwise narrow to one with exit 0. See bd_repeated_filter.go.
+	bdArgs = rewriteBdRepeatedFilterArgs(bdArgs)
 
 	// Refuse a dropped --set-metadata pair before any store work, so nothing is
 	// written and the exit code is honest. bd applies the subset and exits 0.
