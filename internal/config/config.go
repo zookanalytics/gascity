@@ -3140,8 +3140,9 @@ type DaemonConfig struct {
 	TickDebounce string `toml:"tick_debounce,omitempty"`
 	// AutoPruneWorkerDir is the city-wide switch for removing a session's
 	// worker_dir (agent worktree) when the session's record closes. Which
-	// sessions remove theirs is each agent's prune_worker_dir; unset, only a
-	// pool-managed session's folder goes.
+	// sessions remove theirs is each agent's prune_worker_dir; unset, only
+	// the folder of a pool-managed session that is not a configured named
+	// session goes.
 	// Removal is gated on: path lives under the city's .gc/worktrees/ tree,
 	// not a managed worktree (one gc worktree ensure provisioned, which only
 	// its owner removes), no live process working in it, clean working tree,
@@ -3748,8 +3749,9 @@ type Agent struct {
 	WorkDir string `toml:"work_dir,omitempty"`
 	// PruneWorkerDir controls whether gc removes a session's worker_dir, the
 	// working directory work_dir gives it, when the session's record closes.
-	// Nil (unset) removes the folder of a pool-managed session and keeps any
-	// other session's, such as one gc session new starts. The controller
+	// Nil (unset) removes the folder of a pool-managed session that is not a
+	// configured named session, and keeps any other session's, such as one
+	// gc session new starts. The controller
 	// removes it when it sees the record close, whichever command, API call
 	// or reconciler closed it, so a session that closes while no controller
 	// runs keeps its folder. Removal keeps the safety gates

@@ -111,11 +111,17 @@ func (c *closedWorkerDirCity) closeAsAnotherProcess(eventType, actor, id string)
 
 var poolSession = map[string]string{"pool_managed": "true", "session_origin": ""}
 
+// namedPoolSession is a configured named session whose row still carries a
+// pool marker, as a seat the named session took over does until the sync
+// clears it.
+var namedPoolSession = map[string]string{"pool_managed": "true", "session_origin": "named", sessionpkg.NamedSessionMetadataKey: "true"}
+
 // TestSessionCloseRemovesTheWorkerDirItsAgentAsksFor pins the controller's
 // one worker_dir step on a session close its bead event watcher sees: with
-// nothing set, a pool session's folder goes and a hand-started session's
-// stays; an agent's prune_worker_dir decides either way; and
-// auto_prune_worker_dir = false keeps every folder.
+// nothing set, an unnamed pool seat's folder goes, and a hand-started
+// session's and a configured named session's stay, pool marker or not; an
+// agent's prune_worker_dir decides either way; and auto_prune_worker_dir =
+// false keeps every folder.
 func TestSessionCloseRemovesTheWorkerDirItsAgentAsksFor(t *testing.T) {
 	yes, no := true, false
 	for _, tc := range []struct {
@@ -129,6 +135,8 @@ func TestSessionCloseRemovesTheWorkerDirItsAgentAsksFor(t *testing.T) {
 		{name: "a hand-started session of an agent that sets nothing", stays: true},
 		{name: "a hand-started session of an agent that prunes", agent: &yes},
 		{name: "a pool session of an agent that keeps", meta: poolSession, agent: &no, stays: true},
+		{name: "a configured named session with a pool marker, of an agent that sets nothing", meta: namedPoolSession, stays: true},
+		{name: "a configured named session with a pool marker, of an agent that prunes", meta: namedPoolSession, agent: &yes},
 		{name: "an agent that prunes in a city that keeps every folder", agent: &yes, cityOff: true, stays: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -178,8 +178,12 @@ func worktreeRereadBlocksPrune(workerDir string, liveness worktreeLivenessInputs
 
 // closedSessionPrunesWorkerDir reports whether the closing session's
 // worker_dir is removed: its agent's prune_worker_dir, else whether the
-// session is pool-managed, since a pool session's folder goes and any other
-// session's stays. The agent is resolved as the session was built
+// session is an unnamed pool seat, pool-managed and no configured named
+// session (isNamedSessionInfo), since a pool seat's folder goes and any other
+// session's stays. A configured named session that still carries a pool
+// marker keeps its folder: the sync that clears the marker need not have run
+// before a command or the API closes the row. The agent is resolved as the
+// session was built
 // (sessionWakeResolveAgentInfo), which finds a rig's stamped copy of a
 // scope = "rig" agent; a template the config no longer has sets nothing.
 // Whether the removal is safe is the caller's to check.
@@ -187,7 +191,7 @@ func closedSessionPrunesWorkerDir(info sessionpkg.Info, cfg *config.City) bool {
 	if agent := sessionWakeResolveAgentInfo(info, cfg); agent != nil && agent.PruneWorkerDir != nil {
 		return *agent.PruneWorkerDir
 	}
-	return isPoolManagedSessionInfo(info)
+	return isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info)
 }
 
 // nestedCheckoutRefusal reports why workerDir must stay because a repository

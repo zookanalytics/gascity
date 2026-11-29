@@ -23,7 +23,7 @@
         },
         "prune_worker_dir": {
           "type": "boolean",
-          "description": "PruneWorkerDir controls whether gc removes a session's worker_dir, the\nworking directory work_dir gives it, when the session's record closes.\nNil (unset) removes the folder of a pool-managed session and keeps any\nother session's, such as one gc session new starts. The controller\nremoves it when it sees the record close, whichever command, API call\nor reconciler closed it, so a session that closes while no controller\nruns keeps its folder. Removal keeps the safety gates\n[daemon] auto_prune_worker_dir lists, and auto_prune_worker_dir = false\nkeeps every session's folder."
+          "description": "PruneWorkerDir controls whether gc removes a session's worker_dir, the\nworking directory work_dir gives it, when the session's record closes.\nNil (unset) removes the folder of a pool-managed session that is not a\nconfigured named session, and keeps any other session's, such as one\ngc session new starts. The controller\nremoves it when it sees the record close, whichever command, API call\nor reconciler closed it, so a session that closes while no controller\nruns keeps its folder. Removal keeps the safety gates\n[daemon] auto_prune_worker_dir lists, and auto_prune_worker_dir = false\nkeeps every session's folder."
         },
         "tmux_alias": {
           "type": "string",

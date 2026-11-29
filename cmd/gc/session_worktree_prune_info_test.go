@@ -580,19 +580,22 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_LiveTakesPrecedenceOverGitState(t *tes
 
 // TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheAgentsSetting pins what
 // decides whether a closing session's folder goes: its agent's
-// prune_worker_dir, whose default removes a pool-managed session's folder and
-// keeps a manual one's, and auto_prune_worker_dir = false, which keeps every
-// folder.
+// prune_worker_dir, whose default removes an unnamed pool seat's folder and
+// keeps a manual one's and a configured named session's, pool marker or not,
+// and auto_prune_worker_dir = false, which keeps every folder.
 func TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheAgentsSetting(t *testing.T) {
 	yes, no := true, false
 	for _, tc := range []struct {
 		name      string
 		manual    bool  // a session gc session new starts, not pool-managed
+		named     bool  // a configured named session that still carries a pool marker
 		agent     *bool // the agent's prune_worker_dir
 		cityOff   bool  // [daemon] auto_prune_worker_dir = false
 		wantPrune bool
 	}{
 		{name: "a pool-managed session of an agent that sets nothing", wantPrune: true},
+		{name: "a configured named session with a pool marker, of an agent that sets nothing", named: true},
+		{name: "a configured named session with a pool marker, of an agent that prunes", named: true, agent: &yes, wantPrune: true},
 		{name: "a manual session of an agent that sets nothing", manual: true},
 		{name: "a manual session of an agent that prunes", manual: true, agent: &yes, wantPrune: true},
 		{name: "a pool-managed session of an agent that keeps", agent: &no},
@@ -607,6 +610,10 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheAgentsSetting(t *testing.T) 
 			info := fx.sessionInfo()
 			if tc.manual {
 				info.SessionOrigin = "manual"
+			}
+			if tc.named {
+				info.PoolManaged = true
+				info.ConfiguredNamedSession = true
 			}
 			rigProbe := &fakeGitProbe{isRepo: true}
 			fx.setProbe(fx.rigRoot, rigProbe)
