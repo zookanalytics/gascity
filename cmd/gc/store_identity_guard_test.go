@@ -27,7 +27,6 @@ var reviewedStoreIdentitySites = map[string]beadstest.IdentitySite{
 	"build_desired_state.go newTracedReadyDemandCache map-key":              {Count: 2, Reason: "makes readyDemandCache's raw-store-keyed maps; T9"},
 	"build_desired_state.go readyDemandCache.entry map-key":                 {Count: 1, Reason: "looks up readyDemandCache's raw-store-keyed map; T9"},
 	"by_id_store_route.go classRoutedStoreForIDIn eq":                       {Count: 1, Reason: "the routes' raw class store == the raw work store (nothing relocated); T7h by-id residency"},
-	"city_runtime.go sweepOrphanedOrderTrackingAtBoot eq":                   {Count: 1, Reason: "the raw orders store != the raw work store at boot; T7h order sweeps"},
 	"city_runtime_v2.go sameClassStore eq":                                  {Count: 1, Reason: "v2's own == over raw stores; T9"},
 	"city_status_snapshot.go diagnosticPtr eq":                              {Count: 1, Reason: "not a store: BeadsDiagnostic.Store is the backend name"},
 	"city_stores.go storageRoutes.mintBindings map-key":                     {Count: 1, Reason: "the router groups the routes' raw class stores into bindings (allowlisted mint file); stays raw"},
