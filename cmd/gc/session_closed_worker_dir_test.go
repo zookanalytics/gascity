@@ -407,17 +407,32 @@ func TestSessionCloseMovesTheFolderAsideBeforeItsLastRead(t *testing.T) {
 }
 
 // TestSessionCloseHoldsTheSlotsNextSessionUntilTheFolderIsGone pins the step's
-// hold on the closed session's names: the slot's next session, created under
-// the same session name's lock (session.WithCitySessionIdentifierLocks), comes
-// after the step's last list of the open sessions, waits until the folder is
-// gone, and starts in a fresh one, where the draft it writes stays.
+// hold on the closed session's names for the slot's next session, as the pool
+// creator makes it: a fresh session name, the slot's identity as its agent
+// name, which the closed row records too, and the locks
+// poolSessionCreateLockIdentifiers names. Created after the step's last list
+// of the open sessions, just before the removal, it waits on the identity's
+// lock until the folder is gone, and starts in a fresh one, where the draft it
+// writes stays.
 func TestSessionCloseHoldsTheSlotsNextSessionUntilTheFolderIsGone(t *testing.T) {
 	c := newClosedWorkerDirCity(t)
-	b, dir := c.open(poolSession)
-	name := c.info(b.ID).SessionName
+	const template, slot = "demo/helper", "demo/helper-1"
+	identifiers, err := derivePoolSessionIdentifiers(c.cfg, template, poolSessionCreateIdentity{AgentName: slot, Slot: 1, TransientSlot: true}, "")
+	if err != nil {
+		t.Fatalf("derivePoolSessionIdentifiers: %v", err)
+	}
+	lockIDs := poolSessionCreateLockIdentifiers(identifiers, slot, "")
+	slotSession := func(beadID string) map[string]string {
+		meta := maps.Clone(poolSession)
+		meta["agent_name"] = slot
+		meta["session_name"] = PoolSessionName(template, beadID)
+		return meta
+	}
+	b, dir := c.open(slotSession("gc-prev"))
 	draft := filepath.Join(dir, "draft.txt")
 	startNext := func() error {
-		c.sessionIn(c.feed.cache, name, dir, maps.Clone(poolSession))
+		next := slotSession("gc-next")
+		c.sessionIn(c.feed.cache, next["session_name"], dir, next)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -433,16 +448,18 @@ func TestSessionCloseHoldsTheSlotsNextSessionUntilTheFolderIsGone(t *testing.T) 
 		}
 		return removalHookProbe{gitProbe: gp, before: func() {
 			removing = true
-			held, err := citySessionIdentifierLockHeld(c.cityDir, name)
-			if errors.Is(err, os.ErrNotExist) {
-				held, err = false, nil // nothing has made the city's lock directory
-			}
-			if err != nil {
-				t.Fatalf("probing the lock on %s: %v", name, err)
-			}
-			if held {
-				waited = true // the next session's create waits for the step
-				return
+			for _, id := range lockIDs {
+				held, err := citySessionIdentifierLockHeld(c.cityDir, id)
+				if errors.Is(err, os.ErrNotExist) {
+					held, err = false, nil // nothing has made the city's lock directory
+				}
+				if err != nil {
+					t.Fatalf("probing the lock on %s: %v", id, err)
+				}
+				if held {
+					waited = true // the next session's create waits for the step
+					return
+				}
 			}
 			if err := startNext(); err != nil {
 				t.Fatalf("starting the next session: %v", err)
@@ -456,10 +473,11 @@ func TestSessionCloseHoldsTheSlotsNextSessionUntilTheFolderIsGone(t *testing.T) 
 	if !removing {
 		t.Fatal("the step never removed the folder; the scenario is vacuous")
 	}
-	if waited {
-		if err := sessionpkg.WithCitySessionIdentifierLocks(c.cityDir, []string{name}, startNext); err != nil {
-			t.Fatalf("starting the next session: %v", err)
-		}
+	if !waited {
+		t.Fatalf("the slot's next session was not held off the removal: the step held none of the locks its creator takes, %q", lockIDs)
+	}
+	if err := sessionpkg.WithCitySessionIdentifierLocks(c.cityDir, lockIDs, startNext); err != nil {
+		t.Fatalf("starting the next session: %v", err)
 	}
 	if _, err := os.Stat(draft); err != nil {
 		t.Fatalf("the next session's draft is gone: %v", err)
