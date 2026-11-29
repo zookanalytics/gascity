@@ -74,9 +74,9 @@ type worktreeLivenessInputs struct {
 	live        liveWorktreeState
 	sessionDirs []sessionWorkDir
 	// reread lists the open sessions' directories again just before the
-	// removal (worktreeRereadBlocksPrune), for a caller that does not hold
-	// back the sessions that could start in the folder while the probes run.
-	// Nil checks nothing more.
+	// removal (worktreeRereadBlocksPrune), so a session that starts in the
+	// folder while the probes run, under names the caller does not hold,
+	// keeps it. Nil checks nothing more.
 	reread func() ([]sessionWorkDir, error)
 }
 
@@ -161,10 +161,9 @@ func worktreeLivenessBlocksPrune(workerDir string, liveness worktreeLivenessInpu
 // worktreeRereadBlocksPrune reports whether the open sessions, listed again
 // through liveness.reread just before the removal, forbid removing workerDir,
 // the worktree of the closed session selfID, logging the reason to stderr when
-// they do. A session that started in the folder while the probes ran, such as
-// a pool slot's next session, records the folder from its row's creation,
-// before its runtime starts, so it keeps the folder. A list that does not read
-// keeps the folder too.
+// they do. A session that started in the folder while the probes ran records
+// the folder from its row's creation, before its runtime starts, so it keeps
+// the folder. A list that does not read keeps the folder too.
 func worktreeRereadBlocksPrune(workerDir string, liveness worktreeLivenessInputs, selfID string, stderr io.Writer) bool {
 	if liveness.reread == nil {
 		return false
@@ -585,13 +584,23 @@ func (cs *controllerState) reclaimClosedSessionWorkerDir(closed sessionpkg.Info)
 // reclaimClosedWorkerDir removes the worker_dir of the closed session row id
 // when its agent asks for it and every safety gate passes
 // (pruneAgentHomeWorktreeIfSafeInfo). It reads the row, which keeps its folder
-// when it reopened since or does not read, then gathers the liveness inputs:
-// the process-table walk, and the working directories every open session row
-// records (session.Store.ListAll, a row that lost its session label
-// included), listed again just before the removal (worktreeRereadBlocksPrune).
-// Both lists read the store, not the controller's cache, which holds a row
-// another process wrote only once that write's event arrives. An open-row
-// list that does not read, or reads only in part, keeps the folder.
+// when it reopened since or does not read, and leaves a worker_dir that is not
+// an absolute path to a checkout, since it holds nothing to remove. It then
+// gathers the liveness inputs: the process-table walk, and the working
+// directories every open session row records (session.Store.ListAll, a row
+// that lost its session label included), listed again just before the
+// removal (worktreeRereadBlocksPrune). Both lists read the store, not the
+// controller's cache, which holds a row another process wrote only once that
+// write's event arrives. An open-row list that does not read, or reads only
+// in part, keeps the folder.
+//
+// From the first list through the removal it holds the city's locks on the
+// closed row's session name, alias and identity
+// (session.WithCitySessionIdentifierLocks), the locks a session's creator
+// takes on the names it creates under. A pool slot's next session carries its
+// predecessor's names, so its row is in the store before the first list,
+// which keeps the folder, or is created once the folder is gone, and the
+// session starts in a fresh one. A lock that cannot be taken keeps the folder.
 func reclaimClosedWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cfg *config.City, stderr io.Writer) {
 	info, err := sessions.Get(id)
 	if err != nil {
@@ -599,6 +608,13 @@ func reclaimClosedWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cfg
 		return
 	}
 	if !info.Closed {
+		return
+	}
+	workerDir := strings.TrimSpace(sessionpkg.WorkerDirFromInfo(info))
+	if !filepath.IsAbs(workerDir) {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(workerDir, ".git")); err != nil {
 		return
 	}
 	openDirs := func() ([]sessionWorkDir, error) {
@@ -611,10 +627,16 @@ func reclaimClosedWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cfg
 		}
 		return openSessionWorkDirs(cityPath, open), nil
 	}
-	dirs, err := openDirs()
+	names := []string{info.SessionName, info.Alias, info.AgentName}
+	err = sessionpkg.WithCitySessionIdentifierLocks(cityPath, names, func() error {
+		dirs, err := openDirs()
+		if err != nil {
+			return fmt.Errorf("listing open sessions: %w", err)
+		}
+		pruneWorktree(info, cityPath, cfg, worktreeLivenessInputs{live: collectLiveWorktreeStateFn(), sessionDirs: dirs, reread: openDirs}, stderr)
+		return nil
+	})
 	if err != nil {
-		fmt.Fprintf(stderr, "worker_dir prune: not pruning closed session %s: listing open sessions: %v\n", id, err) //nolint:errcheck
-		return
+		fmt.Fprintf(stderr, "worker_dir prune: not pruning closed session %s: %v\n", id, err) //nolint:errcheck
 	}
-	pruneWorktree(info, cityPath, cfg, worktreeLivenessInputs{live: collectLiveWorktreeStateFn(), sessionDirs: dirs, reread: openDirs}, stderr)
 }

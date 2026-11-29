@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
@@ -241,9 +243,8 @@ func TestSessionCloseRunsTheWorkerDirStepOffTheWatcher(t *testing.T) {
 }
 
 // TestSessionCloseKeepsAFolderASessionOpenedSinceRecords pins the step's late
-// read: a session that opens in the folder after the reclaim listed the open
-// sessions, while it probes the folder, as a pool slot's next session can,
-// keeps it.
+// read: a session of another name that opens in the folder after the reclaim
+// listed the open sessions, while it probes the folder, keeps it.
 func TestSessionCloseKeepsAFolderASessionOpenedSinceRecords(t *testing.T) {
 	c := newClosedWorkerDirCity(t)
 	b, dir := c.open(poolSession)
@@ -263,6 +264,77 @@ func TestSessionCloseKeepsAFolderASessionOpenedSinceRecords(t *testing.T) {
 		t.Fatalf("prunes = %d, want 1", probed)
 	}
 	assertFolder(t, dir, true, "")
+}
+
+// removalHookProbe is a gitProbe whose WorktreeRemove runs before first.
+type removalHookProbe struct {
+	gitProbe
+	before func()
+}
+
+func (p removalHookProbe) WorktreeRemove(path string, force bool) error {
+	p.before()
+	return p.gitProbe.WorktreeRemove(path, force)
+}
+
+// TestSessionCloseHoldsTheSlotsNextSessionUntilTheFolderIsGone pins the step's
+// hold on the closed session's names: the slot's next session, created under
+// the same session name's lock (session.WithCitySessionIdentifierLocks), comes
+// after the step's last list of the open sessions, waits until the folder is
+// gone, and starts in a fresh one, where the draft it writes stays.
+func TestSessionCloseHoldsTheSlotsNextSessionUntilTheFolderIsGone(t *testing.T) {
+	c := newClosedWorkerDirCity(t)
+	b, dir := c.open(poolSession)
+	name := c.info(b.ID).SessionName
+	draft := filepath.Join(dir, "draft.txt")
+	startNext := func() error {
+		c.sessionIn(c.feed.cache, name, dir, maps.Clone(poolSession))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(draft, []byte("unsaved\n"), 0o644)
+	}
+	removing, waited := false, false
+	orig := newGitProbe
+	t.Cleanup(func() { newGitProbe = orig })
+	newGitProbe = func(path string) gitProbe {
+		gp := orig(path)
+		if !pathutil.SamePath(path, c.rigRoot) {
+			return gp
+		}
+		return removalHookProbe{gitProbe: gp, before: func() {
+			removing = true
+			held, err := citySessionIdentifierLockHeld(c.cityDir, name)
+			if errors.Is(err, os.ErrNotExist) {
+				held, err = false, nil // nothing has made the city's lock directory
+			}
+			if err != nil {
+				t.Fatalf("probing the lock on %s: %v", name, err)
+			}
+			if held {
+				waited = true // the next session's create waits for the step
+				return
+			}
+			if err := startNext(); err != nil {
+				t.Fatalf("starting the next session: %v", err)
+			}
+		}}
+	}
+	if err := c.feed.cache.Close(b.ID); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	c.feed.deliver()
+	if !removing {
+		t.Fatal("the step never removed the folder; the scenario is vacuous")
+	}
+	if waited {
+		if err := sessionpkg.WithCitySessionIdentifierLocks(c.cityDir, []string{name}, startNext); err != nil {
+			t.Fatalf("starting the next session: %v", err)
+		}
+	}
+	if _, err := os.Stat(draft); err != nil {
+		t.Fatalf("the next session's draft is gone: %v", err)
+	}
 }
 
 // TestSessionCloseReadsTheOpenSessionsFromTheStore pins that the step lists
