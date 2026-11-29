@@ -702,7 +702,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// code, matching the disclosure style #5162/#5167 established for the
 	// sibling relocated-class invariant.
 	if bdArgsReadOnly(bdArgs) {
-		fmt.Fprintf(stderr, "gc bd: answering from the %s store\n", scopeLabel(target)) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc bd: answering from the %s store\n", bdAnsweringStoreLabel(cfg, cityPath, target, bdArgs)) //nolint:errcheck // best-effort stderr
 	}
 
 	if provider := rawBeadsProviderForScope(target.ScopeRoot, cityPath); !providerUsesBdStoreContract(provider) {
@@ -1256,7 +1256,7 @@ func resolveBdScopeTarget(cfg *config.City, cityPath, rigName string, args []str
 		return execStoreTarget{}, fallbackErr
 	}
 	if gcRigDiscarded != "" {
-		fmt.Fprintf(stderr, "gc bd: warning: GC_RIG=%q does not name a bound rig in this city; ignoring it and answering from the %s store instead (the same value via --rig would exit 1)\n", gcRigDiscarded, scopeLabel(fallback)) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc bd: warning: GC_RIG=%q does not name a bound rig in this city; ignoring it and answering from the %s store instead (the same value via --rig would exit 1)\n", gcRigDiscarded, bdAnsweringStoreLabel(cfg, cityPath, fallback, args)) //nolint:errcheck // best-effort stderr
 	}
 	return fallback, nil
 }
@@ -1402,6 +1402,70 @@ func scopeLabel(t execStoreTarget) string {
 		return fmt.Sprintf("rig %q", t.RigName)
 	}
 	return t.ScopeKind
+}
+
+// bdAnsweringStoreLabel renders, as scopeLabel does, the store bd answers
+// bdArgs from when gc runs it for target. bd opens the store a --db value
+// names ahead of the one gc's environment selects, so an argv carrying --db
+// is named from that value: the city or the bound rig whose store it is, or,
+// quoted, the path bd opens when it names neither. bd resolves a relative
+// --db against its working directory, which is target's scope root and not
+// the directory gc was started in, so that path joins the value to the scope
+// root.
+func bdAnsweringStoreLabel(cfg *config.City, cityPath string, target execStoreTarget, bdArgs []string) string {
+	db, ok := bdArgsDBValue(bdArgs)
+	if !ok {
+		return scopeLabel(target)
+	}
+	path := db
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(target.ScopeRoot, path)
+	}
+	opened := normalizePathForCompare(path)
+	stores := []execStoreTarget{bdCityScopeTarget(cityPath, cfg)}
+	for _, rig := range cfg.Rigs {
+		if strings.TrimSpace(rig.Path) != "" {
+			stores = append(stores, bdRigScopeTarget(cityPath, rig))
+		}
+	}
+	for _, store := range stores {
+		if opened == normalizePathForCompare(filepath.Join(store.ScopeRoot, ".beads")) {
+			return scopeLabel(store)
+		}
+	}
+	return fmt.Sprintf("%q", path)
+}
+
+// bdArgsDBValue returns the --db value a bd argv passes, read as bd's flag
+// parser reads it: the last occurrence wins, and an empty value selects no
+// store. A token after "--" is not the flag, and neither is a token that a
+// value flag consumes, as far as bdflags lists the value flags of the argv's
+// verb.
+func bdArgsDBValue(bdArgs []string) (string, bool) {
+	valueFlags := bdflags.GlobalValueFlags()
+	if verb, _, ok := bdRelocatedClassVerb(bdArgs); ok {
+		if verbFlags := bdflags.ValueFlags(verb); verbFlags != nil {
+			valueFlags = verbFlags
+		}
+	}
+	db := ""
+	for i := 0; i < len(bdArgs); i++ {
+		arg := bdArgs[i]
+		switch {
+		case arg == "--":
+			return db, db != ""
+		case arg == "--db":
+			if i+1 < len(bdArgs) {
+				i++
+				db = bdArgs[i]
+			}
+		case strings.HasPrefix(arg, "--db="):
+			db = strings.TrimPrefix(arg, "--db=")
+		case valueFlags[arg]:
+			i++
+		}
+	}
+	return db, db != ""
 }
 
 func bdRigForArg(cfg *config.City, arg string) (config.Rig, bool) {
