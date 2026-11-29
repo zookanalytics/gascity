@@ -1014,7 +1014,7 @@ func TestCmdStopSupervisorManagedCityFailsClosedWhenControllerRestartsBeforeClai
 		20*time.Millisecond,
 		time.Millisecond,
 	)
-	var restarted *os.File
+	var restarted *lockedFile
 	t.Cleanup(func() {
 		if restarted != nil {
 			_ = restarted.Close()

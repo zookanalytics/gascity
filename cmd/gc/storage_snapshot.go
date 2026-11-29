@@ -292,7 +292,7 @@ func doStorageSnapshot(ctx context.Context, request storageOperatorRequest, opts
 	// The work store and the rigs are read in the maintenance window, under
 	// the controller lock; every snapshot takes the migration guard.
 	window := opts.Work || opts.Rigs
-	var lock *os.File
+	var lock *lockedFile
 	if window {
 		if !request.FleetStopped {
 			return fail(fmt.Errorf("--work and --rigs read stores only a stopped city may have opened by another process; pass --%s to attest that %s", storageFleetStoppedFlag, storageFleetStoppedAttestation))

@@ -533,7 +533,7 @@ var coTenantLocks struct {
 
 // coTenantLockEntry is one held co-tenant lock and how many holders share it.
 type coTenantLockEntry struct {
-	file *os.File
+	file *lockedFile
 	refs int
 }
 

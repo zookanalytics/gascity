@@ -126,19 +126,20 @@ func controllerSocketPath(cityPath string) string {
 }
 
 // acquireControllerLock takes an exclusive flock on .gc/controller.lock.
-// Returns the locked file (caller must defer Close) or an error if another
+// Returns the held lock (caller must defer Close) or an error if another
 // controller is already running.
-func acquireControllerLock(cityPath string) (*os.File, error) {
+func acquireControllerLock(cityPath string) (*lockedFile, error) {
 	path := filepath.Join(cityPath, ".gc", "controller.lock")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("opening controller lock: %w", err)
 	}
-	if _, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path}); err != nil {
+	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
+	if err != nil {
 		f.Close() //nolint:errcheck // closing after flock failure
 		return nil, errControllerAlreadyRunning
 	}
-	return f, nil
+	return &lockedFile{file: f, lock: lock}, nil
 }
 
 // startControllerSocket listens on a Unix socket at .gc/controller.sock.
@@ -1598,7 +1599,7 @@ func configReloadSummary(oldAgents, oldRigs, newAgents, newRigs int) string {
 // runtime a cache of its own.
 func runController(
 	cityPath string,
-	heldLock *os.File,
+	heldLock *lockedFile,
 	tomlPath string,
 	cfg *config.City,
 	configRev string,

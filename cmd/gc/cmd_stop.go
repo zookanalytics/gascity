@@ -262,7 +262,7 @@ func cmdStopJSONSequence(args []string, stdout, stderr io.Writer, force bool, js
 // meanwhile leaves the city unregistered rather than hand it back to a
 // supervisor that would relaunch it underneath. When a cap already handed the
 // city back before the stop began, the stop does not run.
-func stopUnservedRegisteredCity(cityPath string, cfg *config.City, lock *os.File, unregisterTx *supervisorUnregisterTransaction, run func(*config.City, loadedCityStopFlow) stopCommandOutcome) stopCommandOutcome {
+func stopUnservedRegisteredCity(cityPath string, cfg *config.City, lock *lockedFile, unregisterTx *supervisorUnregisterTransaction, run func(*config.City, loadedCityStopFlow) stopCommandOutcome) stopCommandOutcome {
 	if !unregisterTx.beginOwnStop() {
 		releaseControllerLock(lock)
 		return stopCommandOutcome{code: 1, cityPath: cityPath}
@@ -312,7 +312,7 @@ func stopAndConfirmUnservedRegisteredCity(cityPath string, cfg *config.City, for
 
 // releaseControllerLock releases the controller lock a stop holds (nil when
 // it holds none).
-func releaseControllerLock(lock *os.File) {
+func releaseControllerLock(lock *lockedFile) {
 	if lock != nil {
 		lock.Close() //nolint:errcheck // releasing the flock cannot fail meaningfully
 	}
@@ -1157,7 +1157,7 @@ func stopManagedRuntimeWithoutConfig(cityPath string, cfgErr error, stdout, stde
 // standalone controller for a city whose config does not load. On success the
 // returned lock, when non-nil, is the held controller lock: the caller must
 // keep it through provider shutdown and then Close it.
-func stopStandaloneControllerWithoutConfig(cityPath string, stdout io.Writer, force bool) (bool, *os.File, error) {
+func stopStandaloneControllerWithoutConfig(cityPath string, stdout io.Writer, force bool) (bool, *lockedFile, error) {
 	stopResult := tryStopControllerWithForce(cityPath, stdout, force)
 	switch stopResult.outcome {
 	case controllerStopAcknowledged:
@@ -1464,7 +1464,7 @@ func waitForControllerStop(cityPath string, timeout time.Duration) error {
 // when the city has no runtime dir, so no controller can have run there).
 // Losing the lock here means another controller started in between, so the
 // caller must not go on to retire the bead store underneath it.
-func claimStoppedControllerOwnership(cityPath string) (*os.File, error) {
+func claimStoppedControllerOwnership(cityPath string) (*lockedFile, error) {
 	if _, err := os.Stat(filepath.Join(cityPath, ".gc")); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -1493,12 +1493,13 @@ func claimStoppedControllerOwnership(cityPath string) (*os.File, error) {
 // being stopped released the lock itself as its last shutdown step, so holding
 // it here cannot block that controller's own shutdown.
 //
-// The lock is a non-blocking flock on a close-on-exec descriptor: it is
-// released by Close or process exit and is never inherited by provider
-// subprocesses. Callers must not call waitForControllerStop, ensureNoStandaloneController,
+// The lock is a non-blocking flock on a close-on-exec descriptor. Close
+// releases it at once (lockedFile), and process exit releases it once any
+// child forked just before the exit has exec'd. No provider subprocess holds
+// it past its own exec. Callers must not call waitForControllerStop, ensureNoStandaloneController,
 // or anything else that probes acquireControllerLock while holding it — a
 // second flock on a separate descriptor conflicts even within this process.
-func acquireStoppedControllerOwnership(cityPath string, timeout time.Duration) (*os.File, error) {
+func acquireStoppedControllerOwnership(cityPath string, timeout time.Duration) (*lockedFile, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}

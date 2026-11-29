@@ -922,7 +922,7 @@ func unregisterCityFromSupervisorWithForce(cityPath string, stdout, stderr io.Wr
 // when it had to wait for the supervisor to stop the city's controller, it
 // returns with the controller lock held (nil when nothing was waited on). The
 // caller must keep the lock through bead-store shutdown and then Close it.
-func unregisterCityFromSupervisorForStop(cityPath string, stdout, stderr io.Writer, commandName string, force bool, transaction *supervisorUnregisterTransaction) (bool, int, *os.File) {
+func unregisterCityFromSupervisorForStop(cityPath string, stdout, stderr io.Writer, commandName string, force bool, transaction *supervisorUnregisterTransaction) (bool, int, *lockedFile) {
 	return unregisterCityFromSupervisorRetainingOwnership(cityPath, stdout, stderr, commandName, supervisorUnregisterOptions{
 		Force:                     force,
 		transaction:               transaction,
@@ -938,7 +938,7 @@ func unregisterCityFromSupervisorWithOptions(cityPath string, stdout, stderr io.
 	return handled, code
 }
 
-func unregisterCityFromSupervisorRetainingOwnership(cityPath string, stdout, stderr io.Writer, commandName string, opts supervisorUnregisterOptions) (bool, int, *os.File) {
+func unregisterCityFromSupervisorRetainingOwnership(cityPath string, stdout, stderr io.Writer, commandName string, opts supervisorUnregisterOptions) (bool, int, *lockedFile) {
 	cityPath = normalizePathForCompare(cityPath)
 	entry, registered, err := registeredCityEntry(cityPath)
 	if err != nil {

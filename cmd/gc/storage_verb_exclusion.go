@@ -162,7 +162,7 @@ type storageVerbScope struct {
 // `gc storage preflight` runs the same ones. It refuses on each that stopping
 // the city does not lift, and reports the rest: the registration and the
 // running sessions, which taking the window ends.
-func acquireStorageVerbExclusion(request storageOperatorRequest, scope storageVerbScope) (*os.File, error) {
+func acquireStorageVerbExclusion(request storageOperatorRequest, scope storageVerbScope) (*lockedFile, error) {
 	cityPath := request.CityPath
 	if err := storageVerbRemoteStageRefusal(cityPath); err != nil {
 		return nil, err

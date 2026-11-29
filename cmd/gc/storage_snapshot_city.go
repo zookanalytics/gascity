@@ -834,7 +834,7 @@ func cityRestorePreconditions(request storageOperatorRequest, id string) (string
 // check every writer of the work store runs under it: no controller answers
 // on the city (infraMigrationForeignControllerPID). The caller closes the
 // lock when it exits.
-func acquireCityRestoreLock(request storageOperatorRequest) (*os.File, error) {
+func acquireCityRestoreLock(request storageOperatorRequest) (*lockedFile, error) {
 	lock, err := acquireStorageVerbExclusion(request, storageVerbScope{CityRestore: true})
 	if err != nil {
 		return nil, err
@@ -889,7 +889,7 @@ type cityRestoreRun struct {
 	id, to  string
 	// dir is the snapshot's directory.
 	dir       string
-	lock      *os.File
+	lock      *lockedFile
 	logPrefix string
 	stdout    io.Writer
 	stderr    io.Writer
@@ -1774,7 +1774,7 @@ type restoredStoreProof struct {
 // JSONL. It first proves the restored configuration serves every class from
 // the work store: a city the restore left split does not boot. An error is a
 // proof that could not run.
-func verifyRestoredCity(lock *os.File, cityPath, dir string, plan cityRestorePlan, logPrefix string, stderr io.Writer) (proof cityRestoreProof, err error) {
+func verifyRestoredCity(lock *lockedFile, cityPath, dir string, plan cityRestorePlan, logPrefix string, stderr io.Writer) (proof cityRestoreProof, err error) {
 	toml, err := cityTOMLFile(cityPath)
 	if err != nil {
 		return nil, err

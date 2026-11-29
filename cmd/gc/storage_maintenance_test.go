@@ -101,7 +101,7 @@ func controllerLockHeld(cityPath string) bool {
 
 // windowCity is a city directory with its controller lock held, as a writing
 // storage verb holds it.
-func windowCity(t *testing.T) (string, *os.File) {
+func windowCity(t *testing.T) (string, *lockedFile) {
 	t.Helper()
 	cityPath := recoveryCityPath(t)
 	lock, err := acquireControllerLock(cityPath)
@@ -113,7 +113,7 @@ func windowCity(t *testing.T) (string, *os.File) {
 }
 
 // openTestWindow opens a window on cityPath with an empty configuration.
-func openTestWindow(t *testing.T, lock *os.File, cityPath string, stderr *bytes.Buffer) (*migrationSourceWindow, error) {
+func openTestWindow(t *testing.T, lock *lockedFile, cityPath string, stderr *bytes.Buffer) (*migrationSourceWindow, error) {
 	t.Helper()
 	if stderr == nil {
 		stderr = &bytes.Buffer{}
