@@ -2265,6 +2265,23 @@ func (c *namedLadderCity) take(id, assignee string) {
 	}
 }
 
+// blockOn adds a depType edge from bead id onto a new task, open or closed.
+func (c *namedLadderCity) blockOn(id, depType string, open bool) {
+	c.t.Helper()
+	target, err := c.work.Create(beads.Bead{Title: depType + " target", Type: "task"})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	if !open {
+		if err := c.work.Close(target.ID); err != nil {
+			c.t.Fatal(err)
+		}
+	}
+	if err := c.work.DepAdd(id, target.ID, depType); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
 // nudgeTexts are the texts the seat was nudged with, in order.
 func (c *ladderCity) nudgeTexts() []string {
 	var out []string
@@ -2418,20 +2435,44 @@ func TestWorkLadderCarriesANamedSeatsReadyWork(t *testing.T) {
 }
 
 // A named seat that holds a claim is left to it: its hook hands that claim
-// back before any ready work, so no nudge could deliver the ready work. A
-// graph.v2 workflow root it holds is no such claim: the hook defers it to
-// serve the workflow's next step.
+// back before any ready work, so no nudge could deliver the ready work. The
+// claim's own edges decide whether the hook hands it back, not bd's readiness
+// projection: a claim whose blocker closed, whose open edges block nothing,
+// or that the projection reports blocked while its edges are met is handed
+// back too. A graph.v2 workflow root it holds is no such claim: the hook
+// defers it to serve the workflow's next step.
 func TestWorkLadderLeavesANamedSeatToTheClaimItHolds(t *testing.T) {
-	c := newNamedLadderCity(t)
-	held := c.assign("held", nil)
-	c.take(held, "lead")
-	c.assign("ready", nil)
-	c.run(25*time.Minute, 30*time.Second, nil)
-	if len(c.nudgedAt) != 0 || len(c.cell().Entries) != 0 {
-		t.Fatalf("nudges at %v, cell %+v; want the seat left to the claim it holds", c.nudgedAt, c.cell())
+	for name, edges := range map[string]func(c *namedLadderCity, claim string){
+		"with no blocker":                func(*namedLadderCity, string) {},
+		"whose blocker closed":           func(c *namedLadderCity, claim string) { c.blockOn(claim, "blocks", false) },
+		"whose open edge blocks nothing": func(c *namedLadderCity, claim string) { c.blockOn(claim, "tracks", true) },
+		"that bd's projection reports blocked": func(c *namedLadderCity, _ string) {
+			c.freeze()
+			blocked := true
+			c.frozen.AssignedWork[0].IsBlocked = &blocked
+		},
+		"blocked on an external target or one its store does not hold": func(c *namedLadderCity, claim string) {
+			for _, target := range []string{"external:other-rig:deploy", "gc-elsewhere"} {
+				if err := c.work.DepAdd(claim, target, "blocks"); err != nil {
+					c.t.Fatal(err)
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newNamedLadderCity(t)
+			held := c.assign("held", nil)
+			c.take(held, "lead")
+			c.assign("ready", nil)
+			edges(c, held)
+			c.run(25*time.Minute, 30*time.Second, nil)
+			if len(c.nudgedAt) != 0 || len(c.cell().Entries) != 0 {
+				t.Fatalf("nudges at %v, cell %+v; want the seat left to the claim it holds", c.nudgedAt, c.cell())
+			}
+		})
 	}
 
-	c = newNamedLadderCity(t)
+	c := newNamedLadderCity(t)
 	root := c.assign("workflow", map[string]string{
 		beadmeta.KindMetadataKey: beadmeta.KindWorkflow, beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
 	})
@@ -2444,9 +2485,10 @@ func TestWorkLadderLeavesANamedSeatToTheClaimItHolds(t *testing.T) {
 }
 
 // A claim its hook passes over leaves a named seat its ready work: a claim on
-// a hold, one bd reports blocked, one that excludes the seat, and mail. The
-// hook hands none of them back before the ready tiers, so the work routed to
-// the seat beside such a claim is nudged about.
+// a hold, one an open blocker holds back, whatever bd's readiness projection
+// says, one that excludes the seat, and mail. The hook hands none of them
+// back before the ready tiers, so the work routed to the seat beside such a
+// claim is nudged about.
 func TestWorkLadderNudgesANamedSeatPastAClaimItsHookPassesOver(t *testing.T) {
 	for name, claim := range map[string]func(c *namedLadderCity){
 		"on a hold": func(c *namedLadderCity) {
@@ -2457,11 +2499,19 @@ func TestWorkLadderNudgesANamedSeatPastAClaimItsHookPassesOver(t *testing.T) {
 			}
 			c.freeze()
 		},
-		"blocked": func(c *namedLadderCity) {
-			c.take(c.assign("blocked claim", nil), "lead")
+		"held back by an open blocker": func(c *namedLadderCity) {
+			id := c.assign("blocked claim", nil)
+			c.take(id, "lead")
+			c.blockOn(id, "blocks", true)
 			c.freeze()
-			blocked := true
-			c.frozen.AssignedWork[0].IsBlocked = &blocked
+		},
+		"gated on an open target the projection reports met": func(c *namedLadderCity) {
+			id := c.assign("gated claim", nil)
+			c.take(id, "lead")
+			c.blockOn(id, "waits-for", true)
+			c.freeze()
+			met := false
+			c.frozen.AssignedWork[0].IsBlocked = &met
 		},
 		"excluding the seat": func(c *namedLadderCity) {
 			c.take(c.assign("excluding claim", map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "lead"}), "lead")

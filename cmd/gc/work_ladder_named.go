@@ -11,6 +11,7 @@ package main
 // conversation are not the controller's to restart.
 
 import (
+	"errors"
 	"slices"
 	"strings"
 
@@ -50,17 +51,23 @@ type ladderNamedRow struct {
 	bead     beads.Bead
 	storeRef string
 	ready    bool
+	// reader is the store the summary read the row under.
+	reader beads.StoreReader
 }
 
 // newLadderNamedWork indexes s's work for the pass's named seats.
 func newLadderNamedWork(s *allocSummary) ladderNamedWork {
 	w := ladderNamedWork{routed: s.NamedRouted}
 	for i, b := range s.AssignedWork {
-		ref := ""
+		r := ladderNamedRow{bead: b}
 		if i < len(s.AssignedStoreRefs) {
-			ref = s.AssignedStoreRefs[i]
+			r.storeRef = s.AssignedStoreRefs[i]
 		}
-		w.assigned = append(w.assigned, ladderNamedRow{bead: b, storeRef: ref, ready: s.ReadyAssigned[storeScopedBeadKey{StoreRef: ref, ID: b.ID}]})
+		if i < len(s.AssignedStores) {
+			r.reader = s.AssignedStores[i]
+		}
+		r.ready = s.ReadyAssigned[storeScopedBeadKey{StoreRef: r.storeRef, ID: b.ID}]
+		w.assigned = append(w.assigned, r)
 	}
 	return w
 }
@@ -71,13 +78,9 @@ func newLadderNamedWork(s *allocSummary) ladderNamedWork {
 // (hookServesNamedSeat). A bead read on two legs is one piece of work. The
 // seat has none while it holds a claim its hook hands back before any ready
 // work (hookResumesNamedClaim), so a nudge could not deliver the ready work.
+// Its claims' dependencies are read only when it has ready work.
 func (p *ladderPass) namedReady(w ladderNamedWork, row beads.Bead) []ladderTarget {
 	ids := currentSessionAssigneeIdentities(row)
-	for _, r := range w.assigned {
-		if hookResumesNamedClaim(r.bead, ids) {
-			return nil
-		}
-	}
 	var ts []ladderTarget
 	seen := make(map[string]bool)
 	add := func(b beads.Bead, storeRef string) {
@@ -101,6 +104,14 @@ func (p *ladderPass) namedReady(w ladderNamedWork, row beads.Bead) []ladderTarge
 			add(r.Bead, r.StoreRef)
 		}
 	}
+	if len(ts) == 0 {
+		return nil
+	}
+	for _, r := range w.assigned {
+		if hookResumesNamedClaim(r, ids) {
+			return nil
+		}
+	}
 	return ts
 }
 
@@ -113,17 +124,55 @@ func hookServesNamedSeat(b beads.Bead, ids []string) bool {
 	return !hookClaimCandidateIsMessage(b) && !beadmeta.HasActiveHold(b.Labels) && !beadmeta.ExcludesClaimant(b.Metadata, ids...)
 }
 
-// hookResumesNamedClaim reports whether b is a claim the work query's
+// hookResumesNamedClaim reports whether r is a claim the work query's
 // crash-recovery tier hands back, before any ready work, to the named seat
 // whose current identities are ids: in_progress under one of them, a row its
-// hook serves (hookServesNamedSeat), not blocked, and no graph.v2 workflow
-// root, which that tier defers so the workflow's next step is served. Blocked
-// is bd's readiness projection (Bead.IsBlocked), and a row that carries none
-// reads as unblocked.
-func hookResumesNamedClaim(b beads.Bead, ids []string) bool {
-	return strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") &&
-		slices.Contains(ids, strings.TrimSpace(b.Assignee)) && hookServesNamedSeat(b, ids) &&
-		(b.IsBlocked == nil || !*b.IsBlocked) && !isGraphWorkflowAnchor(b)
+// hook serves (hookServesNamedSeat), no graph.v2 workflow root, which that
+// tier defers so the workflow's next step is served, and with no open blocker
+// (claimHasOpenBlocker). A blocker read that fails reads as none, as that
+// tier serves the claim when its own read fails.
+func hookResumesNamedClaim(r ladderNamedRow, ids []string) bool {
+	b := r.bead
+	if !strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") || !slices.Contains(ids, strings.TrimSpace(b.Assignee)) ||
+		!hookServesNamedSeat(b, ids) || isGraphWorkflowAnchor(b) {
+		return false
+	}
+	if r.reader == nil {
+		return true
+	}
+	blocked, err := claimHasOpenBlocker(r.reader, b.ID)
+	return err != nil || !blocked
+}
+
+// claimHasOpenBlocker reports whether bead id, read through r, has a blocker
+// that keeps the crash-recovery tier from handing it back
+// (internal/config's inProgressBlockedByEnrichmentScript): a blocks,
+// waits-for or conditional-blocks edge onto a bead r holds that is not
+// closed. That gate reads the edges, not bd's readiness projection
+// (Bead.IsBlocked), which a store may not carry. An "external:" target, or
+// one r does not hold, blocks nothing, as on a city with no class binding
+// (internal/readywork's blockerStatuses).
+func claimHasOpenBlocker(r beads.StoreReader, id string) (bool, error) {
+	deps, err := r.DepList(id, "down")
+	if err != nil {
+		return false, err
+	}
+	for _, dep := range deps {
+		target := strings.TrimSpace(dep.DependsOnID)
+		if !beads.IsReadyBlockingDependencyType(dep.Type) || strings.HasPrefix(target, "external:") {
+			continue
+		}
+		blocker, err := r.Get(target)
+		switch {
+		case errors.Is(err, beads.ErrNotFound):
+			continue
+		case err != nil:
+			return false, err
+		case !strings.EqualFold(strings.TrimSpace(blocker.Status), "closed"):
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // isGraphWorkflowAnchor reports whether b is a graph.v2 workflow root, which
