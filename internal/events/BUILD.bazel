@@ -91,6 +91,7 @@ go_test(
         "rotation_reader_test.go",
         "rotation_superseded_test.go",
         "rotation_test.go",
+        "rotation_unlock_unix_test.go",
         "rotation_watcher_test.go",
         "stream_cursor_test.go",
         "testenv_import_test.go",

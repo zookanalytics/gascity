@@ -1904,6 +1904,7 @@ go_test(
         "listener_child_failure_test.go",
         "live_pool_sessions_test.go",
         "load_city_config_snapshot_test.go",
+        "lock_close_unix_test.go",
         "loopback_port_hold_guard_linux_test.go",
         "loopback_port_hold_linux_test.go",
         "loopback_port_hold_other_test.go",

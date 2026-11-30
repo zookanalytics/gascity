@@ -150,6 +150,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/coordclass"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
@@ -902,7 +903,7 @@ func doStorageRecoverStranded(ctx context.Context, request storageOperatorReques
 	// (storage_verb_exclusion.go), and under a shared-store attestation every
 	// co-tenant's lock too; a dry run writes neither store.
 	sharedAttested := false
-	var controllerLock *os.File
+	var controllerLock *filelock.File
 	if !opts.DryRun {
 		controllerLock, err = acquireStorageVerbExclusion(request, storageVerbScope{})
 		if err != nil {

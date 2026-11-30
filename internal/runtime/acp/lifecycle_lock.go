@@ -3,7 +3,6 @@ package acp
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/gastownhall/gascity/internal/platform/filelock"
@@ -13,7 +12,8 @@ import (
 // lockLifecycle serializes sidecar and socket mutation across provider instances
 // and processes. This is a kernel-held coordination lock, not a liveness record.
 // Never unlink it: contenders must lock the same inode across incarnations.
-func (p *Provider) lockLifecycle(name string, nonblocking bool) (*os.File, error) {
+// The held lock's Close releases it and closes its file.
+func (p *Provider) lockLifecycle(name string, nonblocking bool) (*filelock.File, error) {
 	if err := runtime.EnsurePrivateDir(p.dir); err != nil {
 		return nil, err
 	}
@@ -22,7 +22,7 @@ func (p *Provider) lockLifecycle(name string, nonblocking bool) (*os.File, error
 	if err != nil {
 		return nil, fmt.Errorf("opening lifecycle lock for %q: %w", name, err)
 	}
-	lock, err := filelock.Acquire(f, filelock.Options{
+	held, err := filelock.AcquireFile(f, filelock.Options{
 		Mode:        filelock.Exclusive,
 		NonBlocking: nonblocking,
 		Label:       path,
@@ -34,6 +34,5 @@ func (p *Provider) lockLifecycle(name string, nonblocking bool) (*os.File, error
 		}
 		return nil, fmt.Errorf("locking lifecycle for %q: %w", name, err)
 	}
-	_ = lock
-	return f, nil
+	return held, nil
 }

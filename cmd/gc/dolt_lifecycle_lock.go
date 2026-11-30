@@ -24,27 +24,32 @@ func openManagedDoltLifecycleLock(cityPath string) (*os.File, managedDoltRuntime
 	return f, layout, nil
 }
 
-func tryManagedDoltLifecycleLock(f *os.File) (bool, error) {
+// tryManagedDoltLifecycleLock takes the managed Dolt lifecycle lock on f
+// without waiting and returns f as the held lock, or nil when another holder
+// has it. A nil lock or an error leaves f open: the caller closes it, or tries
+// again.
+func tryManagedDoltLifecycleLock(f *os.File) (*filelock.File, error) {
 	if f == nil {
-		return false, fmt.Errorf("nil managed dolt lock file")
+		return nil, fmt.Errorf("nil managed dolt lock file")
 	}
-	_, err := filelock.Acquire(f, filelock.Options{
+	held, err := filelock.AcquireFile(f, filelock.Options{
 		Mode:        filelock.Exclusive,
 		NonBlocking: true,
 		Label:       f.Name(),
 	})
 	if err == nil {
-		return true, nil
+		return held, nil
 	}
 	if errors.Is(err, filelock.ErrBusy) {
-		return false, nil
+		return nil, nil
 	}
-	return false, fmt.Errorf("lock managed dolt lifecycle: %w", err)
+	return nil, fmt.Errorf("lock managed dolt lifecycle: %w", err)
 }
 
-func releaseManagedDoltLifecycleLock(f *os.File) {
-	if f == nil {
+// releaseManagedDoltLifecycleLock releases the lock and closes its file.
+func releaseManagedDoltLifecycleLock(held *filelock.File) {
+	if held == nil {
 		return
 	}
-	_ = f.Close()
+	_ = held.Close()
 }

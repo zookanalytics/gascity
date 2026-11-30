@@ -247,7 +247,7 @@ func supervisorLockPath() string {
 }
 
 // acquireSupervisorLock takes an exclusive flock on the supervisor lock file.
-func acquireSupervisorLock() (*os.File, error) {
+func acquireSupervisorLock() (*filelock.File, error) {
 	dir := supervisor.RuntimeDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating runtime dir: %w", err)
@@ -257,14 +257,15 @@ func acquireSupervisorLock() (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening supervisor lock: %w", err)
 	}
-	if _, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path}); err != nil {
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
+	if err != nil {
 		f.Close() //nolint:errcheck
 		if errors.Is(err, filelock.ErrBusy) {
 			return nil, errSupervisorLockHeld
 		}
 		return nil, fmt.Errorf("locking supervisor lock: %w", err)
 	}
-	return f, nil
+	return held, nil
 }
 
 // errSupervisorLockHeld is acquireSupervisorLock's error when another
@@ -2786,7 +2787,7 @@ func startOneCity(
 	}
 
 	lockHandedOff = true // the city goroutine releases it last
-	go func(n, p string, cityFr *events.FileRecorder, l net.Listener, sock string, origSockInfo os.FileInfo, lk *os.File) {
+	go func(n, p string, cityFr *events.FileRecorder, l net.Listener, sock string, origSockInfo os.FileInfo, lk *filelock.File) {
 		// Recovery and close(done) defer is pushed FIRST so it
 		// executes LAST (Go LIFO), preserving the invariant that
 		// completion is signaled only after all resource cleanup.

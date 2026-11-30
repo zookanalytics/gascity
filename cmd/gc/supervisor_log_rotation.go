@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // Supervisor log rotation tunables. Nothing bounded ~/.gc/supervisor.log:
@@ -52,7 +54,7 @@ const supervisorLogArchiveTimestampLayout = "20060102T150405Z"
 // the log. Rotation failures are warned to warn and never block startup — a
 // supervisor with an oversized log beats no supervisor. Only lock
 // acquisition failure is returned; the caller owns closing the lock.
-func acquireSupervisorLockAndRotateLog(logPath string, now time.Time, warn io.Writer) (*os.File, error) {
+func acquireSupervisorLockAndRotateLog(logPath string, now time.Time, warn io.Writer) (*filelock.File, error) {
 	lock, err := acquireSupervisorLock()
 	if err != nil {
 		return nil, err
