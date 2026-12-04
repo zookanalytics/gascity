@@ -240,7 +240,9 @@ func TestGcBdWhereWithNoIDNamesTheCallersStore(t *testing.T) {
 }
 
 // TestBdWhereArgsRemovesTheIDAlone pins the argv bd runs: the `where` argv
-// without the id, wherever the id stands and whatever flag value equals it.
+// without the id, wherever the id stands and whatever flag value equals it. An
+// id no store owns is refused unless the caller chose the store, by an explicit
+// scope or by a -C directory in any spelling bd reads.
 func TestBdWhereArgsRemovesTheIDAlone(t *testing.T) {
 	cityPath := t.TempDir()
 	cfg := &config.City{
@@ -264,6 +266,11 @@ func TestBdWhereArgsRemovesTheIDAlone(t *testing.T) {
 		{name: "another verb", args: []string{"show", "zz-abc"}, want: []string{"show", "zz-abc"}},
 		{name: "an explicit scope beside an id no store owns", pinned: true, args: []string{"where", "zz-abc"}, want: []string{"where"}},
 		{name: "a -C directory beside an id no store owns", args: []string{"-C", "/elsewhere", "where", "zz-abc"}, want: []string{"-C", "/elsewhere", "where"}},
+		{name: "an attached -C directory beside an id no store owns", args: []string{"-C/elsewhere", "where", "zz-abc"}, want: []string{"-C/elsewhere", "where"}},
+		{name: "a -C= directory beside an id no store owns", args: []string{"where", "-C=/elsewhere", "zz-abc"}, want: []string{"where", "-C=/elsewhere"}},
+		{name: "a --directory= directory beside an id no store owns", args: []string{"where", "--directory=/elsewhere", "zz-abc"}, want: []string{"where", "--directory=/elsewhere"}},
+		{name: "a -C that is another flag's value, beside an id no store owns", args: []string{"where", "--actor", "-C", "zz-abc"}, wantErr: "no single bound store"},
+		{name: "an empty directory beside an id no store owns", args: []string{"where", "--directory=", "zz-abc"}, wantErr: "no single bound store"},
 		{name: "two ids", args: []string{"where", "fe-abc", "demo-abc"}, wantErr: "usage: gc bd where"},
 		{name: "an id no store owns", args: []string{"where", "zz-abc"}, wantErr: "no single bound store"},
 	} {
