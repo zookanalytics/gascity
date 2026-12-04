@@ -362,8 +362,14 @@ Bazel sets it, else the temp dir, and holds the config, an empty `hooks/` and an
 empty `info/exclude`. Git copies a template's `hooks/` into every repo it makes,
 so a planted template would run code in every test repo. Init therefore writes
 the template once, by atomic rename, and checks any existing one entry by entry,
-byte for byte, and on unix for owner and mode. A template that differs is never
-used: the test binary panics at init, naming the directory to remove.
+byte for byte, and on unix for owner and mode. The template outlives the run
+that wrote it, and a temp-dir cleaner can delete its old entries one at a time,
+as macOS's daily `tmp_cleaner` does in `/tmp`. `ensureGitTemplate`, in
+`internal/testenv/gittemplate.go`, decides which differences init puts right
+and which make it panic. A cleaner that runs while a test binary runs can still
+take entries that binary has already checked, and the repos that binary makes
+after that lack them: a test that writes a hook into one fails, and a commit in
+one can start auto-maintenance unless the seed below covers the run.
 
 - A test binary that another one re-execs inherits `GIT_TEMPLATE_DIR`, and
   keeps it when it is an absolute path that passes the same checks, so a child

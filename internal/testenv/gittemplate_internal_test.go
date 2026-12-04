@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -140,10 +141,13 @@ func TestEnsureGitTemplateWritesExactlyTheTemplateOnceAndReusesIt(t *testing.T) 
 }
 
 // TestEnsureGitTemplateRefusesATemplateItDidNotWrite covers the ways a
-// directory with the right name can differ from what ensureGitTemplate writes.
-// Each is refused with an error naming the path to look at, because git copies
-// a template's hooks/ into every repo made from it, so one planted there would
-// run on every test's commit.
+// directory with the right name can differ from what ensureGitTemplate writes,
+// other than by having only lost entries, which
+// TestEnsureGitTemplateCompletesATemplateThatOnlyLostEntries covers. Each is
+// refused with an error naming the path to look at, because git copies a
+// template's hooks/ into every repo made from it, so one planted there would
+// run on every test's commit. A template that has lost entries as well is
+// refused all the same.
 func TestEnsureGitTemplateRefusesATemplateItDidNotWrite(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -188,8 +192,13 @@ func TestEnsureGitTemplateRefusesATemplateItDidNotWrite(t *testing.T) {
 		{"extra entry under info", filepath.Join("info", "attributes"), func(t *testing.T, dir string) {
 			mustWrite(t, filepath.Join(dir, "info", "attributes"), "")
 		}},
-		{"info missing", "info", func(t *testing.T, dir string) {
-			mustRemoveAll(t, filepath.Join(dir, "info"))
+		{"config lost and a hook planted", filepath.Join("hooks", "pre-commit"), func(t *testing.T, dir string) {
+			mustRemoveAll(t, filepath.Join(dir, "config"))
+			mustWrite(t, filepath.Join(dir, "hooks", "pre-commit"), "#!/bin/sh\nexit 0\n")
+		}},
+		{"info/exclude lost and config rewritten", "config", func(t *testing.T, dir string) {
+			mustRemoveAll(t, filepath.Join(dir, "info", "exclude"))
+			mustWrite(t, filepath.Join(dir, "config"), "[maintenance]\n\tauto = true\n")
 		}},
 		{"template replaced by a symlink to a pristine copy", "", func(t *testing.T, dir string) {
 			_, pristine := newTestTemplate(t)
@@ -203,6 +212,114 @@ func TestEnsureGitTemplateRefusesATemplateItDidNotWrite(t *testing.T) {
 			tc.tamper(t, dir)
 			assertTemplateRefused(t, root, dir, tc.rel)
 		})
+	}
+}
+
+// cleanerTakes is what macOS's daily tmp_cleaner deletes from a template in
+// /tmp once the template is old enough: it deletes the files whose atime, mtime
+// and ctime are all old, then the empty directories whose mtime is. So it takes
+// config, info/exclude and the empty hooks/, and keeps info/, whose mtime the
+// deletion of info/exclude has just set.
+var cleanerTakes = []string{"config", filepath.Join("info", "exclude"), "hooks"}
+
+// TestEnsureGitTemplateCompletesATemplateThatOnlyLostEntries covers a template
+// that has lost entries and holds nothing it should not: ensureGitTemplate puts
+// each lost entry back and returns the same directory, verified. A temp-dir
+// cleaner deletes old files one at a time, which is how a template kept in /tmp
+// for days loses entries.
+func TestEnsureGitTemplateCompletesATemplateThatOnlyLostEntries(t *testing.T) {
+	cases := []struct {
+		name string
+		lost []string // removed from the template, in this order
+	}{
+		{"what macOS's tmp_cleaner takes", cleanerTakes},
+		{"what its run four days later takes too", append(slices.Clone(cleanerTakes), "info")},
+		{"config", []string{"config"}},
+		{"hooks", []string{"hooks"}},
+		{"info/exclude", []string{filepath.Join("info", "exclude")}},
+		{"info", []string{"info"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, dir := newTestTemplate(t)
+			for _, rel := range tc.lost {
+				mustRemoveAll(t, filepath.Join(dir, rel))
+			}
+			got, err := ensureGitTemplate(root)
+			if err != nil || got != dir {
+				t.Fatalf("ensureGitTemplate(%q) after the template lost %q = %q, %v; want %q, nil", root, tc.lost, got, err, dir)
+			}
+			if err := verifyGitTemplate(dir); err != nil {
+				t.Errorf("the template ensureGitTemplate returned does not verify: %v", err)
+			}
+			assertOnlyEntry(t, root, dir)
+		})
+	}
+}
+
+// TestCompleteGitTemplateWritesNothingThroughASymlink covers a template that
+// has lost config and whose info/ has been replaced by a symlink to a directory
+// without an exclude file. Completing it must not put info/exclude back through
+// the symlink, into a directory that is not the template's, and the template
+// is refused for the symlink.
+func TestCompleteGitTemplateWritesNothingThroughASymlink(t *testing.T) {
+	root, dir := newTestTemplate(t)
+	elsewhere := t.TempDir()
+	mustRemoveAll(t, filepath.Join(dir, "config"))
+	mustRemoveAll(t, filepath.Join(dir, "info"))
+	mustSymlink(t, elsewhere, filepath.Join(dir, "info"))
+
+	assertTemplateRefused(t, root, dir, "info")
+	entries, err := os.ReadDir(elsewhere)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", elsewhere, err)
+	}
+	for _, e := range entries {
+		t.Errorf("completing the template wrote %s through the symlink at %s", filepath.Join(elsewhere, e.Name()), filepath.Join(dir, "info"))
+	}
+}
+
+// TestEnsureGitTemplateCompletesSafelyUnderConcurrentCallers has many callers
+// race to complete one template: every one must get the same verified
+// directory and leave nothing behind. In odd rounds the template has lost info/
+// as well, so the callers race to put back a directory that holds a file.
+func TestEnsureGitTemplateCompletesSafelyUnderConcurrentCallers(t *testing.T) {
+	const rounds, callers = 25, 16
+	for round := range rounds {
+		root, dir := newTestTemplate(t)
+		lost := cleanerTakes
+		if round%2 == 1 {
+			lost = append(slices.Clone(cleanerTakes), "info")
+		}
+		for _, rel := range lost {
+			mustRemoveAll(t, filepath.Join(dir, rel))
+		}
+
+		dirs := make([]string, callers)
+		errs := make([]error, callers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range callers {
+			wg.Go(func() {
+				<-start
+				dirs[i], errs[i] = ensureGitTemplate(root)
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		for i := range callers {
+			if errs[i] != nil {
+				t.Fatalf("round %d, caller %d: %v", round, i, errs[i])
+			}
+			if dirs[i] != dir {
+				t.Fatalf("round %d: caller %d got %q, want %q", round, i, dirs[i], dir)
+			}
+		}
+		if err := verifyGitTemplate(dir); err != nil {
+			t.Fatalf("round %d: the completed template does not verify: %v", round, err)
+		}
+		assertOnlyEntry(t, root, dir)
 	}
 }
 
