@@ -2,6 +2,7 @@ package orders
 
 import (
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -876,6 +877,29 @@ func TestIsRigScopedOnlyOnExplicitDeclaration(t *testing.T) {
 		a := Order{Name: "sweep", Scope: tc.scope}
 		if got := a.IsRigScoped(); got != tc.want {
 			t.Errorf("Order{Scope: %q}.IsRigScoped() = %v, want %v", tc.scope, got, tc.want)
+		}
+	}
+}
+
+// TestOrderEventTypes covers the parser of an event order's on value: the
+// comma-separated types in declared order, each trimmed, and nil when on is
+// empty.
+func TestOrderEventTypes(t *testing.T) {
+	tests := []struct {
+		on   string
+		want []string
+	}{
+		{on: "", want: nil},
+		{on: "bead.closed", want: []string{"bead.closed"}},
+		{on: "bead.created,bead.updated", want: []string{"bead.created", "bead.updated"}},
+		{on: "bead.updated, bead.created", want: []string{"bead.updated", "bead.created"}},
+		{on: " bead.created ,\tbead.updated ", want: []string{"bead.created", "bead.updated"}},
+	}
+	for _, tt := range tests {
+		o := Order{On: tt.on}
+		got := o.EventTypes()
+		if !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("Order{On: %q}.EventTypes() = %#v, want %#v", tt.on, got, tt.want)
 		}
 	}
 }
