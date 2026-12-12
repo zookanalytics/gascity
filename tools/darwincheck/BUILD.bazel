@@ -420,6 +420,8 @@ go_darwin_check_test(
         "//internal/testutil/providerledger:providerledger_test",
         "//internal/testutil:testutil",
         "//internal/testutil:testutil_test",
+        "//internal/tomledit:tomledit",
+        "//internal/tomledit:tomledit_test",
         "//internal/transcriptmeta:transcriptmeta",
         "//internal/transcriptmeta:transcriptmeta_test",
         "//internal/usage:usage",
