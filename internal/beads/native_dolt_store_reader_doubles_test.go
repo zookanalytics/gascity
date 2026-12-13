@@ -72,15 +72,14 @@ func (r rawIssueReader) List(ctx context.Context, req issueops.ListRequest) (iss
 		CreatedAfter:        req.CreatedAfter,
 		IncludeDependencies: true,
 	}
-	if parts := strings.Split(req.Status, ","); len(parts) > 1 {
-		for _, part := range parts {
-			filter.Statuses = append(filter.Statuses, beadslib.Status(part))
-		}
-	} else if req.Status != "" {
+	if req.Status != "" {
 		status := beadslib.Status(req.Status)
 		filter.Status = &status
 	} else if !req.AllFlag {
 		filter.ExcludeStatus = []beadslib.Status{beadslib.StatusClosed, beadslib.Status("pinned")}
+	}
+	for _, status := range req.ExcludeStatus {
+		filter.ExcludeStatus = append(filter.ExcludeStatus, beadslib.Status(status))
 	}
 	if req.IssueType != "" {
 		issueType := beadslib.IssueType(req.IssueType)

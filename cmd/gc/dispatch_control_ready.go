@@ -46,12 +46,17 @@ const controlReadyQueryMarkerPrefix = "BD_EXPORT_AUTO=false GC_CONTROL_TARGET="
 // controlReadyExcludeType mirrors the shell script's --exclude-type=epic.
 const controlReadyExcludeType = "epic"
 
-// controlReadyFallbackLimit is the row limit of the first `bd ready` page the
-// shell arm reads (controlReadyScopeShellReady). Unlike the shell script this
-// arm replaces, which gave each candidate and route its own capped call, the
-// page is shared by every candidate and route the scan filters for in Go
-// afterward. A page that comes back full may therefore have stopped short of
-// the dispatcher's own beads, so the arm then reads the whole ready set.
+// controlReadyFallbackLimit bounds the single batched bd ready call issued
+// when the cache can't answer. It must be generous enough that per-candidate/
+// per-route filtering in Go (each capped at workflowServeScanLimit) is never
+// starved by an earlier truncation at the bd layer -- unlike the shell script
+// this replaces (which ran each candidate/route's own independently-capped bd
+// call), this single batched call's cap is shared across every candidate and
+// route, so it must hold a whole city's ready set even during the write
+// bursts that make the cache dirty in the first place. It costs one bd call
+// regardless of value, so err on the generous side; controlReadyFallbackReady
+// also logs if a response ever comes back exactly at this limit, so silent
+// truncation is at least observable.
 const controlReadyFallbackLimit = 5000
 
 // parsedControlReadyQuery holds the values workflowServeControlReadyQueryForBeads
@@ -186,17 +191,14 @@ func filterReadyByAssignee(ready []beads.Bead, assignee string, limit int) []bea
 	return out
 }
 
-// filterReadyByRoute mirrors `bd ready --metadata-field $metadataKey=$route --unassigned --exclude-type=epic --exclude-label <label>... --sort oldest --limit=N`
-// with the active hold filter applied before the limit, as
-// config.PoolDemandServeRulesForQuery() declares them: bd's native human label
-// by its exact flag, and every row on an active hold (beadmeta.HasActiveHold).
+// filterReadyByRoute mirrors `bd ready --metadata-field $metadataKey=$route --unassigned --exclude-type=epic --exclude-label <label>... --sort oldest --limit=N`,
+// where the excluded labels are config.PoolDemandServeRulesForQuery().ExcludeLabels:
+// the dispatch holds and bd's native human label.
 // This is a route-scoped, unassigned tier (Tier 3 pool-demand/control-dispatcher
 // routing), so beads parked for a hold or a person must be excluded (ga-5736js):
 // filterReadyByAssignee (Tier 1/2, assignee-scoped) stays transparent to both
 // by design and must not gain this filter.
 func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.Bead {
-	rules := config.PoolDemandServeRulesForQuery()
-	excludedLabels := rules.ExcludeLabels
 	var matched []beads.Bead
 	for _, b := range ready {
 		if b.Assignee != "" || b.Type == controlReadyExcludeType {
@@ -205,14 +207,7 @@ func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.B
 		if b.Metadata[metadataKey] != route {
 			continue
 		}
-		excluded := false
-		for _, label := range excludedLabels {
-			if beadLabelsContain(b.Labels, label) {
-				excluded = true
-				break
-			}
-		}
-		if excluded || (rules.ExcludeActiveHolds && beadmeta.HasActiveHold(b.Labels)) {
+		if controlReadyLabelExcluded(b.Labels) {
 			continue
 		}
 		matched = append(matched, b)
@@ -222,6 +217,19 @@ func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.B
 		matched = matched[:workflowServeScanLimit]
 	}
 	return matched
+}
+
+// controlReadyLabelExcluded reports whether the route-scoped ready filter
+// withholds a row for its labels. It compares exactly, like bd's
+// --exclude-label; the control dispatcher has no hook post-filter, so this
+// is the last word on what it is served.
+func controlReadyLabelExcluded(labels []string) bool {
+	for _, label := range config.PoolDemandServeRulesForQuery().ExcludeLabels {
+		if beadLabelsContain(labels, label) {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeControlReadyGroups flattens the per-candidate/per-route result groups
@@ -298,7 +306,7 @@ func beadsToHookBeads(items []beads.Bead) []hookBead {
 func controlReadyFallbackReady(dir, cityPath string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
 	binding, relocated := controlGraphBinding(cityPath, dir)
 	if !relocated {
-		return controlReadyScopeShellReady(dir, env, includeEphemeral)
+		return controlReadyScopeShellReady(dir, cityPath, env, includeEphemeral)
 	}
 	graphRows, err := controlReadyLegReady(dir, binding, includeEphemeral)
 	if err != nil {
@@ -307,7 +315,7 @@ func controlReadyFallbackReady(dir, cityPath string, env map[string]string, incl
 	if !controlGraphRelicLeg(cityPath, dir) {
 		return graphRows, nil
 	}
-	scoped, err := controlReadyScopeShellReady(dir, env, includeEphemeral)
+	scoped, err := controlReadyScopeShellReady(dir, cityPath, env, includeEphemeral)
 	if err != nil {
 		return nil, err
 	}
@@ -339,40 +347,24 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 	return merged
 }
 
-// controlReadyScopeShellReady is the scope leg taken by shelling `bd` in the
-// scope directory. It returns the whole ready set: the first read is one page
-// (controlReadyFallbackLimit), and a page that comes back full is replaced by
-// an unbounded read.
-func controlReadyScopeShellReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
-	result, err := controlReadyShellRead(dir, env, includeEphemeral, controlReadyFallbackLimit)
-	if err != nil {
-		return nil, err
+// controlReadyScopeShellReady is the scope leg: the batched ready scan taken by
+// shelling `bd` in the scope directory.
+//
+// The read runs `bd --readonly --sandbox` except on a scope the shared
+// classifier (scopeUsesProxiedDoltMode) puts on a Dolt proxied-server, where bd
+// refuses strict --readonly (proxy.readonly.unsupported) and the read runs with
+// --sandbox alone. Such a read may start the workspace proxy or run bd's
+// maintenance, as any ordinary proxied bd read can.
+func controlReadyScopeShellReady(dir, cityPath string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
+	globalFlags := "--readonly --sandbox"
+	if scopeUsesProxiedDoltMode(cityPath, resolveStoreScopeRoot(cityPath, dir)) {
+		globalFlags = "--sandbox"
 	}
-	if len(result) >= controlReadyFallbackLimit {
-		if result, err = controlReadyShellRead(dir, env, includeEphemeral, 0); err != nil {
-			return nil, err
-		}
-	}
-	beads.SortBeadsReadyOrder(result)
-	return result, nil
-}
-
-// controlReadyShellRead takes one `bd ready` read in dir, returning at most
-// limit rows. A limit of 0 is bd's unbounded read. It asks bd for brief rows,
-// because evaluateControlReady reads no text, and reads whole rows from a bd
-// that refuses --brief (beads.ReadWithBdBrief).
-func controlReadyShellRead(dir string, env map[string]string, includeEphemeral bool, limit int) ([]beads.Bead, error) {
-	query := fmt.Sprintf("bd --readonly --sandbox ready --json --exclude-type=%s --limit=%d", controlReadyExcludeType, limit)
+	query := fmt.Sprintf("bd %s ready --json --exclude-type=%s --limit=%d", globalFlags, controlReadyExcludeType, controlReadyFallbackLimit)
 	if includeEphemeral {
 		query += " --include-ephemeral"
 	}
-	runEnv := mergeRuntimeEnv(os.Environ(), env)
-	output, err := beads.ReadWithBdBrief(dir, func(brief bool) (string, error) {
-		if brief {
-			return shellWorkQueryWithEnv(query+" --brief", dir, runEnv)
-		}
-		return shellWorkQueryWithEnv(query, dir, runEnv)
-	})
+	output, err := shellWorkQueryWithEnv(query, dir, mergeRuntimeEnv(os.Environ(), env))
 	if err != nil {
 		return nil, err
 	}
@@ -384,6 +376,10 @@ func controlReadyShellRead(dir string, env map[string]string, includeEphemeral b
 	if err := json.Unmarshal([]byte(trimmed), &result); err != nil {
 		return nil, fmt.Errorf("control-ready fallback: unexpected bd ready output: %s", trimmed)
 	}
+	if len(result) == controlReadyFallbackLimit {
+		log.Printf("control-ready fallback: bd ready for %s returned exactly the %d-item limit -- city-wide ready set may be truncated, some candidates/routes could see fewer beads than are actually ready", dir, controlReadyFallbackLimit)
+	}
+	beads.SortBeadsReadyOrder(result)
 	return result, nil
 }
 
@@ -392,9 +388,9 @@ func controlReadyShellRead(dir string, env map[string]string, includeEphemeral b
 // the fallback, where the binding is read in-process instead of by shelling
 // `bd` in a directory that no longer holds the class.
 //
-// It returns the leg's whole ready set, as the shell arm does, because
-// evaluateControlReady picks the dispatcher's own beads out of it afterward and
-// a leg cut short could hide them. It reproduces the shell arm's filters:
+// It returns the leg's whole ready set, because evaluateControlReady picks the
+// dispatcher's own beads out of it afterward and a leg cut short could hide
+// them. It reproduces the shell arm's filters:
 // --include-ephemeral is the TierBoth/TierIssues split BdStore.Ready itself
 // applies, and --exclude-type is applied in Go because ReadyQuery carries no
 // type selector.
@@ -442,15 +438,13 @@ func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool
 // just closed, and it hides the control bead a worker's close just made ready
 // (ga-vnycm2.9).
 //
-// One Ready read per leg is the whole cost of a scan (ga-vnycm2.19). A bd leg
-// answers it with one `bd ready` call, and a second when that call's page of
-// brief rows comes back full; file, SQLite and native legs answer it in
-// process. A scope that passes the native-store preflight is a native leg,
-// opened once and kept while the scope's binding holds
-// (openControlBdStoreThroughFactory). Each read is TierBoth, the tier the
-// dispatcher's queue has always been drawn from (the primed snapshot this
-// replaces held ephemeral rows too), and it applies the same work-outcome veto
-// the snapshot applied.
+// One Ready read per leg is the whole cost of a scan (ga-vnycm2.19): one
+// `bd ready` call on a bd leg, in-process on file, SQLite and native legs. A
+// scope that passes the native-store preflight is a native leg, opened once
+// and kept while the scope's binding holds (openControlBdStoreThroughFactory).
+// Each read is TierBoth, the tier the dispatcher's queue has always been drawn
+// from (the primed snapshot this replaces held ephemeral rows too), and it
+// applies the same work-outcome veto the snapshot applied.
 //
 // The legs are the SAME ledgers runControlDispatcherWithStoreAndConfig
 // dispatches against -- controlReadyLegSources applies the routing rule

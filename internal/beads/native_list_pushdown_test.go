@@ -51,22 +51,22 @@ func TestNativeListPlanPushesEveryExactFilter(t *testing.T) {
 		{
 			name:  "one plural assignee is the singular predicate",
 			query: ListQuery{Assignees: []string{"worker"}},
-			want:  []planShape{{assignee: "worker", status: nativeListLiveStatuses}},
+			want:  []planShape{{assignee: "worker"}},
 		},
 		{
 			name:  "plural assignees fan out one keyed request each",
 			query: ListQuery{Type: "message", Status: "open", Assignees: []string{"worker", "gc-1"}},
-			want:  []planShape{{assignee: "worker", status: nativeListOpenStatuses}, {assignee: "gc-1", status: nativeListOpenStatuses}},
+			want:  []planShape{{assignee: "worker"}, {assignee: "gc-1"}},
 		},
 		{
 			name:  "duplicate assignees are asked once",
 			query: ListQuery{Assignees: []string{"worker", "worker", "gc-1"}},
-			want:  []planShape{{assignee: "worker", status: nativeListLiveStatuses}, {assignee: "gc-1", status: nativeListLiveStatuses}},
+			want:  []planShape{{assignee: "worker"}, {assignee: "gc-1"}},
 		},
 		{
 			name:  "an empty assignee means unassigned, which the request cannot say",
 			query: ListQuery{Assignees: []string{"worker", ""}},
-			want:  []planShape{{status: nativeListLiveStatuses}},
+			want:  []planShape{{}},
 		},
 		{
 			// A session's inbox joins its closed predecessors' routes, so a hook
@@ -87,9 +87,9 @@ func TestNativeListPlanPushesEveryExactFilter(t *testing.T) {
 			want:  []planShape{{status: "closed"}},
 		},
 		{
-			name:  "gc open is the built-in bd statuses it covers",
+			name:  "gc open is every bd status but two, so it stays client-side",
 			query: ListQuery{Status: "open", Label: "gc:session"},
-			want:  []planShape{{status: nativeListOpenStatuses}},
+			want:  []planShape{{}},
 		},
 		{
 			// sr-i54yd: a Live read is owed the backing's raw answer, as BdStore's
@@ -102,7 +102,7 @@ func TestNativeListPlanPushesEveryExactFilter(t *testing.T) {
 		{
 			name:  "a registered non-infra type is pushed",
 			query: ListQuery{Type: "session", Status: "open"},
-			want:  []planShape{{status: nativeListOpenStatuses, issueType: "session"}},
+			want:  []planShape{{issueType: "session"}},
 		},
 		{
 			name:  "molecule steps are pushed with their status",
@@ -112,12 +112,12 @@ func TestNativeListPlanPushesEveryExactFilter(t *testing.T) {
 		{
 			name:  "an infra type would read the ephemeral plane alone, so it stays client-side",
 			query: ListQuery{Type: "message", Assignee: "worker"},
-			want:  []planShape{{assignee: "worker", status: nativeListLiveStatuses}},
+			want:  []planShape{{assignee: "worker"}},
 		},
 		{
 			name:  "rig was a bd default infra type until Jun 2026, so it stays client-side",
 			query: ListQuery{Type: "rig", Status: "open"},
-			want:  []planShape{{status: nativeListOpenStatuses}},
+			want:  []planShape{{}},
 		},
 		{
 			name:  "a type gc does not register would be refused, so it stays client-side",
@@ -594,7 +594,8 @@ func TestNativeDoltStoreListLogsAnUnkeyedPlan(t *testing.T) {
 
 // filteringReader answers the reader role over a fixed row set the way
 // workapi.BuildListFilter disposes of the request this store sends: exact
-// status (one name or a comma-separated set), type and assignee predicates; an infra type routes the read to the
+// status, excluded-status, type and assignee predicates; an infra type routes
+// the read to the
 // ephemeral rows alone; and the pinned default applies unless AllFlag lifts it.
 // It is the oracle the pushdown property is proved against.
 type filteringReader struct {
@@ -608,7 +609,10 @@ var filteringReaderInfra = map[string]bool{"agent": true, "rig": true, "role": t
 func (r filteringReader) list(_ context.Context, req issueops.ListRequest) (issueops.IssuePage, error) {
 	var page []*issueops.IssueWithCounts
 	for _, issue := range r.rows {
-		if req.Status != "" && !slices.Contains(strings.Split(req.Status, ","), string(issue.Status)) {
+		if req.Status != "" && string(issue.Status) != req.Status {
+			continue
+		}
+		if slices.Contains(req.ExcludeStatus, string(issue.Status)) {
 			continue
 		}
 		if req.IssueType != "" {
@@ -660,7 +664,7 @@ func readerOrderLess(a, b *beadslib.Issue, req issueops.ListRequest) bool {
 }
 
 func randomPushdownFixture(rng *rand.Rand, n int) []*beadslib.Issue {
-	statuses := []beadslib.Status{beadslib.StatusOpen, beadslib.StatusInProgress, beadslib.StatusClosed, "deferred", "blocked", "hooked", "pinned"}
+	statuses := []beadslib.Status{beadslib.StatusOpen, beadslib.StatusInProgress, beadslib.StatusClosed, "deferred", "blocked", "hooked", "pinned", "gc-review"}
 	types := []string{"message", "session", "molecule", "step", "wisp", "task", "agent", "rig"}
 	assignees := []string{"", "planner-a", "gc-1", "worker", "gc-2"}
 	rows := make([]*beadslib.Issue, 0, n)
@@ -751,8 +755,8 @@ func TestNativeDoltStoreListPushdownAnswersTheUnpushedQuery(t *testing.T) {
 		sort.SliceStable(all, func(i, j int) bool {
 			return readerOrderLess(issueForOrder(all[i]), issueForOrder(all[j]), defaultOrder)
 		})
-		for i := 0; i < 50; i++ {
-			query := randomPushdownQuery(rng)
+		check := func(query ListQuery) {
+			t.Helper()
 			got, err := store.List(query)
 			if err != nil {
 				t.Fatalf("List(%+v): %v", query, err)
@@ -770,6 +774,20 @@ func TestNativeDoltStoreListPushdownAnswersTheUnpushedQuery(t *testing.T) {
 			if gotIDs, wantIDs := beadIDsInOrder(got), beadIDsInOrder(want); !slices.Equal(gotIDs, wantIDs) {
 				t.Fatalf("List(%+v)\n got  %v\n want %v", query, gotIDs, wantIDs)
 			}
+		}
+		for i := 0; i < 50; i++ {
+			query := randomPushdownQuery(rng)
+			check(query)
+			// The same query narrowed to a small id set, drawn without touching
+			// the random stream: two present rows, an absent id and a duplicate.
+			withIDs := query
+			withIDs.IDs = []string{
+				fmt.Sprintf("gc-%03d", (i*7+40)%len(rows)),
+				fmt.Sprintf("gc-%03d", (i*13+50)%len(rows)),
+				"gc-absent",
+				fmt.Sprintf("gc-%03d", (i*7+40)%len(rows)),
+			}
+			check(withIDs)
 		}
 	}
 }
@@ -1077,32 +1095,271 @@ func sortedBeadIDs(items []Bead) []string {
 	return ids
 }
 
-// gc's not-closed default and its "open" travel as the set of bd's built-in
-// statuses they cover, so a listing of live work does not read the closed
-// history; "in_progress" and "closed" still travel as themselves, and a query
-// that admits closed rows pushes no status.
-func TestNativeListPlanPushesTheNotClosedStatuses(t *testing.T) {
+// idListRowsForTest is one task row per id, created a second apart in the
+// order given, so created order is never decided by the id tie-break.
+func idListRowsForTest(ids ...string) []*beadslib.Issue {
+	t0 := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	rows := make([]*beadslib.Issue, 0, len(ids))
+	for i, id := range ids {
+		rows = append(rows, &beadslib.Issue{
+			ID: id, Title: id, Status: beadslib.StatusOpen, IssueType: "task",
+			CreatedAt: t0.Add(time.Duration(i) * time.Second),
+		})
+	}
+	return rows
+}
+
+// IDs is a Go-side residual filter (ListQuery.Matches): the request carries no
+// ID predicate. A backing limit under it would cut the page before the ID
+// filter runs, so an earlier nonmatching row would take a requested row's
+// place and the listing would silently drop it.
+func TestNativeDoltStoreListIDsSurviveAPushedLimit(t *testing.T) {
 	for _, tc := range []struct {
+		name  string
+		rows  []*beadslib.Issue
 		query ListQuery
-		want  string
+		want  []string
 	}{
-		{ListQuery{AllowScan: true, TierMode: TierBoth}, "open,in_progress,blocked,deferred,pinned,hooked"},
-		{ListQuery{Assignee: "worker", Status: "open"}, "open,blocked,deferred,pinned,hooked"},
-		{ListQuery{Assignee: "worker", Status: "in_progress"}, "in_progress"},
-		{ListQuery{Label: "gc:session", Status: "closed", IncludeClosed: true}, "closed"},
-		{ListQuery{AllowScan: true, IncludeClosed: true}, ""},
+		{
+			name:  "created asc: an earlier nonmatching row",
+			rows:  idListRowsForTest("gc-early", "gc-wanted"),
+			query: ListQuery{IDs: []string{"gc-wanted"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 1},
+			want:  []string{"gc-wanted"},
+		},
+		{
+			name:  "created desc with the backing-limit opt-in: a later nonmatching row",
+			rows:  idListRowsForTest("gc-wanted", "gc-late"),
+			query: ListQuery{IDs: []string{"gc-wanted"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedDesc, AllowBackingCreatedLimit: true, Limit: 1},
+			want:  []string{"gc-wanted"},
+		},
+		{
+			name:  "created asc: the limit cuts the matched set, not the ledger",
+			rows:  idListRowsForTest("gc-a", "gc-b", "gc-c", "gc-d", "gc-e"),
+			query: ListQuery{IDs: []string{"gc-d", "gc-b", "gc-e", "gc-missing"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 2},
+			want:  []string{"gc-b", "gc-d"},
+		},
+		{
+			name:  "created desc with the opt-in: the limit cuts the matched set, not the ledger",
+			rows:  idListRowsForTest("gc-a", "gc-b", "gc-c", "gc-d", "gc-e"),
+			query: ListQuery{IDs: []string{"gc-a", "gc-b", "gc-d", "gc-missing"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedDesc, AllowBackingCreatedLimit: true, Limit: 2},
+			want:  []string{"gc-d", "gc-b"},
+		},
+		{
+			name:  "created desc without the opt-in",
+			rows:  idListRowsForTest("gc-a", "gc-b", "gc-c", "gc-d", "gc-e"),
+			query: ListQuery{IDs: []string{"gc-a", "gc-b", "gc-d"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedDesc, Limit: 2},
+			want:  []string{"gc-d", "gc-b"},
+		},
+		{
+			name:  "duplicate ids match once",
+			rows:  idListRowsForTest("gc-a", "gc-b", "gc-c"),
+			query: ListQuery{IDs: []string{"gc-c", "gc-c", "gc-b", "gc-b"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 5},
+			want:  []string{"gc-b", "gc-c"},
+		},
+		{
+			name:  "only absent ids answer nothing",
+			rows:  idListRowsForTest("gc-a", "gc-b"),
+			query: ListQuery{IDs: []string{"gc-missing"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 1},
+			want:  []string{},
+		},
+		{
+			name:  "a zero limit answers every matched row",
+			rows:  idListRowsForTest("gc-a", "gc-b", "gc-c", "gc-d"),
+			query: ListQuery{IDs: []string{"gc-d", "gc-b"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc},
+			want:  []string{"gc-b", "gc-d"},
+		},
+		{
+			name:  "a singleton empty id matches no row",
+			rows:  idListRowsForTest("gc-a", "gc-b"),
+			query: ListQuery{IDs: []string{""}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 1},
+			want:  []string{},
+		},
+		{
+			name:  "whitespace and comma ids are literal, not a normalized list",
+			rows:  idListRowsForTest("gc-a", "gc-b", "gc-a, gc-b"),
+			query: ListQuery{IDs: []string{" gc-a", "gc-b ", "gc-a,gc-b", "gc-a, gc-b"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 1},
+			want:  []string{"gc-a, gc-b"},
+		},
+		{
+			name:  "empty IDs under AllowScan is no ID filter and keeps the pushed limit",
+			rows:  idListRowsForTest("gc-a", "gc-b", "gc-c"),
+			query: ListQuery{IDs: []string{}, AllowScan: true, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 2},
+			want:  []string{"gc-a", "gc-b"},
+		},
+		{
+			name: "closed, ephemeral and no-history rows match under TierBoth",
+			rows: func() []*beadslib.Issue {
+				rows := idListRowsForTest("gc-early", "gc-closed", "gc-wisp", "gc-nohist", "gc-late")
+				closedAt := rows[1].CreatedAt
+				rows[1].Status, rows[1].ClosedAt = beadslib.StatusClosed, &closedAt
+				rows[2].Ephemeral = true
+				rows[3].NoHistory = true
+				return rows
+			}(),
+			query: ListQuery{IDs: []string{"gc-nohist", "gc-wisp", "gc-closed"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 3},
+			want:  []string{"gc-closed", "gc-wisp", "gc-nohist"},
+		},
+		{
+			name: "a status filter still applies to the requested ids",
+			rows: func() []*beadslib.Issue {
+				rows := idListRowsForTest("gc-a", "gc-b", "gc-c")
+				closedAt := rows[1].CreatedAt
+				rows[1].Status, rows[1].ClosedAt = beadslib.StatusClosed, &closedAt
+				return rows
+			}(),
+			query: ListQuery{IDs: []string{"gc-b", "gc-c"}, Status: "closed", IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 1},
+			want:  []string{"gc-b"},
+		},
+		{
+			name: "an assignee fan-out still applies to the requested ids",
+			rows: func() []*beadslib.Issue {
+				rows := idListRowsForTest("gc-a", "gc-b", "gc-c", "gc-d")
+				rows[0].Assignee, rows[1].Assignee, rows[2].Assignee, rows[3].Assignee = "worker", "gc-9", "other", "worker"
+				return rows
+			}(),
+			query: ListQuery{IDs: []string{"gc-b", "gc-c", "gc-d"}, Assignees: []string{"worker", "gc-9"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 5},
+			want:  []string{"gc-b", "gc-d"},
+		},
+		{
+			name: "created_at ties break by id in the canonical direction",
+			rows: func() []*beadslib.Issue {
+				rows := idListRowsForTest("gc-a", "gc-b", "gc-c", "gc-d")
+				for _, row := range rows {
+					row.CreatedAt = rows[0].CreatedAt
+				}
+				return rows
+			}(),
+			query: ListQuery{IDs: []string{"gc-b", "gc-c", "gc-d"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedDesc, Limit: 2},
+			want:  []string{"gc-d", "gc-c"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := filteringReader{rows: tc.rows}
+			store := newNativeDoltStoreForTest(&nativeDoltReaderSpy{list: reader.list})
+			got, err := store.List(tc.query)
+			if err != nil {
+				t.Fatalf("List(%+v): %v", tc.query, err)
+			}
+			if ids := beadIDsInOrder(got); !slices.Equal(ids, tc.want) {
+				t.Fatalf("List(%+v) = %v, want %v", tc.query, ids, tc.want)
+			}
+		})
+	}
+}
+
+// An ID-filtered listing never carries a backing limit, in either created
+// order that would otherwise push one: every request states an explicit 0, so
+// the whole candidate set reaches the ID filter before the caller's limit.
+func TestNativeListPlanNeverPushesALimitForIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query ListQuery
+		want  int
+	}{
+		{
+			name:  "created asc with ids",
+			query: ListQuery{IDs: []string{"gc-1"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 7},
+		},
+		{
+			name:  "created desc with the opt-in and ids",
+			query: ListQuery{IDs: []string{"gc-1"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedDesc, AllowBackingCreatedLimit: true, Limit: 7},
+		},
+		{
+			name:  "an assignee fan-out with ids",
+			query: ListQuery{IDs: []string{"gc-1", "gc-2"}, Assignees: []string{"worker", "gc-9"}, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 7},
+		},
+		{
+			name:  "control: created asc without ids keeps the pushed limit",
+			query: ListQuery{AllowScan: true, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 7},
+			want:  7,
+		},
+		{
+			name:  "control: created desc with the opt-in and no ids keeps the pushed limit",
+			query: ListQuery{AllowScan: true, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedDesc, AllowBackingCreatedLimit: true, Limit: 7},
+			want:  7,
+		},
+		{
+			name:  "control: an empty id set is no id filter and keeps the pushed limit",
+			query: ListQuery{IDs: []string{}, AllowScan: true, IncludeClosed: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 7},
+			want:  7,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertNativeListRequestLimitsForTest(t, tc.query, tc.want)
+		})
+	}
+}
+
+// assertNativeListRequestLimitsForTest checks the limit on every request both
+// NativeListPlan and List build for query: non-nil, and equal to want.
+func assertNativeListRequestLimitsForTest(t *testing.T, query ListQuery, want int) {
+	t.Helper()
+	plan := NativeListPlan(query)
+	if len(plan) == 0 {
+		t.Fatalf("NativeListPlan(%+v) planned no request", query)
+	}
+	for _, req := range plan {
+		if req.Limit == nil || *req.Limit != want {
+			t.Fatalf("NativeListPlan(%+v) request limit = %v, want an explicit %d", query, nativeLimitForTest(req.Limit), want)
+		}
+	}
+	var asked []issueops.ListRequest
+	store := newNativeDoltStoreForTest(&nativeDoltReaderSpy{
+		list: func(_ context.Context, req issueops.ListRequest) (issueops.IssuePage, error) {
+			asked = append(asked, req)
+			return issueops.IssuePage{}, nil
+		},
+	})
+	if _, err := store.List(query); err != nil {
+		t.Fatalf("List(%+v): %v", query, err)
+	}
+	if len(asked) != len(plan) {
+		t.Fatalf("List(%+v) sent %d requests, want the plan's %d", query, len(asked), len(plan))
+	}
+	for _, req := range asked {
+		if req.Limit == nil || *req.Limit != want {
+			t.Fatalf("List(%+v) request limit = %v, want an explicit %d", query, nativeLimitForTest(req.Limit), want)
+		}
+	}
+}
+
+func nativeLimitForTest(limit *int) string {
+	if limit == nil {
+		return "nil"
+	}
+	return fmt.Sprint(*limit)
+}
+
+// gc's not-closed default and its "open" travel as the bd statuses they leave
+// out, so a listing of live work does not read the closed history and a row
+// holding a custom status is still listed. "in_progress" and "closed" travel
+// as themselves, a Live "open" as bd's raw open, and a query that admits
+// closed rows excludes nothing.
+func TestNativeListPlanExcludesTheStatusesGCOpenLeavesOut(t *testing.T) {
+	for _, tc := range []struct {
+		query       ListQuery
+		wantStatus  string
+		wantExclude []string
+	}{
+		{ListQuery{AllowScan: true, TierMode: TierBoth}, "", []string{"closed"}},
+		{ListQuery{Assignee: "worker", Status: "open"}, "", []string{"closed", "in_progress"}},
+		{ListQuery{Assignee: "worker", Status: "open", Live: true}, "open", nil},
+		{ListQuery{Assignee: "worker", Status: "in_progress"}, "in_progress", nil},
+		{ListQuery{Label: "gc:session", Status: "closed", IncludeClosed: true}, "closed", nil},
+		{ListQuery{AllowScan: true, IncludeClosed: true}, "", nil},
 	} {
 		for i, req := range NativeListPlan(tc.query) {
-			if req.Status != tc.want {
-				t.Errorf("NativeListPlan(%+v)[%d].Status = %q, want %q", tc.query, i, req.Status, tc.want)
+			if req.Status != tc.wantStatus || !slices.Equal(req.ExcludeStatus, tc.wantExclude) {
+				t.Errorf("NativeListPlan(%+v)[%d] status = %q excluding %v, want %q excluding %v",
+					tc.query, i, req.Status, req.ExcludeStatus, tc.wantStatus, tc.wantExclude)
 			}
 		}
 	}
 }
 
-// The not-closed set narrows nothing but the closed history, so a request it
+// An excluded status narrows nothing but the closed history, so a request it
 // alone keys still reads the whole live ledger and counts as unkeyed.
-func TestNativeListRequestKeyedIgnoresTheNotClosedStatuses(t *testing.T) {
+func TestNativeListRequestKeyedIgnoresExcludedStatuses(t *testing.T) {
 	for _, query := range []ListQuery{{AllowScan: true}, {Status: "open", AllowScan: true}} {
 		for _, req := range NativeListPlan(query) {
 			if NativeListRequestKeyed(req) {

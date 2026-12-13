@@ -841,6 +841,88 @@ func TestResolveTemplateBeaconOnlyKeepsPrimeInstruction(t *testing.T) {
 	}
 }
 
+// TestResolveTemplateImplicitAgentStartsWithSelectedWorkerPrompt pins the launch
+// half of startupPromptTemplate: an implicit provider agent carries no
+// prompt_template, yet its session starts with the core pack's builtin worker
+// prompt below the beacon, graph-worker by default and pool-worker with
+// formula_v2 = false, for a hook provider and a hook-less one alike. An
+// explicit prompt-less agent keeps the bare beacon, and a launch with no city
+// bound renders nothing.
+func TestResolveTemplateImplicitAgentStartsWithSelectedWorkerPrompt(t *testing.T) {
+	const cityTOML = implicitProviderCityTOML + `
+[providers.opencode]
+base = "builtin:opencode"
+`
+	for _, tt := range []struct {
+		name        string
+		formulaV2   bool
+		wantHeading string
+	}{
+		{name: "formula_v2 default", formulaV2: true, wantHeading: "# Graph Worker"},
+		{name: "formula_v2 false", formulaV2: false, wantHeading: "# Pool Worker"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := writePrimeCity(t, cityTOML, map[string]string{})
+			writeBuiltinImportsFixture(t, cityDir, "core")
+			cfg, err := loadCityConfig(cityDir, io.Discard)
+			if err != nil {
+				t.Fatalf("loadCityConfig: %v", err)
+			}
+			cfg.Daemon.FormulaV2 = &tt.formulaV2
+			cfg.Agents = append(cfg.Agents, config.Agent{Name: "plain", Provider: "claude"})
+			bp := newAgentBuildParams("gastown", cityDir, cfg, runtime.NewFake(), testBeaconTime, nil, io.Discard)
+
+			for _, template := range []string{"claude", "opencode"} {
+				agent := findAgentByTemplate(cfg, template)
+				if agent == nil || !agent.Implicit || agent.PromptTemplate != "" {
+					t.Fatalf("implicit %s agent = %+v, want an implicit agent that carries no prompt_template", template, agent)
+				}
+				tp, err := resolveTemplate(bp, agent, agent.QualifiedName(), nil)
+				if err != nil {
+					t.Fatalf("resolveTemplate(%s): %v", template, err)
+				}
+				if !strings.Contains(tp.Prompt, "gastown") || !strings.Contains(tp.Prompt, tt.wantHeading) {
+					t.Errorf("%s: prompt lacks the beacon or %q: %q", template, tt.wantHeading, tp.Prompt)
+				}
+				if strings.Contains(tp.Prompt, "Run `gc prime`") {
+					t.Errorf("%s: a prompt inlined below the beacon must omit the gc prime instruction: %q", template, tp.Prompt)
+				}
+			}
+
+			plain := findAgentByTemplate(cfg, "plain")
+			tp, err := resolveTemplate(bp, plain, plain.QualifiedName(), nil)
+			if err != nil {
+				t.Fatalf("resolveTemplate(plain): %v", err)
+			}
+			if strings.Contains(tp.Prompt, "# Graph Worker") || strings.Contains(tp.Prompt, "# Pool Worker") {
+				t.Errorf("an explicit prompt-less agent must keep the bare beacon, got %q", tp.Prompt)
+			}
+		})
+	}
+
+	t.Run("no city bound", func(t *testing.T) {
+		params := &agentBuildParams{
+			fs:         fsys.NewFake(),
+			cityName:   "bright-lights",
+			cityPath:   t.TempDir(),
+			workspace:  &config.Workspace{Name: "bright-lights", Provider: "opencode"},
+			providers:  config.BuiltinProviders(),
+			lookPath:   func(string) (string, error) { return "/usr/bin/opencode", nil },
+			beaconTime: testBeaconTime,
+			beadNames:  make(map[string]string),
+			stderr:     io.Discard,
+		}
+		agent := &config.Agent{Name: "opencode", Provider: "opencode", Implicit: true}
+		tp, err := resolveTemplate(params, agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate: %v", err)
+		}
+		if !strings.Contains(tp.Prompt, "Run `gc prime`") || strings.Contains(tp.Prompt, "# Graph Worker") || strings.Contains(tp.Prompt, "# Pool Worker") {
+			t.Errorf("an implicit agent with no city bound must get the bare beacon: %q", tp.Prompt)
+		}
+	})
+}
+
 func TestResolveTemplateKeepsConcreteProviderForOverlays(t *testing.T) {
 	cityPath := t.TempDir()
 	fs := fsys.NewFake()
@@ -968,7 +1050,7 @@ func TestResolveTemplateAssignedReadyQueryUsesBD105Compatibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveTemplate: %v", err)
 	}
-	if !strings.Contains(tp.Prompt, `bd ready --include-ephemeral --assignee="$id" --json --limit=1`) {
+	if !strings.Contains(tp.Prompt, `bd ready --include-ephemeral --assignee="$id" --exclude-label "hold:mayor" --exclude-label "hold:external" --json --limit=1`) {
 		t.Fatalf("Prompt missing bd-1.0.5 assigned ready query: %q", tp.Prompt)
 	}
 }
@@ -1378,25 +1460,22 @@ func TestResolveTemplatePromptTemplateStillRendersProbedDefaultBranch(t *testing
 	}
 }
 
-// installBlockingGitForTemplate puts a fake git first on PATH that logs every
-// invocation and then execs sleep, standing in for a git that never answers
-// (a wedged filesystem or an unresponsive remote helper).
-func installBlockingGitForTemplate(t *testing.T) string {
+// installBlockingGitForTemplate puts a fake git first on PATH that execs
+// sleep, standing in for a git that never answers (a wedged filesystem or an
+// unresponsive remote helper). It keeps no call log: the probe deadline kills
+// it, possibly before a first write, so a test counts spawns with
+// answerLaterProbes instead.
+func installBlockingGitForTemplate(t *testing.T) {
 	t.Helper()
 	if goruntime.GOOS == "windows" {
 		t.Skip("shell-script fake git is not portable to windows")
 	}
 	binDir := t.TempDir()
-	logPath := filepath.Join(t.TempDir(), "git-calls.log")
-	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$*\" >> \"$GC_TEST_GIT_LOG\"\n" +
-		"exec sleep 60\n"
+	script := "#!/bin/sh\nexec sleep 60\n"
 	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write blocking fake git: %v", err)
 	}
-	t.Setenv("GC_TEST_GIT_LOG", logPath)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return logPath
 }
 
 // newProbeTestParams returns build params with a fresh probe latch, a tiny
@@ -1415,6 +1494,18 @@ func newProbeTestParams(t *testing.T) (*agentBuildParams, *bytes.Buffer) {
 
 func countLines(s string) int {
 	return strings.Count(s, "\n")
+}
+
+// answerLaterProbes swaps in a fake git that answers "develop" at once and
+// lifts bp's deadline to the default, returning the new fake's call log. A
+// test that tripped the latch with the blocking fake then proves whether a
+// later call spawns git from this log, which a slow process start cannot
+// empty.
+func answerLaterProbes(t *testing.T, bp *agentBuildParams) string {
+	t.Helper()
+	gitLog := installRecordingGitForTemplate(t, "develop")
+	bp.gitProbeDeadline = 0
+	return gitLog
 }
 
 func TestBuildParamsDefaultBranchRecordedRigValueSkipsGit(t *testing.T) {
@@ -1445,6 +1536,9 @@ func TestBuildParamsDefaultBranchEmptyDirIsMainWithoutGit(t *testing.T) {
 func TestBuildParamsDefaultBranchProbesGitWhenNothingRecorded(t *testing.T) {
 	installRecordingGitForTemplate(t, "develop")
 	bp, _ := newProbeTestParams(t)
+	// The fake answers at once; the default deadline keeps a slow process
+	// start from reading as a missed probe.
+	bp.gitProbeDeadline = 0
 
 	if got := bp.defaultBranch("", t.TempDir()); got != "develop" {
 		t.Fatalf("defaultBranch = %q, want the probed branch", got)
@@ -1455,17 +1549,21 @@ func TestBuildParamsDefaultBranchProbesGitWhenNothingRecorded(t *testing.T) {
 // "main", and the first miss latches the whole build: the second agent, in a
 // different directory, spawns no git and logs no second line.
 func TestBuildParamsDefaultBranchMissedDeadlineLatchesBuild(t *testing.T) {
-	gitLog := installBlockingGitForTemplate(t)
+	installBlockingGitForTemplate(t)
 	bp, stderr := newProbeTestParams(t)
 
 	if got := bp.defaultBranch("", t.TempDir()); got != "" {
 		t.Fatalf("first defaultBranch = %q, want empty on a missed deadline", got)
 	}
+	if !bp.gitLatch.tripped() {
+		t.Fatal("latch not tripped by a missed deadline")
+	}
+	gitLog := answerLaterProbes(t, bp)
 	if got := bp.defaultBranch("", t.TempDir()); got != "" {
 		t.Fatalf("second defaultBranch = %q, want empty while latched", got)
 	}
-	if n := countLines(readTemplateGitCalls(t, gitLog)); n != 1 {
-		t.Fatalf("git invocations = %d, want exactly 1 (the latch must skip the second dir)", n)
+	if calls := readTemplateGitCalls(t, gitLog); calls != "" {
+		t.Fatalf("latched build probed git for the second dir:\n%s", calls)
 	}
 	if n := strings.Count(stderr.String(), "\n"); n != 1 {
 		t.Fatalf("stderr lines = %d, want exactly 1:\n%s", n, stderr.String())
@@ -1477,47 +1575,59 @@ func TestBuildParamsDefaultBranchMissedDeadlineLatchesBuild(t *testing.T) {
 
 // The latch lives on one build's params: a fresh params value probes again.
 func TestBuildParamsDefaultBranchFreshParamsProbeAgain(t *testing.T) {
-	gitLog := installBlockingGitForTemplate(t)
+	installBlockingGitForTemplate(t)
 	first, _ := newProbeTestParams(t)
 	second, _ := newProbeTestParams(t)
 
 	first.defaultBranch("", t.TempDir())
-	second.defaultBranch("", t.TempDir())
-	if n := countLines(readTemplateGitCalls(t, gitLog)); n != 2 {
-		t.Fatalf("git invocations = %d, want 2 (one per build)", n)
+	if !first.gitLatch.tripped() {
+		t.Fatal("latch not tripped by a missed deadline")
+	}
+	gitLog := answerLaterProbes(t, second)
+	if got := second.defaultBranch("", t.TempDir()); got != "develop" {
+		t.Fatalf("fresh params defaultBranch = %q, want the probed branch", got)
+	}
+	if n := countLines(readTemplateGitCalls(t, gitLog)); n != 1 {
+		t.Fatalf("git invocations = %d, want 1 for the fresh build", n)
 	}
 }
 
 // Params built as a literal carry no latch (allocator_plan.go); each call then
 // pays its own deadline and nothing panics.
 func TestBuildParamsDefaultBranchNilLatchPaysEachDeadline(t *testing.T) {
-	gitLog := installBlockingGitForTemplate(t)
+	installBlockingGitForTemplate(t)
 	bp, _ := newProbeTestParams(t)
 	bp.gitLatch = nil
 
-	for i := 0; i < 2; i++ {
-		if got := bp.defaultBranch("", t.TempDir()); got != "" {
-			t.Fatalf("call %d defaultBranch = %q, want empty", i, got)
-		}
+	if got := bp.defaultBranch("", t.TempDir()); got != "" {
+		t.Fatalf("first defaultBranch = %q, want empty on a missed deadline", got)
 	}
-	if n := countLines(readTemplateGitCalls(t, gitLog)); n != 2 {
-		t.Fatalf("git invocations = %d, want 2 (no latch, no sharing)", n)
+	gitLog := answerLaterProbes(t, bp)
+	if got := bp.defaultBranch("", t.TempDir()); got != "develop" {
+		t.Fatalf("second defaultBranch = %q, want the probed branch (no latch, no sharing)", got)
+	}
+	if n := countLines(readTemplateGitCalls(t, gitLog)); n != 1 {
+		t.Fatalf("git invocations = %d, want 1 for the second call", n)
 	}
 }
 
 // Build params are copied by value (build_desired_state.go, allocator_index.go);
 // the latch must be shared across the copies.
 func TestBuildParamsDefaultBranchCopySharesLatch(t *testing.T) {
-	gitLog := installBlockingGitForTemplate(t)
+	installBlockingGitForTemplate(t)
 	bp, _ := newProbeTestParams(t)
 	cp := *bp
 
 	bp.defaultBranch("", t.TempDir())
+	if !bp.gitLatch.tripped() {
+		t.Fatal("latch not tripped by a missed deadline")
+	}
+	gitLog := answerLaterProbes(t, &cp)
 	if got := cp.defaultBranch("", t.TempDir()); got != "" {
 		t.Fatalf("copy defaultBranch = %q, want empty while the original is latched", got)
 	}
-	if n := countLines(readTemplateGitCalls(t, gitLog)); n != 1 {
-		t.Fatalf("git invocations = %d, want 1 shared across the copy", n)
+	if calls := readTemplateGitCalls(t, gitLog); calls != "" {
+		t.Fatalf("copy probed git although the original is latched:\n%s", calls)
 	}
 }
 
@@ -1565,7 +1675,7 @@ func TestGitProbeLatchTripsOnce(t *testing.T) {
 // through the constructor, not a literal, so a constructor that forgets the
 // latch fails here.
 func TestNewAgentBuildParamsWiresTheProbeLatch(t *testing.T) {
-	gitLog := installBlockingGitForTemplate(t)
+	installBlockingGitForTemplate(t)
 	bp := newAgentBuildParams("bright-lights", t.TempDir(), &config.City{}, nil, testBeaconTime, nil, io.Discard)
 	if bp.gitLatch == nil {
 		t.Fatal("newAgentBuildParams left gitLatch nil: the build would pay one deadline per agent")
@@ -1576,11 +1686,12 @@ func TestNewAgentBuildParamsWiresTheProbeLatch(t *testing.T) {
 	if got := bp.defaultBranch("", t.TempDir()); got != "" {
 		t.Fatalf("first defaultBranch = %q, want empty on a missed deadline", got)
 	}
+	gitLog := answerLaterProbes(t, &cp)
 	if got := cp.defaultBranch("", t.TempDir()); got != "" {
 		t.Fatalf("copy defaultBranch = %q, want empty while latched", got)
 	}
-	if n := countLines(readTemplateGitCalls(t, gitLog)); n != 1 {
-		t.Fatalf("git invocations = %d, want 1 shared across the constructor's copies", n)
+	if calls := readTemplateGitCalls(t, gitLog); calls != "" {
+		t.Fatalf("copy probed git although the constructor's latch is tripped:\n%s", calls)
 	}
 }
 
@@ -1588,7 +1699,7 @@ func TestNewAgentBuildParamsWiresTheProbeLatch(t *testing.T) {
 // unset-dir "main" are answers that need no git, so they must still be given
 // after the latch trips, with no new spawn.
 func TestBuildParamsDefaultBranchTrippedLatchKeepsRecordedAndEmptyDirAnswers(t *testing.T) {
-	gitLog := installBlockingGitForTemplate(t)
+	installBlockingGitForTemplate(t)
 	bp, _ := newProbeTestParams(t)
 	bp.rigs = []config.Rig{{Name: "api", DefaultBranch: "release"}}
 
@@ -1598,14 +1709,15 @@ func TestBuildParamsDefaultBranchTrippedLatchKeepsRecordedAndEmptyDirAnswers(t *
 	if !bp.gitLatch.tripped() {
 		t.Fatal("latch not tripped by a missed deadline")
 	}
+	gitLog := answerLaterProbes(t, bp)
 	if got := bp.defaultBranch("api", t.TempDir()); got != "release" {
 		t.Fatalf("recorded rig value after trip = %q, want release", got)
 	}
 	if got := bp.defaultBranch("", ""); got != "main" {
 		t.Fatalf("empty dir after trip = %q, want main", got)
 	}
-	if n := countLines(readTemplateGitCalls(t, gitLog)); n != 1 {
-		t.Fatalf("git invocations = %d, want 1 (only the tripping probe)", n)
+	if calls := readTemplateGitCalls(t, gitLog); calls != "" {
+		t.Fatalf("answers after the trip probed git:\n%s", calls)
 	}
 }
 
