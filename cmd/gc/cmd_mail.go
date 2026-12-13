@@ -132,7 +132,8 @@ func appendNotifyOp(ids []string, opID string) []string {
 // newMailNudgeFunc notifies a mail recipient from sender, passing the mail
 // message id as the notice's cause (sendMailNotify). Under require a notice
 // the op journal cannot record is refused before the recipient resolves, so
-// it materializes no configured named session's row.
+// it materializes no configured named session's row. A recipient that
+// resolves to a closed session is refused (errMailRecipientClosed).
 func newMailNudgeFunc(sender string) nudgeFunc {
 	return func(recipient, messageID string) (string, error) {
 		target, err := resolveMessageOpTarget(recipient, mailNotifyOpRequest(mailNotifyText(sender), messageID), io.Discard)
@@ -142,8 +143,23 @@ func newMailNudgeFunc(sender string) nudgeFunc {
 		if err != nil {
 			return "", err
 		}
+		if target.closed {
+			return "", closedMailRecipientError(target.sessionID)
+		}
 		return sendMailNotify(target, sender, messageID)
 	}
+}
+
+// errMailRecipientClosed is a mail notice refused because its recipient
+// resolved to a closed session. A closed session takes no turn, and a notice
+// queued for it would be claimed by whichever live session holds its alias now
+// (queuedNudgeClaimableForTarget), whose inbox does not hold mail delivered to
+// the closed session's id.
+var errMailRecipientClosed = errors.New("the recipient's session is closed and takes no turn")
+
+// closedMailRecipientError is errMailRecipientClosed naming the session.
+func closedMailRecipientError(id string) error {
+	return fmt.Errorf("%w: session %q", errMailRecipientClosed, id)
 }
 
 func newMailCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -2059,9 +2075,9 @@ still marked.`,
 func newMailMarkUnreadCmd(stdout, stderr io.Writer) *cobra.Command {
 	var jsonOut bool
 	cmd := &cobra.Command{
-		Use:   "mark-unread <id>",
-		Short: "Mark a message as unread",
-		Long:  `Mark a message as unread. The message will appear again in inbox results.`,
+		Use:   "mark-unread <id>...",
+		Short: "Mark one or more messages as unread",
+		Long:  `Mark one or more messages as unread, taking IDs like mark-read. They will appear again in inbox results.`,
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			code := 0
@@ -2786,12 +2802,18 @@ func doMailReplyJSON(mp mail.Provider, rec events.Recorder, id, sender, subject,
 
 	notified := false
 	var notifyOps []string
-	if nudgeFn != nil && reply.To != "human" {
-		if opID, err := nudgeFn(reply.To, reply.ID); err != nil {
+	if nudgeFn != nil {
+		recipient, err := replyNoticeRecipient(mp, reply)
+		switch {
+		case err != nil:
 			fmt.Fprintf(stderr, "gc mail reply: nudge failed: %v\n", err) //nolint:errcheck // best-effort stderr
-		} else {
-			notified = true
-			notifyOps = appendNotifyOp(notifyOps, opID)
+		case recipient != "human":
+			if opID, err := nudgeFn(recipient, reply.ID); err != nil {
+				fmt.Fprintf(stderr, "gc mail reply: nudge failed: %v\n", err) //nolint:errcheck // best-effort stderr
+			} else {
+				notified = true
+				notifyOps = appendNotifyOp(notifyOps, opID)
+			}
 		}
 	}
 	if jsonOut {
@@ -2799,6 +2821,30 @@ func doMailReplyJSON(mp mail.Provider, rec events.Recorder, id, sender, subject,
 		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail reply", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.reply", Action: "reply", ID: reply.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified, NotifyOpIDs: notifyOps})
 	}
 	return 0
+}
+
+// mailRecipientRouter is the optional mail-provider capability of naming the
+// route a message is delivered to (beadmail.Provider.RecipientRoute).
+type mailRecipientRouter interface {
+	RecipientRoute(id string) (string, error)
+}
+
+// replyNoticeRecipient is the address a reply's notice is for: the route the
+// provider delivered the reply to, where the provider names one
+// (mailRecipientRouter), else the reply's To. A reply goes to the other party
+// on the thread, and its To is the display address that party had when the
+// message it answers was sent, which names no session, or another one, once
+// that session's alias changes or it closes.
+func replyNoticeRecipient(mp mail.Provider, reply mail.Message) (string, error) {
+	router, ok := mp.(mailRecipientRouter)
+	if !ok {
+		return reply.To, nil
+	}
+	route, err := router.RecipientRoute(reply.ID)
+	if err != nil {
+		return "", fmt.Errorf("reading where reply %s was delivered: %w", reply.ID, err)
+	}
+	return route, nil
 }
 
 // cmdMailMarkRead marks a message as read.
@@ -2883,28 +2929,44 @@ func doMailMarkUnread(mp mail.Provider, rec events.Recorder, args []string, stdo
 }
 
 func doMailMarkUnreadJSON(mp mail.Provider, rec events.Recorder, args []string, jsonOut bool, stdout, stderr io.Writer) int {
-	if len(args) < 1 {
+	ids := splitMessageIDArgs(args)
+	if len(ids) < 1 {
 		fmt.Fprintln(stderr, "gc mail mark-unread: missing message ID") //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	id := args[0]
-	if err := mp.MarkUnread(id); err != nil {
-		telemetry.RecordMailOp(context.Background(), "mark_unread", err)
-		fmt.Fprintf(stderr, "gc mail mark-unread: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
+	exit := 0
+	marked := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if err := mp.MarkUnread(id); err != nil {
+			telemetry.RecordMailOp(context.Background(), "mark_unread", err)
+			if len(ids) > 1 {
+				fmt.Fprintf(stderr, "gc mail mark-unread %s: %v\n", id, err) //nolint:errcheck // best-effort stderr
+			} else {
+				fmt.Fprintf(stderr, "gc mail mark-unread: %v\n", err) //nolint:errcheck // best-effort stderr
+			}
+			exit = 1
+			continue
+		}
+		telemetry.RecordMailOp(context.Background(), "mark_unread", nil)
+		rec.Record(events.Event{
+			Type:    events.MailMarkedUnread,
+			Actor:   eventActor(),
+			Subject: id,
+			Payload: mailEventPayload(nil),
+		})
+		marked = append(marked, id)
+		if !jsonOut {
+			fmt.Fprintf(stdout, "Marked %s as unread\n", id) //nolint:errcheck // best-effort stdout
+		}
 	}
-	telemetry.RecordMailOp(context.Background(), "mark_unread", nil)
-	rec.Record(events.Event{
-		Type:    events.MailMarkedUnread,
-		Actor:   eventActor(),
-		Subject: id,
-		Payload: mailEventPayload(nil),
-	})
-	if jsonOut {
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail mark-unread", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.mark-unread", Action: "mark-unread", ID: id, IDs: []string{id}, Count: intRef(1)})
+	if jsonOut && exit == 0 {
+		result := mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.mark-unread", Action: "mark-unread", IDs: marked, Count: intRef(len(marked))}
+		if len(marked) == 1 {
+			result.ID = marked[0]
+		}
+		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail mark-unread", result)
 	}
-	fmt.Fprintf(stdout, "Marked %s as unread\n", id) //nolint:errcheck // best-effort stdout
-	return 0
+	return exit
 }
 
 // cmdMailDelete deletes a message.

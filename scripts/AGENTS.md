@@ -28,7 +28,7 @@ shell. A login shell sources `/etc/profile`, whose macOS `path_helper` moves
 `/usr/bin` ahead of Homebrew, and the login profile under the forwarded
 `HOME`. The job would then run other `python3`, `bash` and `git` binaries than
 the caller resolved. `TestFanOutJobsKeepTheCallersPATH` in
-`scripts/git_test_env_test.go` fails on a login shell.
+`scripts/git_test_env_fanout_test.go` fails on a login shell.
 
 ## Fixture HOMEs never reach Homebrew
 

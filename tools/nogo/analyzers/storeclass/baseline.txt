@@ -79,8 +79,6 @@ cmd/gc/api_state.go	liveReadOwner	raw-param	1
 cmd/gc/api_state.go	liveReadOwner	raw-result	1
 cmd/gc/api_state.go	primeThenStartReconciler	raw-param	1
 cmd/gc/api_state.go	relicStoreRef	raw-param	2
-cmd/gc/api_state.go	scheduleCloseBeadStoreHandle	raw-param	1
-cmd/gc/api_state.go	scheduleCloseReplacedBeadStoreHandles	raw-param	2
 cmd/gc/api_state.go	storePointerKey	raw-param	1
 cmd/gc/api_state.go	uncachedBeadStore	cache-peel	1
 cmd/gc/api_state.go	uncachedBeadStore	cap-assert	1
@@ -439,8 +437,6 @@ cmd/gc/cmd_convoy.go	convoyAutocloseHomes	raw-field	1
 cmd/gc/cmd_convoy.go	convoyBindingOwnedIDs	raw-param	1
 cmd/gc/cmd_convoy.go	convoyChildStore	raw-param	2
 cmd/gc/cmd_convoy.go	convoyChildStore	raw-result	1
-cmd/gc/cmd_convoy.go	convoyMembersByStore	mint	1
-cmd/gc/cmd_convoy.go	convoyMembersByStore	raw-field	1
 cmd/gc/cmd_convoy.go	convoyStoreView	raw-field	1
 cmd/gc/cmd_convoy.go	convoyStoreViewsWithBinding	cap-assert	1
 cmd/gc/cmd_convoy.go	convoyWithStore	raw-field	1
@@ -869,6 +865,9 @@ cmd/gc/doctor_executor_identity_residue_check.go	newExecutorIdentityResidueCheck
 cmd/gc/doctor_executor_identity_residue_check.go	sameStoreEngine	raw-param	2
 cmd/gc/doctor_hold_label_conventions.go	holdLabelConventionsCheck	raw-field	1
 cmd/gc/doctor_hold_label_conventions.go	newHoldLabelConventionsCheck	raw-param	1
+cmd/gc/doctor_hold_label_routed_to.go	holdLabelRoutedToCheck	raw-field	1
+cmd/gc/doctor_hold_label_routed_to.go	holdRouteTarget	raw-field	1
+cmd/gc/doctor_hold_label_routed_to.go	newHoldLabelRoutedToCheck	raw-param	1
 cmd/gc/doctor_nested_worktree_liveness.go	doctorLiveSessionWorktreeDirs	raw-param	1
 cmd/gc/doctor_nested_worktree_liveness.go	doctorNestedWorktreeLiveness	raw-param	1
 cmd/gc/doctor_ops_recording.go	newOpsRecordingDoctorCheck	raw-param	1
@@ -1210,7 +1209,6 @@ cmd/gc/pool_session_name.go	gcSweepSessionBeadsAt	raw-param	1
 cmd/gc/pool_session_name.go	liveOpenSessionAssignmentExists	raw-param	1
 cmd/gc/pool_session_name.go	liveSessionBeadExistsByIdentity	raw-param	1
 cmd/gc/pool_session_name.go	liveWorkAssignmentStillReleasable	raw-param	1
-cmd/gc/pool_session_name.go	makeOpenCurrentlyProcessingStoreRefIndex	raw-param	1
 cmd/gc/pool_session_name.go	makeOpenSessionStoreRefIndex	raw-param	1
 cmd/gc/pool_session_name.go	memoizedLiveOpenSessionAssignmentExists	raw-param	1
 cmd/gc/pool_session_name.go	releaseConfirmedOrphanSessionWork	raw-param	3
@@ -1254,9 +1252,6 @@ cmd/gc/ready_federation.go	rigLegsExcludingCityName	raw-param	1
 cmd/gc/ready_federation.go	rigLegsExcludingCityName	raw-result	1
 cmd/gc/ready_work_api.go	readyWorkScopedStore	raw-var	1
 cmd/gc/reconcile_effect_close.go	closeReleases	raw-field	1
-cmd/gc/reconcile_effect_close.go	closeReleases.pruneLiveness	raw-param	1
-cmd/gc/reconcile_effect_close.go	closeReleases.workDirInUse	raw-param	1
-cmd/gc/reconcile_effect_close.go	storePruneLiveness	raw-param	1
 cmd/gc/reconcile_effect_metadata.go	aliasAvailability	mint	1
 cmd/gc/reconcile_effects_registry.go	effectReads	raw-field	2
 cmd/gc/reconcile_fenced_store.go	_	raw-var	1
@@ -1743,18 +1738,7 @@ cmd/gc/worker_handle.go	workerSessionTargetPendingWithConfig	raw-param	1
 cmd/gc/worker_handle.go	workerSessionTargetRunningWithConfig	raw-param	1
 cmd/gc/worker_handle.go	workerStopSessionTargetForShutdownWithConfig	raw-param	1
 internal/api/handler_beads.go	collectBeadGraph	mint	1
-internal/api/handler_convoy_dispatch.go	workflowStoreByRef	unwrap	1
-internal/api/handler_convoy_dispatch.go	workflowStoreInfo	raw-field	1
-internal/api/huma_handlers_orders.go	appendOrdersClassStoreInfo	unwrap	1
-internal/api/huma_handlers_orders.go	orderFrontDoorsFromWorkflowInfos	mint	2
-internal/api/huma_handlers_orders.go	orderHistoryBeadAcrossStoreInfos	read-marker	1
-internal/api/huma_handlers_orders.go	orderHistoryBeadsAcrossStoreInfos	read-marker	1
-internal/api/huma_handlers_orders.go	orderHistoryBeadsAcrossStoreInfosCachedFirst	read-marker	1
-internal/api/huma_handlers_runs.go	Server.cancelRun	mint	1
-internal/api/huma_handlers_runs.go	planRunCancel	mint	1
-internal/api/orders_feed.go	buildOrderRunFeedItems	mint	1
-internal/api/orders_feed.go	buildOrderRunFeedItems	read-marker	1
-internal/api/state.go	State	raw-result	3
+internal/api/state.go	State	raw-result	2
 internal/dispatch/control.go	spawnNextAttempt	mint	1
 internal/dispatch/drain.go	claimDrainReservation	raw-param	1
 internal/dispatch/drain.go	claimDrainReservationCAS	raw-param	1

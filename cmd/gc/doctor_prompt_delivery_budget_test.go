@@ -27,12 +27,13 @@ func startupPromptOverhead(agentName string) int {
 // GC_RIG_ROOT), auto-restored by t.Setenv on test cleanup. Without this, a
 // test run from inside a real gc-managed session (which sets these) would
 // leak ambient rig/agent identity into what should be a hermetic fixture.
-// Every reader of these vars (cmd_prime.go's buildPrimeContextFor) treats
-// an empty value the same as unset (`os.Getenv(k) != ""`), so t.Setenv(k,
-// "") is behaviorally equivalent to unsetting.
+// It clears GC_SESSION too, which effectiveProviderName reads over the
+// fixture's [session] provider. Every reader of these vars treats an empty
+// value the same as unset (`os.Getenv(k) != ""`), so t.Setenv(k, "") is
+// behaviorally equivalent to unsetting.
 func clearPromptDeliveryBudgetEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"GC_ALIAS", "GC_AGENT", "GC_DIR", "GC_RIG", "GC_RIG_ROOT"} {
+	for _, k := range []string{"GC_ALIAS", "GC_AGENT", "GC_DIR", "GC_RIG", "GC_RIG_ROOT", "GC_SESSION"} {
 		t.Setenv(k, "")
 	}
 }
@@ -501,6 +502,39 @@ func TestPromptDeliveryBudgetCheck_SuspendedAgentSkipped(t *testing.T) {
 	}
 }
 
+// TestPromptDeliveryBudgetCheck_ImplicitAgentMeasuresBuiltinWorkerPrompt pins
+// that the check sizes the startup prompt an implicit provider agent launches
+// with: it carries no prompt_template, yet starts with the core pack's builtin
+// worker prompt, so an oversized builtin prompt on a runtime with no post-start
+// delivery hard-fails for that agent.
+func TestPromptDeliveryBudgetCheck_ImplicitAgentMeasuresBuiltinWorkerPrompt(t *testing.T) {
+	clearPromptDeliveryBudgetEnv(t)
+	cityPath := t.TempDir()
+	// A stand-in core pack whose graph-worker prompt (the default formula_v2
+	// pick) is oversized; the bundled pack's prompt clears the budget.
+	coreDir := t.TempDir()
+	writePromptFile(t, coreDir, "pack.toml", "[pack]\nname = \"core\"\nschema = 2\n")
+	writePromptFile(t, coreDir, filepath.Join("assets", "prompts", "graph-worker.md"), strings.Repeat("a", 100000))
+	agent := config.Agent{Name: "claude", Provider: "claude", Implicit: true, StartCommand: "true", PromptMode: "arg", Session: "subprocess"}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "demo"},
+		PackDirs:  []string{coreDir},
+		Agents:    []config.Agent{agent},
+	}
+	if got := startupPromptTemplate(cfg, &agent); got != filepath.Join(coreDir, "assets", "prompts", "graph-worker.md") {
+		t.Fatalf("startupPromptTemplate = %q, want the stand-in core graph-worker prompt", got)
+	}
+
+	res := runPromptDeliveryBudgetCheck(t, cfg, cityPath)
+	if res.Status != doctor.StatusError {
+		t.Fatalf("implicit agent with an oversized builtin prompt: status = %v, want StatusError; message=%q details=%v", res.Status, res.Message, res.Details)
+	}
+	details := joinedDetails(res)
+	if !strings.Contains(details, agent.QualifiedName()+": hard-fail") {
+		t.Errorf("details missing hard-fail for implicit agent %q: %v", agent.QualifiedName(), res.Details)
+	}
+}
+
 // The wiring is the fix: promptDeliveryBudgetDoctorCheck only runs at all if
 // buildDoctorChecks registers it, mirroring
 // TestBuildDoctorChecksRegistersRigWorktreesCheck's pattern for a different
@@ -762,5 +796,46 @@ func TestPromptDeliveryBudgetCheck_RendersResolvedWorkDir(t *testing.T) {
 	}
 	if _, err := os.Stat(wantWorkDir); !os.IsNotExist(err) {
 		t.Errorf("workdir %q exists after the check (stat err=%v); doctor must not create it", wantWorkDir, err)
+	}
+}
+
+// An oversized prompt on a provider that passes it into the system prompt
+// reaches the agent through a file, so it clears the argv budget. A city that
+// switches the provider's flag off gets the argv budget, and its nudge-fallback
+// warning, back, and so does a session whose runtime passes no file, which the
+// check reads as the session provider is built: GC_SESSION over [session]
+// provider.
+func TestPromptDeliveryBudgetCheck_SystemPromptCarriesOversizedPrompt(t *testing.T) {
+	clearPromptDeliveryBudgetEnv(t)
+	off := ""
+	switchedOff := config.BuiltinProviderAlias("claude")
+	switchedOff.SystemPromptFileFlag = &off
+	for _, tc := range []struct {
+		name, city, gcSession string
+		spec                  config.ProviderSpec
+		want                  doctor.CheckStatus
+	}{
+		{name: "claude passes the prompt as a file", spec: config.BuiltinProviderAlias("claude"), want: doctor.StatusOK},
+		{name: "a city that switches the flag off", spec: switchedOff, want: doctor.StatusWarning},
+		{name: "k8s that city.toml names", city: "k8s", spec: config.BuiltinProviderAlias("claude"), want: doctor.StatusWarning},
+		{name: "k8s that GC_SESSION names over none in city.toml", gcSession: "k8s", spec: config.BuiltinProviderAlias("claude"), want: doctor.StatusWarning},
+		{name: "tmux that GC_SESSION names over city.toml's k8s", city: "k8s", gcSession: "tmux", spec: config.BuiltinProviderAlias("claude"), want: doctor.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_SESSION", tc.gcSession)
+			cityPath := t.TempDir()
+			tmpl := writePromptFile(t, cityPath, "prompts/oversized.md", strings.Repeat("a", 100000))
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "demo"},
+				Session:   config.SessionConfig{Provider: tc.city},
+				Agents:    []config.Agent{{Name: "oversized", Provider: "claude", Session: "tmux", PromptTemplate: tmpl}},
+				Providers: map[string]config.ProviderSpec{"claude": tc.spec},
+			}
+			check := newPromptDeliveryBudgetDoctorCheck(cityPath, cfg, func(name string) (string, error) { return "/usr/bin/" + name, nil })
+			res := check.Run(&doctor.CheckContext{CityPath: cityPath})
+			if res.Status != tc.want {
+				t.Fatalf("status = %v, want %v; message=%q details=%v", res.Status, tc.want, res.Message, res.Details)
+			}
+		})
 	}
 }

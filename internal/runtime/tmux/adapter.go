@@ -297,7 +297,8 @@ func (p *Provider) RunLive(name string, cfg runtime.Config) error {
 // Relaunch re-launches the agent inside an already-provisioned (warm) tmux
 // session without re-creating it: the box, its session environment, and any
 // staged overlay/copy files are left intact; only the agent command is respawned
-// (respawn-pane -k) and the post-launch orchestration re-run. This is the
+// (respawn-pane -k), the MouseOn options applied as Start applies them, and the
+// post-launch orchestration re-run. This is the
 // agent-half of the runtime/transport un-weld (B1) — it lets the reconciler apply
 // a launch-only config change without the full reprovision a Stop+Start forces.
 // Unlike Start it does NOT regenerate the instance token, re-inject env hints, or
@@ -337,14 +338,46 @@ func (p *Provider) Stop(name string) error {
 	// Excluding a caller that lives outside the pane is a harmless no-op.
 	err := p.tm.KillSessionWithProcessesExcluding(name, []string{strconv.Itoa(os.Getpid())})
 	if err != nil && errors.Is(err, ErrSessionNotFound) {
+		p.removeSystemPrompt(name)
 		return nil // idempotent
 	}
 	if err == nil {
 		// Immediately remove from cache so IsRunning reflects the kill
 		// without waiting for an async refresh cycle.
 		p.cache.EvictSession(name)
+		p.removeSystemPrompt(name)
 	}
 	return err
+}
+
+// removeSystemPrompt removes a stopped session's system prompt files: only a
+// running agent reads one, and the session's next launch writes its own. A
+// file that cannot be read or removed stays for the next stop, so it is
+// logged and does not fail the stop.
+func (p *Provider) removeSystemPrompt(name string) {
+	dir := sessionRuntimeDir(p.cfg.RuntimeDir, name)
+	if dir == "" {
+		return
+	}
+	logf := p.logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logf("tmux: reading the directory of stopped session %q: %v", name, err)
+		}
+		return
+	}
+	for _, entry := range entries {
+		if matched, _ := filepath.Match(systemPromptFilePattern, entry.Name()); !matched || entry.IsDir() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logf("tmux: removing a system prompt file of stopped session %q: %v", name, err)
+		}
+	}
 }
 
 // Interrupt sends Ctrl-C to the named tmux session.
@@ -473,6 +506,11 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 // FindRuntimesBySessionID implements [runtime.ProcessTableScanner].
 func (p *Provider) FindRuntimesBySessionID(id string) ([]runtime.LiveRuntime, error) {
 	found, scanErr := proctable.ScanBySessionID(id)
+	if len(found) == 0 {
+		// Nothing to classify: tracking can only mark entries already in found,
+		// so skip the tmux round-trips (a list plus a meta read per session).
+		return found, scanErr
+	}
 	running, listErr := p.ListRunning("")
 	if runtime.IsRuntimeServerAbsent(listErr) {
 		// No tmux server means no session can be gc-tracked, so every scanned
@@ -797,6 +835,13 @@ func (p *Provider) StopBackgroundWork(ctx context.Context, name string) error {
 	return p.tm.StopBackgroundWork(ctx, name)
 }
 
+// HasBackgroundWork reports whether a Codex or Claude session has background
+// terminals or shells running outside its turn. It implements
+// [runtime.BackgroundWorkObserver]; see [Tmux.HasBackgroundWork].
+func (p *Provider) HasBackgroundWork(name string) (bool, error) {
+	return p.tm.HasBackgroundWork(name)
+}
+
 // ResetInterruptedTurn discards the just-interrupted Gemini user turn without
 // restarting the session.
 //
@@ -1070,6 +1115,7 @@ func (p *Provider) StopUnattendedSession(name, expectedToken string) error {
 		return fmt.Errorf("stopping unattended tmux session %q by certified ID %q: %w", name, after.sessionID, err)
 	}
 	p.cache.EvictSession(name)
+	p.removeSystemPrompt(name)
 	return nil
 }
 
@@ -1524,6 +1570,9 @@ func (p *Provider) TeardownServer() error {
 // startOps abstracts tmux operations needed by the startup sequence.
 // This enables unit testing without a real tmux server.
 type startOps interface {
+	// writeSystemPrompt writes text to a new system prompt file of the
+	// session's, owned by this launch attempt alone, and returns its path.
+	writeSystemPrompt(name, text string) (string, error)
 	createSession(name, workDir, command string, env map[string]string) error
 	respawnAgent(name, workDir, command string, env map[string]string) error
 	isSessionRunning(name string) bool
@@ -1541,6 +1590,7 @@ type startOps interface {
 	paneBusy(name string) (bool, error)
 	setRemainOnExit(name string) error
 	disableMouseAndActivity(name string) error
+	applyMouseMode(name string, mouseOn bool) error
 	runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error
 }
 
@@ -1794,6 +1844,69 @@ func (o *tmuxStartOps) recordStartCrash(name, paneContent, status, signal string
 	return o.writeDiagnostic(name, "start-stderr.log", b.String())
 }
 
+// systemPromptFilePattern names the system prompt files in a session's
+// directory under the city runtime root, one per launch attempt. An agent
+// reads its file again after a compaction, so no launch may write a file
+// another launch's agent reads: a start refused because the name is taken
+// would otherwise hand the running agent its instructions.
+const systemPromptFilePattern = "system-prompt-*.md"
+
+// sessionRuntimeDir is the session name's directory under runtimeDir, "" when
+// there is no runtime root.
+func sessionRuntimeDir(runtimeDir, name string) string {
+	dir := citylayout.SessionDiagnosticsDirForRuntimeDir(runtimeDir)
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, name)
+}
+
+// writeSystemPrompt writes text, private to its owner, to a new system prompt
+// file in the session's directory under the city runtime root and returns its
+// path. That directory is never a task or worktree directory. With no runtime
+// root there is nowhere to put the file, which fails the launch rather than
+// starting the agent without its instructions.
+func (o *tmuxStartOps) writeSystemPrompt(name, text string) (string, error) {
+	dir := sessionRuntimeDir(o.runtimeDir, name)
+	if dir == "" {
+		return "", fmt.Errorf("no city runtime root to hold the system prompt file of session %q", name)
+	}
+	if err := runtime.EnsurePrivateDir(dir); err != nil {
+		return "", fmt.Errorf("creating the directory of session %q's system prompt file: %w", name, err)
+	}
+	f, err := os.CreateTemp(dir, systemPromptFilePattern)
+	if err != nil {
+		return "", fmt.Errorf("creating the system prompt file of session %q: %w", name, err)
+	}
+	path := f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("creating %s: %w", path, err)
+	}
+	if err := runtime.WritePrivateFile(path, []byte(text)); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+// passSystemPromptFile writes cfg.SystemPrompt to a system prompt file of
+// this launch's own and returns cfg with its command passing that file through
+// cfg.SystemPromptFileFlag, and the file, which a launch that fails removes.
+// The flag goes before any first message buildLaunchCommand appends. A cfg
+// without both is returned as it is, with no file.
+func passSystemPromptFile(ops startOps, name string, cfg runtime.Config) (runtime.Config, string, error) {
+	if cfg.SystemPrompt == "" || cfg.SystemPromptFileFlag == "" {
+		return cfg, "", nil
+	}
+	path, err := ops.writeSystemPrompt(name, cfg.SystemPrompt)
+	if err != nil {
+		return cfg, "", fmt.Errorf("writing the system prompt file of session %q: %w", name, err)
+	}
+	cfg.Command += " " + cfg.SystemPromptFileFlag + " " + shellquote.Quote(path)
+	return cfg, path, nil
+}
+
 // recordUnconfirmedNudge persists a durable diagnostic artifact when the
 // startup nudge is delivered but not confirmed ([ErrNudgeSubmitUnconfirmed]).
 // The startup nudge has no retry-capable caller (see launchOrchestration), so
@@ -1924,6 +2037,26 @@ func (o *tmuxStartOps) disableMouseAndActivity(name string) error {
 	o.tm.run("set-option", "-t", name, "mouse", "off")             //nolint:errcheck
 	o.tm.run("set-option", "-wt", name, "monitor-activity", "off") //nolint:errcheck
 	return nil
+}
+
+// applyMouseMode leaves the session's mouse option and the agent window's
+// monitor-activity option as doStartSession leaves a session it creates: both
+// "off" when mouseOn is false (disableMouseAndActivity), and neither set when
+// mouseOn is true, so the global settings show through. The agent pane is the
+// target, so a window a human opened and focused is left alone.
+func (o *tmuxStartOps) applyMouseMode(name string, mouseOn bool) error {
+	target, err := o.tm.agentPaneTarget(name)
+	if err != nil {
+		return err
+	}
+	if mouseOn {
+		_, mouseErr := o.tm.run("set-option", "-u", "-t", target, "mouse")
+		_, activityErr := o.tm.run("set-option", "-wu", "-t", target, "monitor-activity")
+		return errors.Join(mouseErr, activityErr)
+	}
+	_, mouseErr := o.tm.run("set-option", "-t", target, "mouse", "off")
+	_, activityErr := o.tm.run("set-option", "-w", "-t", target, "monitor-activity", "off")
+	return errors.Join(mouseErr, activityErr)
 }
 
 func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error {
@@ -2216,7 +2349,8 @@ func finishLaunch(ctx context.Context, ops startOps, name string, cfg runtime.Co
 
 // doRelaunchSession relaunches the agent inside an ALREADY-PROVISIONED (warm) box
 // without re-creating it: it respawns the agent pane with the (possibly changed)
-// launch command, then re-runs the post-launch orchestration. This is the in-repo
+// launch command, applies the (possibly changed) MouseOn options, then re-runs
+// the post-launch orchestration. This is the in-repo
 // pragmatic half of the runtime/transport un-weld (B1) — Provision still owns box
 // creation; this owns the agent's launch into a box that already exists. The box
 // MUST exist: a missing session is an error, not a silent re-provision (the
@@ -2246,16 +2380,24 @@ func doRelaunchSession(ctx context.Context, ops startOps, name string, cfg runti
 		return fmt.Errorf("relaunch: running pre_start: %w", err)
 	}
 
-	fullCommand, promptFile, err := buildLaunchCommand(name, cfg)
+	launch, systemPromptFile, err := passSystemPromptFile(ops, name, cfg)
 	if err != nil {
-		return err
+		return fmt.Errorf("relaunch: %w", err)
+	}
+	fullCommand, promptFile, err := buildLaunchCommand(name, launch)
+	if err != nil {
+		return cleanupLaunchFilesOnError(err, systemPromptFile)
 	}
 	if err := ops.respawnAgent(name, cfg.WorkDir, fullCommand, cfg.Env); err != nil {
-		return cleanupPromptFileOnError(promptFile, fmt.Errorf("relaunch: respawning agent in session %q: %w", name, err))
+		return cleanupLaunchFilesOnError(fmt.Errorf("relaunch: respawning agent in session %q: %w", name, err), promptFile, systemPromptFile)
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("relaunch: respawning agent in session %q: %w", name, err)
 	}
+	// MouseOn is launch-half, so a mouse_mode change relaunches the agent in
+	// this box, whose options doStartSession set for the old value. Apply the
+	// new one the same way. Best-effort, as in doStartSession.
+	_ = ops.applyMouseMode(name, cfg.MouseOn)
 
 	return finishLaunch(ctx, ops, name, cfg, setupTimeout)
 }
@@ -2691,9 +2833,13 @@ func buildLaunchCommand(name string, cfg runtime.Config) (fullCommand, promptFil
 }
 
 func ensureFreshSession(ops startOps, name string, cfg runtime.Config) error {
-	fullCommand, promptFile, err := buildLaunchCommand(name, cfg)
+	launch, systemPromptFile, err := passSystemPromptFile(ops, name, cfg)
 	if err != nil {
 		return err
+	}
+	fullCommand, promptFile, err := buildLaunchCommand(name, launch)
+	if err != nil {
+		return cleanupLaunchFilesOnError(err, systemPromptFile)
 	}
 	err = ops.createSession(name, cfg.WorkDir, fullCommand, cfg.Env)
 	if err == nil {
@@ -2707,23 +2853,23 @@ func ensureFreshSession(ops startOps, name string, cfg runtime.Config) error {
 		}
 	}
 	if !errors.Is(err, ErrSessionExists) {
-		return cleanupPromptFileOnError(promptFile, fmt.Errorf("creating session: %w", err))
+		return cleanupLaunchFilesOnError(fmt.Errorf("creating session: %w", err), promptFile, systemPromptFile)
 	}
 
 	// FreshOnly: the name was taken after Start's held-name check. Refuse it
 	// rather than recycle it, live or dead.
 	if cfg.FreshOnly {
-		return cleanupPromptFileOnError(promptFile, fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name))
+		return cleanupLaunchFilesOnError(fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name), promptFile, systemPromptFile)
 	}
 
 	// Session exists but the pane is already dead (e.g. remain-on-exit corpse).
 	// Safe to recycle even when ProcessNames are unavailable.
 	if !ops.isSessionRunning(name) {
 		if err := ops.killSession(name); err != nil {
-			return cleanupPromptFileOnError(promptFile, fmt.Errorf("killing dead session: %w", err))
+			return cleanupLaunchFilesOnError(fmt.Errorf("killing dead session: %w", err), promptFile, systemPromptFile)
 		}
-		if err := recreateSessionAfterCleanup(ops, name, cfg.WorkDir, fullCommand, cfg.Env, promptFile); err != nil {
-			return cleanupPromptFileOnError(promptFile, fmt.Errorf("creating session after dead-session cleanup: %w", err))
+		if err := recreateSessionAfterCleanup(ops, name, cfg.WorkDir, fullCommand, cfg.Env, promptFile, systemPromptFile); err != nil {
+			return cleanupLaunchFilesOnError(fmt.Errorf("creating session after dead-session cleanup: %w", err), promptFile, systemPromptFile)
 		}
 		return nil
 	}
@@ -2731,7 +2877,7 @@ func ensureFreshSession(ops startOps, name string, cfg runtime.Config) error {
 	// Session exists — without process names we can't distinguish a zombie
 	// from a healthy session, so treat it as a duplicate.
 	if len(cfg.ProcessNames) == 0 {
-		return cleanupPromptFileOnError(promptFile, fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name))
+		return cleanupLaunchFilesOnError(fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name), promptFile, systemPromptFile)
 	}
 
 	// We have process names — check if the agent is alive. A liveness read
@@ -2740,18 +2886,18 @@ func ensureFreshSession(ops startOps, name string, cfg runtime.Config) error {
 	// nothing is killed, as refuseHeldName fails closed.
 	running, liveErr := ops.isRuntimeRunning(name, cfg.ProcessNames)
 	if liveErr != nil {
-		return cleanupPromptFileOnError(promptFile, fmt.Errorf("%w: session %q (agent liveness unknown): %w", runtime.ErrSessionExists, name, liveErr))
+		return cleanupLaunchFilesOnError(fmt.Errorf("%w: session %q (agent liveness unknown): %w", runtime.ErrSessionExists, name, liveErr), promptFile, systemPromptFile)
 	}
 	if running {
-		return cleanupPromptFileOnError(promptFile, fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name))
+		return cleanupLaunchFilesOnError(fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name), promptFile, systemPromptFile)
 	}
 
 	// Zombie: tmux alive but agent dead. Kill and recreate.
 	if err := ops.killSession(name); err != nil {
-		return cleanupPromptFileOnError(promptFile, fmt.Errorf("killing zombie session: %w", err))
+		return cleanupLaunchFilesOnError(fmt.Errorf("killing zombie session: %w", err), promptFile, systemPromptFile)
 	}
-	if err := recreateSessionAfterCleanup(ops, name, cfg.WorkDir, fullCommand, cfg.Env, promptFile); err != nil {
-		return cleanupPromptFileOnError(promptFile, fmt.Errorf("creating session after zombie cleanup: %w", err))
+	if err := recreateSessionAfterCleanup(ops, name, cfg.WorkDir, fullCommand, cfg.Env, promptFile, systemPromptFile); err != nil {
+		return cleanupLaunchFilesOnError(fmt.Errorf("creating session after zombie cleanup: %w", err), promptFile, systemPromptFile)
 	}
 	return nil
 }
@@ -2793,24 +2939,31 @@ func removePromptFile(promptFile string) error {
 	return nil
 }
 
-func cleanupPromptFileOnError(promptFile string, err error) error {
-	if promptFile == "" || err == nil {
+// cleanupLaunchFilesOnError removes the files a launch wrote for its own agent
+// when the launch fails, so a launch that never started an agent leaves none
+// behind. A nil err removes nothing.
+func cleanupLaunchFilesOnError(err error, files ...string) error {
+	if err == nil {
 		return err
 	}
-	if removeErr := removePromptFile(promptFile); removeErr != nil {
-		return errors.Join(err, removeErr)
+	for _, file := range files {
+		if removeErr := removePromptFile(file); removeErr != nil {
+			err = errors.Join(err, removeErr)
+		}
 	}
 	return err
 }
 
-func recreateSessionAfterCleanup(ops startOps, name, workDir, command string, env map[string]string, promptFile string) error {
+func recreateSessionAfterCleanup(ops startOps, name, workDir, command string, env map[string]string, launchFiles ...string) error {
 	err := ops.createSession(name, workDir, command, env)
 	if errors.Is(err, ErrNoServer) {
 		time.Sleep(50 * time.Millisecond)
 		err = ops.createSession(name, workDir, command, env)
 	}
 	if errors.Is(err, ErrSessionExists) {
-		_ = removePromptFile(promptFile)
+		for _, file := range launchFiles {
+			_ = removePromptFile(file)
+		}
 		return nil // race: another process created it
 	}
 	return err

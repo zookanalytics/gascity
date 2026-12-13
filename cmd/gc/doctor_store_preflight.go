@@ -14,11 +14,11 @@ const doctorBeadStorePreflightTimeout = 5 * time.Second
 
 // City + per-rig store checks skipped on outage-shaped preflight; keep in sync with buildDoctorChecks.
 const (
-	doctorCityStoreCheckCount   = 24
+	doctorCityStoreCheckCount   = 26
 	doctorPerRigStoreCheckCount = 3
 )
 
-// City-scoped store probe before store-dependent checks (also used at gc start warmup). Tests override.
+// City-scoped bd read that buildDoctorChecks runs before the store-dependent checks. Tests override.
 var doctorBeadStorePreflight = defaultDoctorBeadStorePreflight
 
 func defaultDoctorBeadStorePreflight(cityPath string, _ func(string) (beads.Store, error)) error {

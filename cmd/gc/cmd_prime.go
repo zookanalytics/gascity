@@ -168,9 +168,10 @@ type promptBudgetJSON struct {
 
 // reportPromptDeliveryBudget computes and reports (on stderr) the
 // promptDelivery budget decision for a --strict gc prime invocation
-// (ga-q8wgom.1.2). It reuses promptDelivery/promptDeliverySupportFor
-// (ga-q8wgom.1.1) rather than re-deriving delivery mode independently, so
-// the strict diagnostic can never disagree with what a real launch does.
+// (ga-q8wgom.1.2). It reuses budgetPromptDelivery, the system-prompt route
+// and promptDelivery/promptDeliverySupportFor (ga-q8wgom.1.1), rather than
+// re-deriving delivery mode independently, so the strict diagnostic can never
+// disagree with what a real launch does.
 //
 // The returned error is non-nil exactly when promptDelivery hard-fails (an
 // oversized prompt on a runtime with no confirmed post-start delivery
@@ -181,7 +182,7 @@ func reportPromptDeliveryBudget(prompt string, a *config.Agent, cfg *config.City
 	sessionTransport := config.ResolveSessionCreateTransport(a.Session, resolved)
 	isACP := sessionTransport == config.SessionTransportACP
 
-	delivery, dErr := promptDelivery(prompt, isACP, resolved, "", effProvider, cfg.Runtimes)
+	delivery, dErr := budgetPromptDelivery(prompt, isACP, resolved, effProvider, cfg.Runtimes)
 
 	configuredMode := "arg"
 	switch {
@@ -193,6 +194,8 @@ func reportPromptDeliveryBudget(prompt string, a *config.Agent, cfg *config.City
 
 	effectiveMode := "argv"
 	switch {
+	case delivery.EffectiveMode == "system-prompt":
+		effectiveMode = "system-prompt"
 	case dErr != nil:
 		effectiveMode = "hard-fail"
 	case delivery.OversizedFallback:
@@ -498,7 +501,7 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 			continue
 		}
 		var budget *promptBudgetJSON
-		if strictMode && a.PromptTemplate != "" {
+		if strictMode && startupPromptTemplate(cfg, &a) != "" {
 			var budgetErr error
 			budget, budgetErr = reportPromptDeliveryBudget(rendered.Text, &a, cfg, resolved, stderr)
 			if budgetErr != nil {
@@ -1138,6 +1141,25 @@ func primeBuiltinPromptFile(cfg *config.City, a *config.Agent) string {
 		return filepath.Join(coreDir, "assets", "prompts", "graph-worker.md")
 	case a.SupportsInstanceExpansion() || isPoolInstance(cfg, *a):
 		return filepath.Join(coreDir, "assets", "prompts", "pool-worker.template.md")
+	}
+	return ""
+}
+
+// startupPromptTemplate returns the template file a session of a starts with,
+// or "" when it starts with the beacon alone. An explicit prompt_template wins
+// (a [[patches.agent]] one on an implicit agent included); otherwise an
+// implicit agent gets primeBuiltinPromptFile's pick, and any other agent gets
+// nothing. Every consumer that renders or sizes a session's startup prompt
+// takes the template through this helper, because reading
+// Agent.PromptTemplate directly misses an implicit agent's builtin prompt.
+func startupPromptTemplate(cfg *config.City, a *config.Agent) string {
+	switch {
+	case a == nil:
+		return ""
+	case a.PromptTemplate != "":
+		return a.PromptTemplate
+	case a.Implicit && cfg != nil:
+		return primeBuiltinPromptFile(cfg, a)
 	}
 	return ""
 }

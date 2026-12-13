@@ -355,6 +355,7 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		register(doctor.NewProviderParityCheck(cfg))
 		register(doctor.NewFormulaRequirementsCheck(cfg, cityPath))
 		register(doctor.NewNamedAlwaysMinConflictCheck(cfg))
+		register(doctor.NewScaleCheckWorkQueryCorrespondenceCheck(cfg))
 		register(doctor.NewInstructionsFileCheck(cfg, cityPath))
 		register(doctor.NewServiceSecretsPermsCheck(cfg, cityPath))
 		register(doctor.NewSkillCollisionCheck(cfg, cityPath))
@@ -413,6 +414,10 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// that will all fail for the same root cause.
 	if initNeedsBdTooling(cityPath) {
 		register(&doctor.BeadsRoleCheck{})
+		// The city's pinned bd against the range this gc supports: one
+		// root cause the store checks below would otherwise report as
+		// symptoms.
+		register(newBDVersionRangeDoctorCheck(cityPath))
 	}
 	if bdBatchFileCheckApplies(cityPath) {
 		register(newBdBatchFileCheck(cityPath))
@@ -484,8 +489,12 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		}
 		var probeErr error
 		// The preflight is a store read, so it is not run against a stopped
-		// proxied city; the checks it gates report "not checked" instead.
-		if !opts.SkipStorePreflight && !cityStoreStopped {
+		// proxied city; the checks it gates report "not checked" instead. It
+		// reads through bd, so it is not run for a city whose store bd does
+		// not serve, such as a file store. There its answer says nothing about
+		// the city's store, yet a bd that outlasts the deadline would still
+		// read as an outage and drop every store check.
+		if !opts.SkipStorePreflight && !cityStoreStopped && cityUsesBdStoreContract(cityPath) {
 			probeErr = doctorBeadStorePreflight(cityPath, storeFactory)
 			storePreflightPassed = probeErr == nil
 		}
@@ -512,7 +521,15 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 			registerCityStoreCheck(newStorageRigsCheck(cfg, cityPath))
 			registerCityStoreCheck(newStorageSplitCheck(cfg, cityPath))
 			registerCityStoreCheck(newDanglingBlockingEdgesCheck(cfg, cityPath, storeFactory))
+			registerCityStoreCheck(newHoldLabelRoutedToCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newPoolIdleRoutedWorkCheck(cfg, cityPath, storeFactory))
+			registerCityStoreCheck(newUnreachableRoutedWorkCheck(cfg, cityPath, func(path string, q beads.ListQuery) ([]beads.Bead, error) {
+				store, err := storeFactory(path)
+				if err != nil {
+					return nil, fmt.Errorf("opening bead store: %w", err)
+				}
+				return store.List(q)
+			}))
 			registerCityStoreCheck(newV2DemandMigrationsCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newV2SessionMigrationCheck(cfg, cityPath))
 			registerCityStoreCheck(newExecRuntimeIdentityCheck(cfg, cityPath, sessionSP, sessionSPErr))

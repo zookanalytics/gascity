@@ -198,11 +198,11 @@ func (cr *CityRuntime) runOrdersLanePass(ctx context.Context, cityRoot, reason s
 	}
 
 	phaseStart = time.Now()
-	report := cr.dispatchOrdersLocked(ctx, cityRoot, generation, cfg)
+	cr.dispatchOrdersLocked(ctx, cityRoot, generation, cfg)
 	lane.notePass(time.Now(), reason)
 	if trace != nil {
 		trace.RecordControllerOperation(TraceSiteOrderDispatch, TraceReasonRetained, TraceOutcomeComplete,
-			"dispatch_orders", time.Since(phaseStart), report.traceFields())
+			"dispatch_orders", time.Since(phaseStart), nil)
 	}
 	if ctx.Err() != nil {
 		return
@@ -285,84 +285,33 @@ func (cr *CityRuntime) dispatchOrders(ctx context.Context, cityRoot string) {
 }
 
 // dispatchOrdersLocked is the dispatch body. passMu must be held; generation
-// and cfg come from orderPassConfig. It reports how long each arm of the pass
-// took and what the dispatch did with its budget.
-func (cr *CityRuntime) dispatchOrdersLocked(ctx context.Context, cityRoot string, generation uint64, cfg *config.City) orderPassReport {
-	var report orderPassReport
+// and cfg come from orderPassConfig.
+func (cr *CityRuntime) dispatchOrdersLocked(ctx context.Context, cityRoot string, generation uint64, cfg *config.City) {
 	if ctx.Err() != nil {
-		return report
+		return
 	}
 	// A suspended city gets no order pass at all: dispatch already skips it,
 	// and the tracking and mail watchdogs below would read every scope's
 	// store, restarting the proxies suspension retired.
 	if effectiveCitySuspended(cfg, loadSuspensionStateBestEffort(cr.cityPath)) {
-		return report
+		return
 	}
 	now := time.Now()
 	if !cr.wispIndexMigrationApplied {
 		cr.wispIndexMigrationApplied = true
 		cr.applyWispQueryIndexes(ctx)
 	}
-	timeArm := func(took *time.Duration, arm func()) {
-		start := time.Now()
-		arm()
-		*took = time.Since(start)
-	}
-	timeArm(&report.rescan, func() { cr.rescanOrderDispatcherIfDue(cityRoot, cfg, generation, now) })
+	cr.rescanOrderDispatcherIfDue(cityRoot, cfg, generation, now)
 	// Installs whatever is staged — this rescan's result, or a reload staged
 	// while the previous pass held the lock — before anything dispatches
 	// against the outgoing dispatcher.
-	timeArm(&report.install, func() { cr.installPendingOrderDispatcherLocked(ctx) })
-	timeArm(&report.trackingSweep, func() { cr.runOrderTrackingSweepWatchdog(cfg, now) })
-	timeArm(&report.trackingRetention, func() { cr.runOrderTrackingRetentionWatchdog(cfg, now) })
-	timeArm(&report.nudgeMailSweep, func() { cr.runNudgeMailSweepWatchdog(cfg, now) })
+	cr.installPendingOrderDispatcherLocked(ctx)
+	cr.runOrderTrackingSweepWatchdog(cfg, now)
+	cr.runOrderTrackingRetentionWatchdog(cfg, now)
+	cr.runNudgeMailSweepWatchdog(cfg, now)
 	if cr.od != nil {
-		timeArm(&report.dispatch, func() { cr.od.dispatch(ctx, cityRoot, now) })
-		if m, ok := cr.od.(*memoryOrderDispatcher); ok {
-			report.stats, report.hasStats = m.lastPass, true
-		}
+		cr.od.dispatch(ctx, cityRoot, now)
 	}
-	return report
-}
-
-// orderPassReport is how long each arm of one orders pass took, and what the
-// pass's dispatch did with its budget, for the pass's dispatch_orders trace
-// record. The arms run one after another under passMu, so a slow pass names
-// the arm that made it slow, and the dispatch stats say whether the pass ran
-// out of budget or which gate held orders back.
-type orderPassReport struct {
-	rescan            time.Duration
-	install           time.Duration
-	trackingSweep     time.Duration
-	trackingRetention time.Duration
-	nudgeMailSweep    time.Duration
-	dispatch          time.Duration
-	// hasStats reports whether a memory dispatcher ran, and so whether stats
-	// describes this pass.
-	hasStats bool
-	stats    orderDispatchPassStats
-}
-
-// traceFields renders the report as dispatch_orders trace fields.
-func (r orderPassReport) traceFields() map[string]any {
-	fields := map[string]any{
-		"rescan_ms":             r.rescan.Milliseconds(),
-		"install_ms":            r.install.Milliseconds(),
-		"tracking_sweep_ms":     r.trackingSweep.Milliseconds(),
-		"tracking_retention_ms": r.trackingRetention.Milliseconds(),
-		"nudge_mail_sweep_ms":   r.nudgeMailSweep.Milliseconds(),
-		"dispatch_ms":           r.dispatch.Milliseconds(),
-	}
-	if r.hasStats {
-		fields["budget"] = r.stats.budget
-		fields["dispatched"] = r.stats.dispatched
-		fields["unreached"] = r.stats.unreached
-		fields["gated_open_tracking"] = r.stats.gatedOpenTracking
-		fields["gated_open_work"] = r.stats.gatedOpenWork
-		fields["gate_failed_closed"] = r.stats.gateFailedClosed
-		fields["gate_backoff"] = r.stats.gateBackoff
-	}
-	return fields
 }
 
 // stageOrderDispatcher is the reload-side stage: it records next as the

@@ -21,6 +21,16 @@ import (
 // session bead → template and re-stamps gc.routed_to, returning each bead to
 // pool demand. Returns the count of restored beads.
 //
+// The signature it matches is claim residue — gc.work_branch, gc.session_id and
+// gc.session_name — which is provenance, not evidence: the claim path
+// (hookClaimIdentityPatch) stamps gc.work_branch, gc.session_id and, when its
+// env is present, gc.session_name, and the controller (stampRunSessionIdentity)
+// additionally stamps gc.session_name on in-progress assigned work, so it shows
+// where a claimer was and never that the work was done or pushed. The
+// sweep honors a park only as a bd status other than open, or a dispatch hold
+// label (hold:mayor, hold:external); a note-only park is not honored. Each
+// restore is logged with the bead, route, stamped session and lane.
+//
 // Recovery is judgment-free (ZFC): it reads the original pool route from the
 // session bead's own template metadata and re-stamps gc.routed_to. The bead
 // re-enters pool demand; the formula re-evaluates it from there. No role names
@@ -135,8 +145,10 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 			errs = append(errs, fmt.Errorf("bead %s: re-reading before route restore: %w", c.id, getErr))
 			continue
 		}
+		liveSessionID := strings.TrimSpace(live.Metadata[beadmeta.SessionIDMetadataKey])
+		liveSessionName := strings.TrimSpace(live.Metadata[beadmeta.SessionNameMetadataKey])
 		if !isDetachedHandoffOrphanCandidate(live) ||
-			routeIndex.route(strings.TrimSpace(live.Metadata[beadmeta.SessionIDMetadataKey]), strings.TrimSpace(live.Metadata[beadmeta.SessionNameMetadataKey])) != route {
+			routeIndex.route(liveSessionID, liveSessionName) != route {
 			continue // claimed, closed, or re-routed since the snapshot — don't clobber
 		}
 		result.reads++
@@ -144,7 +156,7 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 			errs = append(errs, fmt.Errorf("bead %s: restoring gc.routed_to=%q: %w", c.id, route, setErr))
 			continue
 		}
-		log.Printf("sweepDetachedHandoffOrphans: restored gc.routed_to=%q on detached handoff orphan %s", route, c.id)
+		log.Printf("sweepDetachedHandoffOrphans: restored gc.routed_to=%q on detached handoff orphan %s session_id=%q session_name=%q lane=backstop", route, c.id, liveSessionID, liveSessionName)
 		result.restored++
 	}
 	return result, errors.Join(errs...)
@@ -196,27 +208,41 @@ func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool)
 }
 
 // isDetachedHandoffOrphanCandidate reports whether b has the signature of a
-// fully-detached handoff orphan: open, unassigned, not on an active hold, no
+// fully-detached handoff orphan: open, unassigned, not on a dispatch hold, no
 // pool route (neither gc.routed_to nor a legacy gc.run_target), no gc.kind, not
 // taken over by a graph workflow, not a molecule step (no gc.step_id /
-// gc.step_ref), no merge_result, a pushed-branch record (the "branch" key),
-// and a session back-reference — gc.session_id or gc.session_name — from
-// which the pool route can be recovered. This sweep's
-// novel domain is exactly work that carries *no* self-declared route: a bead
-// that still has gc.run_target is recovered earlier in the same tick by
-// restoreCarriedWorkRoutes from its own declared route, and any non-empty
-// gc.kind is a workflow-root/control/topology bead that carriedPoolRoute
-// deliberately keeps out of pool demand.
+// gc.step_ref), no merge_result, a pushed-branch record (the "branch" key), and
+// a session back-reference — gc.session_id or gc.session_name — from which the pool route
+// can be recovered.
+//
+// The branch and the session stamps are claim residue: provenance, not evidence.
+// The claim path (hookClaimIdentityPatch) stamps gc.work_branch, gc.session_id
+// and, when its env is present, gc.session_name; the controller
+// (stampRunSessionIdentity) additionally stamps gc.session_name on in-progress
+// assigned work. gc.work_branch is where the claimer was, not proof that
+// anything was pushed. The predicate cannot tell finished work from a
+// claim that went nowhere, so it must not treat the residue as a reason to
+// re-route. What it does honor is a park: a bd status other than open (as far as
+// the caller's read can see one: Live.Get folds it into open), and a dispatch
+// hold label (hold:mayor, hold:external; beadmeta.HasDispatchHold). A park
+// recorded only in a note is not honored. The predicate is a pure function
+// of one bead's fields.
+//
+// This sweep's novel domain is exactly work that carries *no* self-declared
+// route: a bead that still has gc.run_target is recovered earlier in the same
+// tick by restoreCarriedWorkRoutes from its own declared route, and any
+// non-empty gc.kind is a workflow-root/control/topology bead that
+// carriedPoolRoute deliberately keeps out of pool demand.
 //
 // The branch gate reads BranchMetadataKey ("branch"), the record a pack's
-// workspace-setup writes when it cuts the branch — the only field that
-// evidences a completed-work handoff. It is deliberately not gc.work_branch:
-// that key is stamped at claim time to the claiming worker's CWD branch, which
-// in a pool is the shared home worktree's default branch, so it sits on every
-// claimed bead — including molecule steps and plain claimed beads that push
-// nothing. gc.step_id / gc.step_ref exclude those steps outright: a molecule
-// step is advanced by its formula chain, never by route recovery, so restoring
-// a route on a parked step only re-offers a dead chain to the pool.
+// workspace-setup writes when it cuts the branch. It is deliberately not
+// gc.work_branch: that key is claim residue, stamped to the claiming worker's
+// CWD branch, which in a pool is the shared home worktree's default branch, so
+// it sits on every claimed bead, including molecule steps and plain claimed
+// beads that push nothing. gc.step_id / gc.step_ref exclude those steps
+// outright: a molecule step is advanced by its formula chain, never by route
+// recovery, so restoring a route on a parked step only re-offers a dead chain
+// to the pool.
 //
 // merge_result belongs in the signature because a merge cadence parks a
 // finished anchor by clearing assignee and gc.routed_to while leaving the
@@ -229,12 +255,11 @@ func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
 	if strings.TrimSpace(b.Assignee) != "" {
 		return false // still assigned — releaseOrphanedPoolAssignments covers this path
 	}
-	if beadmeta.HasActiveHold(b.Labels) {
+	if beadmeta.HasDispatchHold(b.Labels) {
 		// Parked, not detached: whoever parked it cleared the route because the
 		// next actor is not the pool that worked it. Restoring a route decides
-		// what to DO with the bead, which a hold answers (beadmeta.HasActiveHold),
-		// whatever its value names; once the hold lifts the bead is a candidate
-		// again.
+		// what to DO with the bead, which a hold answers (DispatchHoldLabels);
+		// once the hold lifts the bead is a candidate again.
 		return false
 	}
 	if strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) != "" {

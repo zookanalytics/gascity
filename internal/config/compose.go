@@ -1028,6 +1028,9 @@ func validateDeploymentLayer(cfg *City, source string, workspaceSources map[stri
 	if err := ValidateGitHubPRMonitors(cfg); err != nil {
 		return nil, err
 	}
+	if err := ValidateK8sSecretProjection(cfg, source); err != nil {
+		return nil, err
+	}
 	if err := ValidateBeadPolicyStorageCompatibility(cfg, source); err != nil {
 		return nil, err
 	}
@@ -1434,6 +1437,9 @@ func mergeFragment(base, fragment *City, fragMeta toml.MetaData, fragPath string
 	if fragMeta.IsDefined("maintenance") {
 		base.Maintenance = fragment.Maintenance
 	}
+	if fragMeta.IsDefined("stalled_beads") {
+		base.StalledBeads = fragment.StalledBeads
+	}
 	if fragMeta.IsDefined("agent_defaults") || fragMeta.IsDefined("agents") {
 		mergeAgentDefaults(&base.AgentDefaults, fragment.AgentDefaults, fragPath, prov)
 	}
@@ -1624,6 +1630,11 @@ func deepMergeProvider(base, frag ProviderSpec, name string, fragMeta toml.MetaD
 			"accept_startup_dialogs",
 			func() bool { return base.AcceptStartupDialogs != nil },
 			func() { result.AcceptStartupDialogs = cloneBoolPtr(frag.AcceptStartupDialogs) },
+		},
+		{
+			"system_prompt_file_flag",
+			func() bool { return base.SystemPromptFileFlag != nil },
+			func() { result.SystemPromptFileFlag = copyStringPtr(frag.SystemPromptFileFlag) },
 		},
 	}
 	for _, sf := range scalars {

@@ -54,7 +54,7 @@
         },
         "nudge": {
           "type": "string",
-          "description": "Nudge is text typed into the agent's session after startup.\nUsed for CLI agents that don't accept command-line prompts. For a known\npool session whose trigger remains unclaimed after the 90-second recovery\ngrace period, an empty or whitespace-only Nudge does not opt out: it sends\n\"Run gc hook --claim --drain-ack --json now; if it returns work, execute\nit immediately.\" This fallback applies only to the initial stalled-claim\nrecovery; continuation-claim recovery remains configured-only. Unknown\ntemplates receive no fallback."
+          "description": "Nudge is text typed into the agent's session after startup.\nUsed for CLI agents that don't accept command-line prompts. Claim\nrecovery never re-sends it: when a pool session's work stays unclaimed\nor unstarted past the 90-second recovery grace period, the controller\nsends its own built-in \"gc hook --claim\" instruction instead, whatever\nNudge says. The legacy continuation-claim and unstarted-claim backstops\nstill nudge only agents whose Nudge is non-empty; an empty or\nwhitespace-only Nudge leaves those two silent."
         },
         "session": {
           "type": "string",
@@ -1348,6 +1348,10 @@
         "supports_hooks": {
           "type": "boolean",
           "description": "SupportsHooks indicates the provider has an executable hook mechanism\n(settings.json, plugins, etc.) for lifecycle events."
+        },
+        "system_prompt_file_flag": {
+          "type": "string",
+          "description": "SystemPromptFileFlag is the CLI flag that takes a file whose text joins\nthe provider's system prompt. When it is set, every launch of a CLI\nsession on the tmux runtime, resumes included, writes the\nagent's rendered prompt to a file for the session and passes it with this\nflag. The conversation's first message is then a short opener instead of\nthe prompt: the session's beacon line and the agent's nudge, or a default\ninstruction when it has none. The opener goes where prompt_mode sends a\nfirst message: the argv positional for \"arg\", after prompt_flag for\n\"flag\", and typed after launch for \"none\". A wake types the opener alone\nfor a conversation the session records as begun this way, and replays the\nprompt for any other. Claude Code records a conversation's system prompt\nat its first request and reuses it on every later request and resume\nuntil the conversation compacts, when it takes the prompt again from the\ncurrent launch's file. An edited prompt therefore reaches a running\nconversation at its first compaction after its next launch, and every new\nconversation starts with it. A launch that passes no file, such as Claude\nCode started by hand on the same conversation, leaves the session's\nrecord standing, so if the conversation compacts during that launch, its\nrecorded system prompt loses the prompt while its wakes still type only\nthe opener, until it compacts again on a launch that passes the file. The\nbuilt-in claude provider sets it to \"--append-system-prompt-file\". Absent\ninherits the base provider's flag, \"\" switches it off, and any other\nvalue replaces it."
         },
         "instructions_file": {
           "type": "string",
