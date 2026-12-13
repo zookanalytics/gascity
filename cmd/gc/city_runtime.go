@@ -2313,13 +2313,8 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	// which order they belong to, so a direct all-orders sweep is safe and
 	// recovers the jam without depending on any single order being scheduled.
 	// The tracking bead is each order's single-flight gate, so it stays open
-	// while its run is still going (orderRunLiveKeep): while this controller
-	// has the run's dispatch in flight, or while the exec command the bead
-	// records is still running, inside the timeout the run was launched with
-	// plus orderTrackingSweepWatchdogStaleAfter. Every other stale tracking
-	// bead belongs to a run that has ended, such as one whose close failed
-	// while the store was not answering or one a previous controller started,
-	// and is closed at orderTrackingSweepWatchdogStaleAfter.
+	// while orderRunLiveKeep reports its run still going, and every other
+	// stale tracking bead is closed at orderTrackingSweepWatchdogStaleAfter.
 	// Closed-history retention is intentionally left to the maintenance exec
 	// order or the gc order sweep-tracking CLI; the watchdog only recovers
 	// stale tracking beads that are not closed.

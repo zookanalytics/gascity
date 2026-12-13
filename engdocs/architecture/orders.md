@@ -290,38 +290,16 @@ Violations indicate bugs.
   still running.
 
 - **Automated sweeps keep a tracking bead only while its run is going**:
-  The open tracking bead is the order's single-flight gate. Closing it
-  under a run that is still going lets the order start a second run
-  beside it. Keeping it after its run has ended holds the order shut for
-  nothing, which happens when the run's process dies before closing it
-  or when the close fails while the bead store is not answering. Two
-  signals tell a sweep that a run is still going. The first is the
-  dispatcher's in-flight set: the tracking-bead ids whose dispatch
-  goroutine is still running in this controller, shared by every
-  dispatcher a reload builds or retires. The second is the process an
-  exec run's command runs as. The dispatcher and `gc order run` record
-  it on the tracking bead once the command starts (`order_run_process`
-  metadata: the pid and the host's start identity for it), so a sweep in
-  another process, or after a controller restart, can ask the process
-  table whether that same process is still running. Each lane pass runs
-  a watchdog, at most every 30s, that closes stale open tracking beads
-  for every order, so a bead no dispatch closed cannot jam its order. It
-  keeps a bead past 2m while the run is in the in-flight set, however
-  old it is, because the dispatcher kills the run at the timeout it
-  launched it with. It also keeps one while the command the bead records
-  is still running, but only until the bead is 2m older than the timeout
-  the run was launched with (`order_run_timeout` metadata), because the
-  controller that would have killed that run may be gone. Every other
-  stale tracking bead belongs to a run that has ended and closes at 2m.
-  At startup, before the new controller dispatches anything, the
-  orphaned-tracking sweep reads the city store, each rig's store and the
-  orders binding, and closes every open tracking bead except those whose
-  recorded command is still running inside that same bound.
-  `gc order sweep-tracking`, which the core `order-tracking-sweep`
-  maintenance order runs every minute, runs in its own process and
-  cannot see the in-flight set. It keeps every run with no outcome label
-  until the bead is `--stale-after` older than its recorded timeout, and
-  the watchdog closes the bead of a run that has ended well before that.
+  The open tracking bead is the order's single-flight gate. A sweep that
+  closes it under a run still going lets the order start a second run
+  beside it, and one that keeps it after its run has ended holds the
+  order shut. A run can end without closing its bead: its controller
+  stops or crashes, or the close fails while the bead store is not
+  answering. The stale watchdog keeps a bead by `orderRunLiveKeep` and
+  the boot sweep by `orderRunOutlivedItsControllerAt`, both of which read
+  the process an exec run's command runs as (`orders.RunProcess`).
+  `gc order sweep-tracking` runs outside the controller, so it keeps its
+  own rule, `orderTrackingRunInsideTimeout`.
 
 - **A dispatched root is created carrying its run evidence**: The
   open-work gate, the cooldown clock's last-run fallback, the stale-wisp
