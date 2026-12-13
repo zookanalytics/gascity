@@ -483,7 +483,7 @@ func newSnapshotID(to string, now time.Time) (string, error) {
 	}
 }
 
-// lockSnapshotDir takes the directory's snapshot flock, refusing when another
+// lockSnapshotDir takes the directory's snapshot lock, refusing when another
 // snapshot or a restore holds it.
 func lockSnapshotDir(to string) (*filelock.File, error) {
 	path := filepath.Join(to, storageSnapshotLockName)

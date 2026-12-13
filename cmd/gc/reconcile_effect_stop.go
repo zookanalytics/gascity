@@ -114,7 +114,7 @@ type stopPlan struct {
 
 // stalledClaim is the claim an execution-stalled stop gives back: its bead
 // and the seat that holds it. started is the seat's record that a turn began
-// it (stalledClaimOf), which keeps it unless it is on an active hold.
+// it (stalledClaimOf), which keeps it unless it is on a dispatch hold.
 type stalledClaim struct {
 	beadID  string
 	row     session.Info
@@ -307,7 +307,7 @@ func releaseStalledClaim(r *closeReleases, c stalledClaim) {
 		if hit.bead.ID != c.beadID {
 			continue
 		}
-		if c.started && !beadmeta.HasActiveHold(hit.bead.Labels) {
+		if c.started && !beadmeta.HasDispatchHold(hit.bead.Labels) {
 			fmt.Fprintf(r.stderr, "execution-stalled stop: %s keeps claim %s: the seat records that a turn began it\n", c.row.ID, c.beadID) //nolint:errcheck // best-effort
 			continue
 		}
@@ -389,6 +389,7 @@ func stopChoice(v txView, work finalizeWork, probeErr error) finalizeChoice {
 	if v.Alloc != nil && v.Alloc.Snapshot != nil {
 		if e := v.Alloc.Snapshot.Entries[v.It.Key]; e != nil && e.AssignedWork != nil {
 			f.AssignedBead = strings.TrimSpace(e.AssignedWork.BeadID)
+			f.AssignedWorkflowRoot = strings.TrimSpace(e.AssignedWork.WorkflowRoot)
 		}
 	}
 	switch {
