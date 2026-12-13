@@ -9,15 +9,8 @@
 // status, assignee, labels, metadata and edges does not pay to move text it
 // never reads. Each backing honors it at the cheapest level it has:
 //
-//   - BdStore passes --brief to bd list and bd ready, which drops the text
-//     columns from bd's SELECT and from its JSON. A bd older than 1.2.0
-//     refuses the flag as unknown. The store then re-reads without it and
-//     records the refusal for the scope, so later reads of that scope in the
-//     process read whole rows without trying the flag again. A FieldsCore
-//     ready read asks bd for one page of rows first and reads the whole ready
-//     set when that page comes back full (readyBriefOutput). The wisp leg of a
-//     TierWisps or TierBoth list runs bd query, which has no such flag, so its
-//     rows arrive whole and the store clears their text.
+//   - BdStore reads whole rows from bd and clears the text before returning
+//     them.
 //   - NativeDoltStore sets Brief on its reader-role list and ready requests,
 //     which select the library's lite column set.
 //   - CachingStore serves a FieldsCore read from its cache by clearing the
@@ -33,8 +26,8 @@
 // The projection is a declaration on each read rather than a second row type,
 // a store-wide mode, or a change to how often readers read. A store-side view
 // of the core columns would be state each backing has to keep in step with
-// every write, where bd and the native reader already select the lite columns
-// on request. An event-fed in-memory ready set would let the control
+// every write, where the native reader already selects the lite columns on
+// request. An event-fed in-memory ready set would let the control
 // dispatcher drain without a store read at all, but it is correct only while
 // every writer's events reach it, and out-of-process bd writes announce
 // nothing; the dispatcher reads on every drain because a reused answer is
@@ -42,10 +35,7 @@
 // read count and leaves every read as large as before.
 //
 // A declaration is only as good as the caller's claim. A FieldsCore caller
-// that reads Description reads an empty string on every backing. cmd/gc's
-// projected-read flow check (TestProjectedReadFlowsReadNoOmittedField) fails
-// when a function a registered projected read's rows reach selects a
-// Description field.
+// that reads Description reads an empty string on every backing.
 package beads
 
 import (
@@ -766,6 +756,17 @@ func IsCASRetriesExhausted(err error) bool {
 	return errors.As(err, &cre)
 }
 
+// IsRetryableConflict reports whether err is a store write conflict that is
+// known not to have committed, so that repeating the request is safe: a
+// Dolt/MySQL serialization conflict, or a *CASRetriesExhaustedError. Ambiguous
+// connection failures (i/o timeout, invalid connection, an indeterminate
+// commit) are deliberately not retryable: the write may have landed.
+// A bare ErrVersionMismatch is the conditional writers' fence, not exhaustion,
+// and is not retryable either.
+func IsRetryableConflict(err error) bool {
+	return isNativeDoltSerializationConflict(err) || IsCASRetriesExhausted(err)
+}
+
 // IsConditionalWriteUnsupported reports whether err is or wraps
 // ErrConditionalWriteUnsupported.
 func IsConditionalWriteUnsupported(err error) bool {
@@ -875,6 +876,7 @@ var readyExcludeTypes = map[string]bool{
 	"rig":                    true, // rig identity beads
 	"startup-health-episode": true, // per-session-name bookkeeping record, never actionable Ready work (ga-o04bfr.1.1)
 	"op":                     true, // conversation operation journal op, fact and runtime rows; lanes execute them, never Ready (internal/opjournal)
+	"stalled-bead-episode":   true, // per-target-bead stall bookkeeping record, never actionable Ready work (internal/beadstall)
 }
 
 var readyBlockingDependencyTypes = map[string]bool{

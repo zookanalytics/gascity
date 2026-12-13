@@ -60,12 +60,14 @@ import (
 // is a substitute. AllFlag is stated because it says what it does in the member
 // name rather than in a magic status value.
 //
-// A pushed status rides beside AllFlag (nativeListStatusPushdown), which keeps
-// the pinned-flag default lifted under a named status. gc's "open" and its
-// not-closed default push the built-in statuses they fold (mapBdStatus,
-// ListQuery.Matches). One exception: a Live "open" is pushed as bd's raw
-// "open" (nativeListPushesRawOpen). That is the backing's own answer, and
-// Live callers are owed it.
+// The two statuses that map one-to-one onto a bd status are pushed beside
+// AllFlag (nativeListRequestFromListQuery), which keeps the pinned-flag default
+// lifted under a named status. gc's "open" and its not-closed default are
+// every bd status but the ones mapBdStatus maps elsewhere, custom statuses
+// included, so they travel as ExcludeStatus (nativeListExcludedStatuses) and
+// a listing of live work does not read the closed history. One exception: a
+// Live "open" is pushed as bd's raw "open" (nativeListPushesRawOpen). That is
+// the backing's own answer, and Live callers are owed it.
 //
 // The four include flags lift the type and plane suppressions in the same
 // spirit. They are stated individually rather than as IncludeAllTypes because
@@ -739,8 +741,9 @@ func filterReadyByWorkOutcomeFetchBlockers(ctx context.Context, reader issueops.
 // nativeListRequestFromListQuery projects a ListQuery onto the role's request.
 //
 // Only the predicates that push down EXACTLY travel: a parent, an assignee, one
-// label, the metadata equality map, the created-before bound, the statuses
-// nativeListStatusPushdown names, and a type from the store's pushable set. The plural assignee set is fanned out by NativeListPlan.
+// label, the metadata equality map, the created-before bound, the two statuses
+// that map one-to-one onto a bd status, the statuses gc's "open" and its
+// not-closed default leave out, and a type from the store's pushable set. The plural assignee set is fanned out by NativeListPlan.
 // Everything else stays Go-side, and each has a reason the role's own contract
 // supplies:
 //
@@ -754,6 +757,9 @@ func filterReadyByWorkOutcomeFetchBlockers(ctx context.Context, reader issueops.
 //   - TIER, because the plane knobs only ADMIT. There is no member that
 //     excludes the ephemeral rows a TierIssues read must drop, so that filter
 //     is ApplyListQuery's, as the wisp-tier filter already was.
+//   - IDS, because the request carries no ID predicate here; ApplyListQuery
+//     matches them exactly, so an ID listing never pushes a backing limit
+//     (nativeListLimitPushdown).
 func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bool) issueops.ListRequest {
 	req := nativeListReadRequest()
 	limit := nativeListLimitPushdown(query)
@@ -780,7 +786,10 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 	if !query.CreatedBefore.IsZero() {
 		req.CreatedBefore = zeroTimePtr(query.CreatedBefore)
 	}
-	req.Status = nativeListStatusPushdown(query)
+	if nativeListPushableStatus(query.Status) || nativeListPushesRawOpen(query) {
+		req.Status = query.Status
+	}
+	req.ExcludeStatus = nativeListExcludedStatuses(query)
 	if pushableTypes[query.Type] {
 		req.IssueType = query.Type
 	}
@@ -802,11 +811,13 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 // Label + IncludeClosed + TierBoth).
 //
 // THE COST THIS BUYS, recorded rather than discovered later: a durable-tier or
-// typed or not-closed listing now fetches the whole candidate set and cuts the
-// page in Go. That is the same class of cost as the wire's own L2 (a non-created
-// display order pages to exhaustion), and it is the price of not narrowing. It
-// ends when the request can spell an ExcludeStatus, a durable-plane selector and
-// a non-validating type filter — the upstream ask this re-point files.
+// typed or ID-filtered listing now fetches the whole candidate
+// set and cuts the page in Go; an ID listing with no other keyed predicate
+// reads unkeyed. That is the same class of cost as the wire's own L2 (a
+// non-created display order pages to exhaustion), and it is the price of not
+// narrowing. It ends when the request can spell a durable-plane selector and a
+// non-validating type filter — the upstream ask this re-point files. A
+// not-closed listing is narrowed by ExcludeStatus (nativeListExcludedStatuses).
 func nativeListLimitPushdown(query ListQuery) int {
 	if query.Limit <= 0 {
 		return 0
@@ -819,9 +830,10 @@ func nativeListLimitPushdown(query ListQuery) int {
 	if query.Status != "" || !query.IncludeClosed || query.Type != "" || query.TierMode != TierBoth {
 		return 0
 	}
-	// SeekAfter, UpdatedBefore and plural Assignees are Go-side too
-	// (ListQuery.Matches), and each is a residual filter for the same reason.
-	if query.SeekAfter != nil || !query.UpdatedBefore.IsZero() || len(query.Assignees) > 0 {
+	// SeekAfter, UpdatedBefore, plural Assignees and IDs are Go-side too
+	// (ListQuery.Matches), and each is a residual filter for the same reason:
+	// an earlier nonmatching row would take a requested ID's place in the page.
+	if query.SeekAfter != nil || !query.UpdatedBefore.IsZero() || len(query.Assignees) > 0 || len(query.IDs) > 0 {
 		return 0
 	}
 	switch query.Sort {

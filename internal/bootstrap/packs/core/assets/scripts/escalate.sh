@@ -92,7 +92,7 @@ if [ -z "$SUBJECT" ]; then
     exit 2
 fi
 
-if [ -n "$SEVERITY" ] && ! grep -Eq '\[[^]]+\]$' <<<"$SUBJECT"; then
+if [ -n "$SEVERITY" ] && ! printf '%s' "$SUBJECT" | grep -Eq '\[[^]]+\]$'; then
     SUBJECT="$SUBJECT [$SEVERITY]"
 fi
 

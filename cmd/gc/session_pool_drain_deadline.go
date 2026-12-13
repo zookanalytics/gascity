@@ -456,7 +456,8 @@ func retirePoolSlotAtDrainDeadline(
 	}
 
 	// Pool worktrees are transient by design; the deadline path preempts the
-	// pool-freeable close, which is the only other site that reclaims them.
+	// pool-freeable close, so it reclaims them here as that close and the
+	// drain-ack close do.
 	// The liveness inputs are gathered here rather than once per pass because
 	// a deadline retirement is rare: the process-table walk is only paid when
 	// a seat actually retires, and only when auto-prune is enabled (the prune

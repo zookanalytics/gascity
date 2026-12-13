@@ -1112,7 +1112,7 @@ func resolveProjectedMCPForTarget(
 		return resolvedMCPProjection{}, fmt.Errorf(
 			"effective MCP cannot be delivered to workdir %q with session provider %q",
 			canonWorkDir,
-			rt.name,
+			cfg.Session.Provider,
 		)
 	}
 	delivery := ""

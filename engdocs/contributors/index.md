@@ -24,8 +24,7 @@ description: The shortest path for new contributors to get productive in Gas Cit
 - [Excalidraw Setup](excalidraw-setup.md) when authoring diagrams for the docs
 - [Hold and Blocked Label Conventions](hold-label-conventions.md) when a bead
   needs to pause on a specific actor or condition — only `hold:mayor` and
-  `hold:external` are canonical in this repo's tracker, and the runtime
-  honors any `hold:<value>`
+  `hold:external` are canonical
 - [Release Gate Criteria Conventions](release-gate-criteria-conventions.md)
   when signing off the "Tests pass" criterion on a `release-gates/*.md`
   deploy gate — it must cite the CI jobs `ci-required` actually gates on
@@ -62,6 +61,10 @@ description: The shortest path for new contributors to get productive in Gas Cit
   catch-up (typed stores T7, the Windows port's seams, born-split init):
   four drops, nine commits shed on the operator's ruling, five trimmed, 75
   carried commits down to 62, and the cutover notes
+- [Upstream sync 2026-12-11](upstream-sync-2026-12-11.md) — the 222-commit
+  catch-up (beads v1.4.0, the rewritten order sweep, warm-reuse starts):
+  four drops, seven commits shed on the operator's ruling, six trimmed, 81
+  carried commits down to 65, and the bd 1.4 migration notes
 - [`CONTRIBUTING.md`](https://github.com/gastownhall/gascity/blob/main/CONTRIBUTING.md)
 - [`TESTING.md`](https://github.com/gastownhall/gascity/blob/main/TESTING.md)
 

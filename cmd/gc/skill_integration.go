@@ -19,29 +19,20 @@ const sharedSkillCatalogSnapshotEnvVar = "GC_SHARED_SKILL_CATALOG_SNAPSHOT"
 // materialization gates see it: what the runtime guarantees about the
 // controller's host, read from its registry registration.
 type materializationRuntime struct {
-	// name is the runtime selection. The legacy admission path reads it
-	// (legacyStage1RuntimeNames, legacyStage2RuntimeNames), and an MCP
-	// delivery error names it.
+	// name is the [session] provider selection. Only the legacy admission
+	// path reads it (legacyStage1RuntimeNames, legacyStage2RuntimeNames).
 	name string
 	// host is what the selected runtime guarantees about the host.
 	host runtime.HostCapabilities
 }
 
-// cityMaterializationRuntime returns the materialization view of the runtime
-// cfg's sessions run on (effectiveMaterializationRuntime).
+// cityMaterializationRuntime returns the materialization view of cfg's
+// [session] provider.
 func cityMaterializationRuntime(cfg *config.City, cityPath string) materializationRuntime {
 	if cfg == nil {
-		return effectiveMaterializationRuntime(nil, "", cityPath, "")
+		return materializationRuntimeFor(nil, "", cityPath, "")
 	}
-	return effectiveMaterializationRuntime(cfg, cfg.EffectiveCityName(), cityPath, cfg.Session.Provider)
-}
-
-// effectiveMaterializationRuntime returns the materialization view of the
-// runtime a city's sessions run on, given its [session] provider. The
-// selection is effectiveProviderName's, which the session provider is built
-// from, so a GC_SESSION override decides the gates as it decides the runtime.
-func effectiveMaterializationRuntime(cfg *config.City, cityName, cityPath, configured string) materializationRuntime {
-	return materializationRuntimeFor(cfg, cityName, cityPath, effectiveProviderName(configured))
+	return materializationRuntimeFor(cfg, cfg.EffectiveCityName(), cityPath, cfg.Session.Provider)
 }
 
 // materializationRuntimeFor returns the materialization view of a session
