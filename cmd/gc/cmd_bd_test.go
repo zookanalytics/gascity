@@ -3345,8 +3345,8 @@ func TestGcBdDisclosesAnsweringStore(t *testing.T) {
 // carries --db. bd opens the store --db names ahead of the one gc resolves,
 // so the line names that store: the rig or the city whose store it is, with a
 // relative value read against the scope root bd runs in, or, quoted, the path
-// bd opens when it names neither. The GC_RIG discard warning names the same
-// store.
+// bd opens when it names neither. A --db= token that another flag takes as
+// its value names no store. The GC_RIG discard warning names the same store.
 func TestGcBdDisclosesTheStoreDBNames(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -3402,6 +3402,14 @@ func TestGcBdDisclosesTheStoreDBNames(t *testing.T) {
 				return strconv.Quote(filepath.Join(resolveStoreScopeRoot(city, "frontend"), "elsewhere", ".beads"))
 			},
 		},
+		{
+			name: "not a --db= token a shorthand run's value flag takes",
+			cwd:  ".",
+			args: func(city string) []string {
+				return []string{"list", "-qa", "--db=" + filepath.Join(city, "frontend", ".beads")}
+			},
+			want: func(string) string { return "city" },
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			city := newBdScopeDisclosureTestCity(t)
@@ -3443,29 +3451,32 @@ func TestGcBdDisclosesTheStoreDBNames(t *testing.T) {
 	})
 }
 
-// TestBdArgsDBValue pins how the disclosure reads --db out of a bd argv: as
-// bd's flag parser reads it, so a token bd would not take as the flag names
-// no store.
-func TestBdArgsDBValue(t *testing.T) {
+// TestBdArgsFlagValue pins how the disclosure reads --db out of a bd argv: as
+// pflag parses it under the flags the pinned bd builds declare, so a token bd
+// would not take as the flag gives no value, and neither does an argv bd would
+// reject.
+func TestBdArgsFlagValue(t *testing.T) {
 	for _, tc := range []struct {
-		args   []string
-		want   string
-		wantOK bool
+		args []string
+		want string
 	}{
 		{args: []string{"list"}},
-		{args: []string{"list", "--db", "/a/.beads"}, want: "/a/.beads", wantOK: true},
-		{args: []string{"--db", "/a/.beads", "list"}, want: "/a/.beads", wantOK: true},
-		{args: []string{"list", "--db=/a/.beads"}, want: "/a/.beads", wantOK: true},
-		{args: []string{"list", "--db", "/a/.beads", "--db", "/b/.beads"}, want: "/b/.beads", wantOK: true},
+		{args: []string{"list", "--db", "/a/.beads"}, want: "/a/.beads"},
+		{args: []string{"--db", "/a/.beads", "list"}, want: "/a/.beads"},
+		{args: []string{"list", "--db=/a/.beads"}, want: "/a/.beads"},
+		{args: []string{"list", "--db", "/a/.beads", "--db", "/b/.beads"}, want: "/b/.beads"},
 		{args: []string{"list", "--db", "/a/.beads", "--db="}},
 		{args: []string{"list", "--db"}},
 		{args: []string{"list", "--title-contains", "--db", "/a/.beads"}},
 		{args: []string{"-C", "--db", "list"}},
 		{args: []string{"search", "--", "--db", "/a/.beads"}},
+		{args: []string{"list", "-qa", "--db=/a/.beads"}},
+		{args: []string{"list", "-qa", "me", "--db=/a/.beads"}, want: "/a/.beads"},
+		{args: []string{"list", "-a--db", "/a/.beads"}},
+		{args: []string{"list", "--no-such-flag", "--db", "/a/.beads"}},
 	} {
-		got, ok := bdArgsDBValue(tc.args)
-		if got != tc.want || ok != tc.wantOK {
-			t.Errorf("bdArgsDBValue(%q) = %q, %v; want %q, %v", tc.args, got, ok, tc.want, tc.wantOK)
+		if got := bdArgsFlagValue(tc.args, "--db"); got != tc.want {
+			t.Errorf("bdArgsFlagValue(%q, %q) = %q, want %q", tc.args, "--db", got, tc.want)
 		}
 	}
 }

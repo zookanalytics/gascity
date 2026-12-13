@@ -1405,16 +1405,16 @@ func scopeLabel(t execStoreTarget) string {
 }
 
 // bdAnsweringStoreLabel renders, as scopeLabel does, the store bd answers
-// bdArgs from when gc runs it for target. bd opens the store a --db value
-// names ahead of the one gc's environment selects, so an argv carrying --db
-// is named from that value: the city or the bound rig whose store it is, or,
-// quoted, the path bd opens when it names neither. bd resolves a relative
+// bdArgs from when gc runs it for target. bd opens the store a non-empty --db
+// value names ahead of the one gc's environment selects, so an argv carrying
+// one is named from that value: the city or the bound rig whose store it is,
+// or, quoted, the path bd opens when it names neither. bd resolves a relative
 // --db against its working directory, which is target's scope root and not
 // the directory gc was started in, so that path joins the value to the scope
 // root.
 func bdAnsweringStoreLabel(cfg *config.City, cityPath string, target execStoreTarget, bdArgs []string) string {
-	db, ok := bdArgsDBValue(bdArgs)
-	if !ok {
+	db := bdArgsFlagValue(bdArgs, "--db")
+	if db == "" {
 		return scopeLabel(target)
 	}
 	path := db
@@ -1436,36 +1436,21 @@ func bdAnsweringStoreLabel(cfg *config.City, cityPath string, target execStoreTa
 	return fmt.Sprintf("%q", path)
 }
 
-// bdArgsDBValue returns the --db value a bd argv passes, read as bd's flag
-// parser reads it: the last occurrence wins, and an empty value selects no
-// store. A token after "--" is not the flag, and neither is a token that a
-// value flag consumes, as far as bdflags lists the value flags of the argv's
-// verb.
-func bdArgsDBValue(bdArgs []string) (string, bool) {
-	valueFlags := bdflags.GlobalValueFlags()
-	if verb, _, ok := bdRelocatedClassVerb(bdArgs); ok {
-		if verbFlags := bdflags.ValueFlags(verb); verbFlags != nil {
-			valueFlags = verbFlags
-		}
+// bdArgsFlagValue returns the value a bd argv gives the long flag, as pflag
+// parses the argv under the flags the pinned bd builds declare for its verb
+// (bdflags.ParseArgs): the last occurrence wins. An argv that does not parse
+// under those flags gives no value.
+func bdArgsFlagValue(bdArgs []string, long string) string {
+	verb, _ := bdflags.SplitGlobalFlags(bdArgs)
+	parsed, err := bdflags.ParseArgs(append(bdflags.CommandFlagSpecs(verb), bdflags.GlobalFlagSpecs()...), bdArgs)
+	if err != nil {
+		return ""
 	}
-	db := ""
-	for i := 0; i < len(bdArgs); i++ {
-		arg := bdArgs[i]
-		switch {
-		case arg == "--":
-			return db, db != ""
-		case arg == "--db":
-			if i+1 < len(bdArgs) {
-				i++
-				db = bdArgs[i]
-			}
-		case strings.HasPrefix(arg, "--db="):
-			db = strings.TrimPrefix(arg, "--db=")
-		case valueFlags[arg]:
-			i++
-		}
+	values := parsed.Values(long)
+	if len(values) == 0 {
+		return ""
 	}
-	return db, db != ""
+	return values[len(values)-1]
 }
 
 func bdRigForArg(cfg *config.City, arg string) (config.Rig, bool) {
