@@ -37,16 +37,13 @@ tailing, and audit logging without coupling producers to consumers.
   Defined in `internal/events/events.go`.
 
 - **AckRecorder**: The optional extension of `Recorder` for an
-  acknowledged append. Its `RecordAck(Event) error` appends the event as
-  `Record` does and reports the outcome: a nil error means the event
-  reached the log, where `List` and `Watch` read it, and an error means
-  the event was dropped. The append is not fsynced, so an OS crash can
-  still lose an acknowledged event. A caller that must not act on an
-  event that may have been lost records it through `RecordAck`.
-  `FileRecorder` and `Fake` implement it, and `exec.Provider` and
-  `Discard` do not, so such a caller type-asserts its `Recorder` to
-  `AckRecorder` and decides what a recorder without it means for its
-  operation. Defined in `internal/events/events.go`.
+  acknowledged append. Its `RecordAck` reports whether the event reached
+  the log, which `Record` never does, so a caller that must not act on an
+  event that may have been lost records it through `RecordAck`. The
+  append is not fsynced, so an OS crash can still lose an acknowledged
+  event. Not every `Recorder` implements it, and its doc comment says
+  what a caller does with one that does not. Defined in
+  `internal/events/events.go`.
 
 - **Watcher**: A cursor that yields events one at a time. Created by
   `Provider.Watch(ctx, afterSeq)`. Blocks on `Next()` until a new event
@@ -100,11 +97,6 @@ Record(Event{Type, Actor, Subject, Message, Payload})
   --> provider fills Ts if zero (time.Now())
   --> provider writes one JSON line to .gc/events.jsonl (FileRecorder)
   --> errors logged to stderr, never returned (best-effort)
-
-RecordAck(Event{Type, Actor, Subject, Message, Payload})   (AckRecorder)
-  --> provider appends the event exactly as Record does
-  --> returns nil once the event reached the log (acknowledged)
-  --> returns the error that dropped the event otherwise
 
 List(Filter{Type, Actor, Since, AfterSeq})
   --> reads all events from .gc/events.jsonl
@@ -166,7 +158,7 @@ Next() loop:
 
 - **`AckRecorder`** (`internal/events/events.go`) -- The optional
   extension of `Recorder` that adds `RecordAck(Event) error`, the
-  acknowledged append. Implemented by `FileRecorder` and `Fake`.
+  acknowledged append.
 
 - **`Filter`** (`internal/events/reader.go`) -- Query predicate for
   List and ReadFiltered. Zero values are ignored; non-zero fields are
