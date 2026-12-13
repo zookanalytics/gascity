@@ -18,6 +18,8 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/orders"
+	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 )
 
@@ -405,4 +407,137 @@ func TestOrderRunExecTrackedRecordsTheProcessItsCommandRunsAs(t *testing.T) {
 		t.Fatalf("tracking bead %s decodes as no run", all[0].ID)
 	}
 	recordedCommandPID(t, run, pidFile)
+}
+
+// commandPIDFileThenSleep returns an exec command that writes the pid of the
+// shell it runs in to a file and then runs on as that same process for a
+// minute, and the file's path.
+func commandPIDFileThenSleep(t *testing.T) (string, string) {
+	t.Helper()
+	command, path := commandPIDFile(t)
+	return command + "; exec sleep 60", path
+}
+
+// processWriteOutageStore is a MemStore whose server does not answer its first
+// metadata write, the one a run makes to record its command's process, and
+// answers every write after it. That write fails only once the command has
+// written its pid to pidFile, so the command is running when its run learns
+// that its process went unrecorded.
+type processWriteOutageStore struct {
+	*beads.MemStore
+	pidFile string
+	refused atomic.Bool
+}
+
+func (s *processWriteOutageStore) SetMetadata(id, key, value string) error {
+	if s.refused.CompareAndSwap(false, true) {
+		waitForCommandPID(s.pidFile)
+		return errStoreNotAnswering
+	}
+	return s.MemStore.SetMetadata(id, key, value)
+}
+
+// waitForCommandPID waits up to 10s for path to hold the pid a command writes
+// there.
+func waitForCommandPID(path string) {
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if data, err := os.ReadFile(path); err == nil {
+			if _, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+				return
+			}
+		}
+	}
+}
+
+// checkCommandStopped checks that the command that wrote its pid to path no
+// longer runs, and that its run ended in elapsed well short of the minute the
+// command runs for when nothing stops it.
+func checkCommandStopped(t *testing.T, path string, elapsed time.Duration) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading the command's pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatalf("the command's pid %q: %v", data, err)
+	}
+	if pidutil.Alive(pid) {
+		t.Fatalf("the command (pid %d) still runs after its run ended", pid)
+	}
+	if elapsed >= 30*time.Second {
+		t.Fatalf("the run took %s, want its command stopped rather than run to its end", elapsed)
+	}
+}
+
+// checkRunFailedUnrecorded checks that store holds one tracking bead of scoped,
+// closed with the exec-failed outcome and recording no process.
+func checkRunFailedUnrecorded(t *testing.T, store beads.Store, scoped string) {
+	t.Helper()
+	all := trackingBeads(t, store, orders.RunLabel(scoped))
+	if len(all) != 1 {
+		t.Fatalf("tracking beads of %s = %d, want 1", scoped, len(all))
+	}
+	run, ok := orders.RunFromTrackingBead(all[0])
+	if !ok {
+		t.Fatalf("tracking bead %s decodes as no run", all[0].ID)
+	}
+	if run.Open || run.Outcome != orders.RunOutcomeExecFailed || run.Process != (orders.RunProcess{}) {
+		t.Fatalf("tracking run whose process went unrecorded = %+v, want it closed, exec-failed and recording no process", run)
+	}
+}
+
+func TestOrderRunExecTrackedStopsACommandWhoseProcessGoesUnrecorded(t *testing.T) {
+	// The controller's watchdog cannot see a `gc order run` run, so it keeps
+	// the run's tracking bead only while the bead records a running process.
+	// When the bead store does not take that record, the command must not run
+	// on with its order's gate open: the run stops it and fails, and its
+	// outcome and close land once the store answers again.
+	processgrouptest.RequireRealProcessSignals(t)
+	disableManagedDoltRecoveryForTest(t)
+	command, pidFile := commandPIDFileThenSleep(t)
+	t.Cleanup(func() { processgrouptest.KillFromPIDFile(t, pidFile) })
+	cityDir := t.TempDir()
+	writeFile(t, filepath.Join(cityDir, "city.toml"), "[workspace]\nname = \"test-city\"\nprefix = \"ct\"\n")
+	cfg, err := loadCityConfig(cityDir)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	store := &processWriteOutageStore{MemStore: beads.NewMemStore(), pidFile: pidFile}
+	a := orders.Order{Name: "unrecorded", Trigger: "cooldown", Interval: "1m", Exec: command}
+
+	var stdout, stderr bytes.Buffer
+	began := time.Now()
+	code := doOrderRunExecTracked(a, cityDir, cfg, orders.NewStore(beads.OrdersStore{Store: store}), nil, nil, &stdout, &stderr)
+	elapsed := time.Since(began)
+	if code == 0 {
+		t.Fatalf("doOrderRunExecTracked = 0, want the run failed; stdout: %s", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), errStoreNotAnswering.Error()) {
+		t.Fatalf("stderr = %q, want it to name the refused process record", stderr.String())
+	}
+	checkCommandStopped(t, pidFile, elapsed)
+	checkRunFailedUnrecorded(t, store, a.ScopedName())
+}
+
+func TestDispatchedExecRunStopsACommandWhoseProcessGoesUnrecorded(t *testing.T) {
+	// The in-flight set holds a dispatched run's gate only while this
+	// controller lives. After a crash, the boot sweep keeps the run's bead only
+	// while it records a running process, so the dispatcher too stops a
+	// command whose process went unrecorded, and the run fails.
+	processgrouptest.RequireRealProcessSignals(t)
+	command, pidFile := commandPIDFileThenSleep(t)
+	t.Cleanup(func() { processgrouptest.KillFromPIDFile(t, pidFile) })
+	order := orders.Order{Name: "unrecorded", Exec: command, Trigger: "cooldown", Interval: "1h"}
+	store := &processWriteOutageStore{MemStore: beads.NewMemStore(), pidFile: pidFile}
+	od := buildOrderDispatcherFromListExec([]orders.Order{order}, store, nil, nil, nil).(*memoryOrderDispatcher)
+	began := time.Now()
+	od.dispatch(context.Background(), t.TempDir(), time.Now())
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if !od.drain(ctx) {
+		t.Fatalf("run of %s did not end", order.ScopedName())
+	}
+	checkCommandStopped(t, pidFile, time.Since(began))
+	checkRunFailedUnrecorded(t, store, order.ScopedName())
 }

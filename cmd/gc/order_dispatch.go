@@ -195,6 +195,10 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 		return nil, fmt.Errorf("order command refused: %s", reason)
 	}
 
+	// stop ends the command through cmd.Cancel, as the end of ctx does, when
+	// the run's started hook refuses the command (withOrderCommandStarted).
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	cmd, err := runtime.ShellCommandContext(ctx, command)
 	if err != nil {
 		return nil, err
@@ -257,7 +261,10 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	cleanupMu.Lock()
 	startedPGID = pgid
 	cleanupMu.Unlock()
-	orderCommandStarted(ctx, cmd.Process.Pid)
+	startedErr := orderCommandStarted(ctx, cmd.Process.Pid)
+	if startedErr != nil {
+		stop()
+	}
 
 	err = cmd.Wait()
 	cleanupMu.Lock()
@@ -271,6 +278,9 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	wasCanceled = canceled
 	errCleanup := cleanupErr
 	cleanupMu.Unlock()
+	if startedErr != nil {
+		return output.Bytes(), errors.Join(fmt.Errorf("order command stopped: %w", startedErr), errCleanup)
+	}
 	if wasCanceled {
 		if err := ctx.Err(); err != nil {
 			if errCleanup != nil {
@@ -2364,10 +2374,8 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 				}
 			}()
 		}
-		runCtx := withOrderCommandStarted(ctx, func(pid int) {
-			if err := recordOrderRunProcess(front, trackingID, pid); err != nil {
-				logDispatchError(m.stderr, "gc: order %s: %v", scoped, err)
-			}
+		runCtx := withOrderCommandStarted(ctx, func(pid int) error {
+			return recordOrderRunProcess(front, trackingID, pid)
 		})
 		output, err = m.execRun(runCtx, a.Exec, target.ScopeRoot, env)
 		if err == nil {

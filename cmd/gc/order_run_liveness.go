@@ -28,17 +28,23 @@ type orderCommandStartedKey struct{}
 
 // withOrderCommandStarted returns ctx carrying started, which shellExecRunner
 // calls with the pid of the command it starts under ctx, after the command has
-// started and before it waits for it.
-func withOrderCommandStarted(ctx context.Context, started func(pid int)) context.Context {
+// started and before it waits for it. An error from started stops the command,
+// and the runner returns that error. A run records the process its command
+// runs as through started (recordOrderRunProcess), and a sweep that does not
+// hold the run's dispatch keeps the run's tracking bead only while that record
+// names a running process, so a command whose process went unrecorded must not
+// go on with its order's gate open.
+func withOrderCommandStarted(ctx context.Context, started func(pid int) error) context.Context {
 	return context.WithValue(ctx, orderCommandStartedKey{}, started)
 }
 
 // orderCommandStarted calls the function withOrderCommandStarted put on ctx,
-// if there is one.
-func orderCommandStarted(ctx context.Context, pid int) {
-	if started, ok := ctx.Value(orderCommandStartedKey{}).(func(pid int)); ok && started != nil {
-		started(pid)
+// if there is one, and returns its error.
+func orderCommandStarted(ctx context.Context, pid int) error {
+	if started, ok := ctx.Value(orderCommandStartedKey{}).(func(pid int) error); ok && started != nil {
+		return started(pid)
 	}
+	return nil
 }
 
 // recordOrderRunProcess records on trackingID's bead the process its exec

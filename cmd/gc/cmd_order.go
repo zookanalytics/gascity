@@ -1080,10 +1080,8 @@ func doOrderRunExecTracked(a orders.Order, cityPath string, cfg *config.City, fr
 		}
 	}
 
-	started := func(pid int) {
-		if err := recordOrderRunProcess(front, run.ID, pid); err != nil {
-			fmt.Fprintf(stderr, "gc order run: %v\n", err) //nolint:errcheck // best-effort stderr
-		}
+	started := func(pid int) error {
+		return recordOrderRunProcess(front, run.ID, pid)
 	}
 	result := doOrderRunExecResult(a, cityPath, cfg, vars, started, stdout, stderr)
 	outcome := orders.RunOutcomeExec
@@ -1121,8 +1119,9 @@ func orderRunTimeout(a orders.Order, cfg *config.City) time.Duration {
 }
 
 // doOrderRunExecResult runs an exec order's command in this process. started,
-// when non-nil, is called with the command's pid once it has started.
-func doOrderRunExecResult(a orders.Order, cityPath string, cfg *config.City, vars map[string]string, started func(pid int), stdout, stderr io.Writer) orderRunExecResult {
+// when non-nil, is called with the command's pid once it has started, and an
+// error from it stops the command (withOrderCommandStarted).
+func doOrderRunExecResult(a orders.Order, cityPath string, cfg *config.City, vars map[string]string, started func(pid int) error, stdout, stderr io.Writer) orderRunExecResult {
 	ctx, cancel := withOrderTimeout(context.Background(), orderRunTimeout(a, cfg))
 	defer cancel()
 	if started != nil {
