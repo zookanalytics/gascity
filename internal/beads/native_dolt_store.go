@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -124,7 +125,10 @@ func withNativeDoltOpenEnvAndCredentialCommand(ctx context.Context, env map[stri
 // BEADS_ namespace and project the selected keys as one indivisible
 // environment transition.
 // BDAllowRemoteMigrateEnvKey is projected from env as well, so the linked
-// library sees it only when the caller decided it.
+// library sees it only when the caller decided it. BDAllowMigrateEnvKey is
+// projected from no env at all, so it is unset for every open whatever env
+// carries: gc never gives it (nativeDoltOpenEnvForScopeContext also drops it
+// from the env it builds).
 func withNativeDoltOpenEnvAndCredentialCommandLocked(env map[string]string, credentialCommand string) (func(), error) {
 	restoreScoped, err := withProjectedOpenEnvLocked(nativeDoltOpenEnvKeys, env, credentialCommand)
 	if err != nil {
@@ -135,7 +139,14 @@ func withNativeDoltOpenEnvAndCredentialCommandLocked(env map[string]string, cred
 		restoreScoped()
 		return nil, err
 	}
+	restoreAllowMigrate, err := withProjectedOpenEnvLocked(bdAllowMigrateOpenEnvKeys, nil, "")
+	if err != nil {
+		restoreRemoteMigrate()
+		restoreScoped()
+		return nil, err
+	}
 	return func() {
+		restoreAllowMigrate()
 		restoreRemoteMigrate()
 		restoreScoped()
 	}, nil
@@ -150,10 +161,26 @@ func withNativeDoltOpenEnvAndCredentialCommandLocked(env map[string]string, cred
 // The proxied lane decides this key itself (proxiedOnlyOpenEnvKeys).
 const BDAllowRemoteMigrateEnvKey = "BD_ALLOW_REMOTE_MIGRATE"
 
+// BDAllowMigrateEnvKey is bd's general consent to a one-way schema migration
+// of an existing database: with beads 1.4 the linked library's MigrateUp
+// reads it, and BDAllowRemoteMigrateEnvKey, from the process environment
+// before it migrates anything. gc never consents on an operator's behalf
+// (PHASE3 P3-03, OD-P3-1), so a direct native open always runs with it unset,
+// whatever the ambient environment or the caller's open env carries
+// (bdAllowMigrateOpenEnvKeys).
+const BDAllowMigrateEnvKey = "BD_ALLOW_MIGRATE"
+
 // bdRemoteMigrateOpenEnvKeys is the projection list for
-// BDAllowRemoteMigrateEnvKey. It stays out of nativeDoltOpenEnvKeys, which
-// lists the BEADS_ keys a direct open decides.
+// BDAllowRemoteMigrateEnvKey. A listed key the caller's env omits is UNSET for
+// the open window, so an ambient value never reaches the linked library. It
+// stays out of nativeDoltOpenEnvKeys, which lists the BEADS_ keys a direct
+// open decides.
 var bdRemoteMigrateOpenEnvKeys = []string{BDAllowRemoteMigrateEnvKey}
+
+// bdAllowMigrateOpenEnvKeys lists BDAllowMigrateEnvKey, which a direct open
+// projects from no env at all: it is UNSET for every open window, so neither
+// an ambient value nor a caller's env hands the linked library consent.
+var bdAllowMigrateOpenEnvKeys = []string{BDAllowMigrateEnvKey}
 
 // NativeDoltOpenEnvDigest names what OpenNativeDoltStoreAt projects from env
 // for the linked beads library: the value of each key in nativeDoltOpenEnvKeys
@@ -161,8 +188,9 @@ var bdRemoteMigrateOpenEnvKeys = []string{BDAllowRemoteMigrateEnvKey}
 // the projection unsets a key whose value is blank. Two envs with equal
 // digests project the same values into an open, so they name the same server,
 // credentials and open options, and a key the projection does not decide
-// never changes the digest. The digest carries no value in the clear, so a
-// caller can keep and compare it without holding a password.
+// never changes the digest. BDAllowMigrateEnvKey is left out: it is unset for
+// every open, so it cannot differ between two. The digest carries no value in
+// the clear, so a caller can keep and compare it without holding a password.
 func NativeDoltOpenEnvDigest(env map[string]string) string {
 	var b strings.Builder
 	for _, keys := range [][]string{nativeDoltOpenEnvKeys, bdRemoteMigrateOpenEnvKeys} {
@@ -258,7 +286,9 @@ func restoreNativeDoltOpenEnv(previous map[string]*string, keys []string) {
 // A key in the BEADS_ or BD_ namespace (emptyReadsAsUnset) therefore keeps its
 // slot and takes the empty value until the window's restore sets its value
 // back. Any other key is removed, because an empty value is a value there: git
-// refuses to commit under an empty GIT_AUTHOR_NAME.
+// refuses to commit under an empty GIT_AUTHOR_NAME. bd's migrate-consent keys
+// (BDMigrateConsentEnvKeys) are removed too: a direct open must not see them
+// present at all.
 func unsetOpenEnv(key string) error {
 	if _, present := os.LookupEnv(key); !present {
 		return nil
@@ -276,7 +306,15 @@ func unsetOpenEnv(key string) error {
 // viper, neither of which tells an empty value from an absent one, or, for
 // BD_EVENTS_JOURNAL and BD_EVENTS_JOURNAL_AUTO_PRUNE, parses the value and
 // falls through on an empty one.
+//
+// The migrate-consent keys are the exception. The library parses them as
+// booleans, so an empty value would be harmless, but the contract a direct
+// open is held to is that the key is absent, so they are removed outright. A
+// slot is spent per open only by a process whose ambient environment sets one.
 func emptyReadsAsUnset(key string) bool {
+	if slices.Contains(BDMigrateConsentEnvKeys, key) {
+		return false
+	}
 	return strings.HasPrefix(key, beadsEnvPrefix) || strings.HasPrefix(key, bdEnvPrefix)
 }
 
@@ -387,7 +425,8 @@ func openNativeStorageWithoutAmbientEnvWithCredentialCommand(ctx context.Context
 // naming another database, another directory, or a credential command must not
 // be able to re-point it. Passing an empty scoped environment is not enough:
 // that clears only the variables gc itself projects. BDAllowRemoteMigrateEnvKey
-// is withheld too, so an inherited unlock never migrates the workspace.
+// and BDAllowMigrateEnvKey are withheld too, so an inherited unlock never
+// migrates the workspace.
 func OpenNativeDoltStoreAtWithoutAmbientEnv(ctx context.Context, scopeRoot string, opts ...NativeDoltStoreOption) (*NativeDoltStore, error) {
 	return newNativeDoltStoreAtWithoutAmbientEnv(ctx, scopeRoot, "", opts...)
 }
@@ -1712,7 +1751,7 @@ func (s *NativeDoltStore) Update(id string, opts UpdateOpts) error {
 	defer release()
 
 	// The patch is pure, so only the write needs replaying.
-	return retryOnNativeDoltSerializationConflict(func() error {
+	return retryOnNativeDoltSerializationConflict("update", id, func() error {
 		ctx, cancel := nativeDoltOperationContext(context.TODO())
 		defer cancel()
 		return s.updateOnce(ctx, storage, id, patch, opts)
@@ -2330,7 +2369,7 @@ func (s *NativeDoltStore) Close(id string) error {
 	}
 	defer release()
 
-	return retryOnNativeDoltSerializationConflict(func() error {
+	return retryOnNativeDoltSerializationConflict("close", id, func() error {
 		ctx, cancel := nativeDoltOperationContext(context.TODO())
 		defer cancel()
 		return s.closeOnce(ctx, storage, id)
@@ -2392,7 +2431,7 @@ func (s *NativeDoltStore) Reopen(id string) error {
 	}
 	defer release()
 
-	return retryOnNativeDoltSerializationConflict(func() error {
+	return retryOnNativeDoltSerializationConflict("reopen", id, func() error {
 		ctx, cancel := nativeDoltOperationContext(context.TODO())
 		defer cancel()
 		return s.reopenOnce(ctx, storage, id)
@@ -2553,7 +2592,7 @@ func (s *NativeDoltStore) stampAndClose(id string, metadata map[string]string) e
 		return nativeStoreError(id, err)
 	}
 	var updated issueops.UpdateResult
-	if err := retryOnNativeDoltSerializationConflict(func() error {
+	if err := retryOnNativeDoltSerializationConflict("stamp_and_close", id, func() error {
 		attemptCtx, attemptCancel := nativeDoltOperationContext(context.TODO())
 		defer attemptCancel()
 		var attemptErr error
@@ -2586,7 +2625,7 @@ func (s *NativeDoltStore) stampAndClose(id string, metadata map[string]string) e
 	// The close replays alone. The stamp above it already committed, so replaying
 	// the pair would re-run a write that won its race to recover one that lost.
 	reason := nativeCloseReasonFromIssue(closing)
-	if err := retryOnNativeDoltSerializationConflict(func() error {
+	if err := retryOnNativeDoltSerializationConflict("stamp_and_close", id, func() error {
 		attemptCtx, attemptCancel := nativeDoltOperationContext(context.TODO())
 		defer attemptCancel()
 		_, err := ops.Close(attemptCtx, issueops.CloseRequest{
@@ -2704,7 +2743,7 @@ func (s *NativeDoltStore) SetMetadataBatch(id string, kvs map[string]string) err
 
 	// The facade merges the keys inside the write transaction, so a replay
 	// cannot clobber a competing writer's keys the way a stale read would.
-	return retryOnNativeDoltSerializationConflict(func() error {
+	return retryOnNativeDoltSerializationConflict("set_metadata_batch", id, func() error {
 		ctx, cancel := nativeDoltOperationContext(context.TODO())
 		defer cancel()
 		ops, err := storage.IssueLifecycle()
@@ -2753,8 +2792,19 @@ const (
 // deliberate: releasing between attempts would let the handle be swapped
 // mid-retry, so a retry could run against a different storage than the one whose
 // transaction it is repeating.
-func retryOnNativeDoltSerializationConflict(attempt func() error) error {
-	return retryNativeDoltWrite(attempt, isNativeDoltSerializationConflict)
+//
+// operation is a closed store-verb token and id the bead the write targets
+// (empty when it spans several). A write that reaches the last attempt is
+// reported through recordWriteBudget: exhausted when the last attempt still
+// conflicted, recovered-final when it succeeded only on that attempt.
+func retryOnNativeDoltSerializationConflict(operation, id string, attempt func() error) error {
+	attempts := 0
+	err := retryNativeDoltWrite(func() error {
+		attempts++
+		return attempt()
+	}, isNativeDoltSerializationConflict)
+	recordWriteBudget(operation, id, attempts, nativeWriteAttempts, err, isNativeDoltSerializationConflict(err))
+	return err
 }
 
 // retryNativeDoltWrite runs attempt up to nativeWriteAttempts times, sleeping a

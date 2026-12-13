@@ -82,33 +82,28 @@ func nativeListFanOutAssignees(query ListQuery) []string {
 	return out
 }
 
-// nativeListOpenStatuses are the bd built-in statuses mapBdStatus folds into
-// gc's "open". Custom statuses are not listed, so a row holding one is missing
-// from a listing that pushes this set.
-const nativeListOpenStatuses = "open,blocked,deferred,pinned,hooked"
+// nativeListPushableStatus reports whether a gc status maps one-to-one onto a
+// bd status. mapBdStatus folds every other bd status into gc's "open".
+func nativeListPushableStatus(status string) bool {
+	return status == "in_progress" || status == "closed"
+}
 
-// nativeListLiveStatuses are nativeListOpenStatuses and in_progress: every
-// built-in status but closed.
-const nativeListLiveStatuses = "open,in_progress,blocked,deferred,pinned,hooked"
-
-// nativeListStatusPushdown is the bd status selector a query's status pushes
-// as, or "" when it pushes none. "in_progress" and "closed" map one-to-one; a
-// Live "open" is bd's raw open (nativeListPushesRawOpen); otherwise gc's "open"
-// and the not-closed default push the built-in statuses they cover, so a
-// listing of live work does not read the closed history.
-func nativeListStatusPushdown(query ListQuery) string {
+// nativeListExcludedStatuses is the bd statuses a query's status leaves out,
+// or nil when it leaves out none: closed for the not-closed default, closed
+// and in_progress for gc's "open". They are the statuses mapBdStatus does not
+// fold into the answer, so a row holding any other status, a custom one
+// included, is still listed. A Live "open" excludes nothing here because it
+// names bd's raw open instead (nativeListPushesRawOpen).
+func nativeListExcludedStatuses(query ListQuery) []string {
 	switch {
-	case query.Status == "in_progress" || query.Status == "closed":
-		return query.Status
 	case nativeListPushesRawOpen(query):
-		// A Live "open" is bd's raw open, not gc's folded one.
-		return query.Status
+		return nil
 	case query.Status == "open":
-		return nativeListOpenStatuses
+		return []string{"closed", "in_progress"}
 	case query.Status == "" && !query.IncludeClosed:
-		return nativeListLiveStatuses
+		return []string{"closed"}
 	}
-	return ""
+	return nil
 }
 
 // nativeListPushesRawOpen reports whether query's "open" is pushed to the
@@ -253,7 +248,7 @@ func NativeListRequestKeyed(req issueops.ListRequest) bool {
 		len(req.Labels) > 0 ||
 		len(req.MetadataFields) > 0 ||
 		req.CreatedBefore != nil ||
-		req.Status == "in_progress" || req.Status == "closed" ||
+		req.Status != "" ||
 		req.IssueType != ""
 }
 

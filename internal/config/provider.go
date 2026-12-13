@@ -126,7 +126,7 @@ type ProviderSpec struct {
 	SupportsHooks *bool `toml:"supports_hooks,omitempty"`
 	// SystemPromptFileFlag is the CLI flag that takes a file whose text joins
 	// the provider's system prompt. When it is set, every launch of a CLI
-	// session on the tmux or herdr runtime, resumes included, writes the
+	// session on the tmux runtime, resumes included, writes the
 	// agent's rendered prompt to a file for the session and passes it with this
 	// flag. The conversation's first message is then a short opener instead of
 	// the prompt: the session's beacon line and the agent's nudge, or a default
