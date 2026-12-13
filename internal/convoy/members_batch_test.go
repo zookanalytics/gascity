@@ -2,47 +2,11 @@ package convoy
 
 import (
 	"reflect"
-	"sort"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 )
-
-// TestMembersBatchMatchesPerConvoyMembers is the correctness contract for the
-// batched read: for every convoy shape the list path can hold — tracked
-// members, legacy parent-child children, a mix of the two, dangling tracks, a
-// convoy with no members — MembersBatch must return exactly what a per-convoy
-// Members call returns. It is the guard that the batching changes throughput,
-// not output.
-func TestMembersBatchMatchesPerConvoyMembers(t *testing.T) {
-	for name, batched := range map[string]bool{"get only": false, "batch read": true} {
-		t.Run(name, func(t *testing.T) {
-			backing := beads.NewMemStore()
-			ids := seedMembershipShapes(t, backing)
-			var store beads.Store = backing
-			if batched {
-				store = &batchingStore{Store: backing}
-			}
-			for _, includeClosed := range []bool{true, false} {
-				batch, err := MembersBatch(beadstest.Work(store), ids, includeClosed)
-				if err != nil {
-					t.Fatalf("MembersBatch(includeClosed=%v): %v", includeClosed, err)
-				}
-				for _, id := range ids {
-					want, err := MembersIn(MemberClasses{Convoy: beadstest.Work(backing)}, id, includeClosed)
-					if err != nil {
-						t.Fatalf("Members(%s, includeClosed=%v): %v", id, includeClosed, err)
-					}
-					got := batch[id]
-					if !reflect.DeepEqual(got, want) {
-						t.Errorf("includeClosed=%v convoy %s:\n batch = %+v\n want  = %+v", includeClosed, id, got, want)
-					}
-				}
-			}
-		})
-	}
-}
 
 // TestMembersInMatchesPerMemberGet is the correctness contract for the shared
 // member read: for every convoy shape, MembersIn over a store that offers the
@@ -68,53 +32,26 @@ func TestMembersInMatchesPerMemberGet(t *testing.T) {
 	}
 }
 
-// TestMembersShareOneBatchReadForTrackedMembers pins the read shape of both
-// member readers on one class store. MembersBatch reads every convoy's tracked
-// members in one batch read; MembersIn reads each convoy's in one. A member the
-// batch read did not return, and the lone member of a convoy that tracks one,
-// is read with Get, and no member is read both ways.
+// TestMembersShareOneBatchReadForTrackedMembers pins the read shape of the
+// member reader on one class store: MembersIn reads each convoy's tracked
+// members in one batch read. A member the batch read did not return, and the
+// lone member of a convoy that tracks one, is read with Get, and no member is
+// read both ways.
 func TestMembersShareOneBatchReadForTrackedMembers(t *testing.T) {
 	backing := beads.NewMemStore()
 	ids := seedMembershipShapes(t, backing)
 	trackedBy := map[string][]string{}
-	var tracked []string
 	for _, id := range ids {
 		deps, err := backing.DepList(id, "down")
 		if err != nil {
 			t.Fatalf("DepList(%s): %v", id, err)
 		}
 		trackedBy[id] = trackedIDs(deps)
-		tracked = append(tracked, trackedBy[id]...)
 	}
-	sort.Strings(tracked)
 	held := func(id string) bool {
 		_, err := backing.Get(id)
 		return err == nil
 	}
-
-	t.Run("MembersBatch", func(t *testing.T) {
-		spy := &batchingStore{Store: backing}
-		if _, err := MembersBatch(beadstest.Work(spy), ids, true); err != nil {
-			t.Fatalf("MembersBatch: %v", err)
-		}
-		if len(spy.batches) != 1 {
-			t.Fatalf("batch reads = %v, want one for every convoy's members", spy.batches)
-		}
-		got := append([]string(nil), spy.batches[0]...)
-		sort.Strings(got)
-		if !reflect.DeepEqual(got, tracked) {
-			t.Fatalf("batch ids = %v, want each tracked member once (%v)", got, tracked)
-		}
-		var wantGets []string
-		for _, id := range tracked {
-			if !held(id) {
-				wantGets = append(wantGets, id)
-			}
-		}
-		if !reflect.DeepEqual(spy.gets, wantGets) {
-			t.Fatalf("Get calls = %v, want only the members the batch read did not return (%v)", spy.gets, wantGets)
-		}
-	})
 
 	t.Run("MembersIn", func(t *testing.T) {
 		spy := &batchingStore{Store: backing}
@@ -217,25 +154,6 @@ func membersByGet(t *testing.T, classes MemberClasses, convoyID string, includeC
 		t.Fatalf("resolving members of %s one at a time: %v", convoyID, err)
 	}
 	return members
-}
-
-// TestMembersBatchEmptyInputs pins the degenerate cases: no convoy ids returns
-// an empty (non-nil) map, and a nil store is the same caller error Members
-// reports rather than a panic.
-func TestMembersBatchEmptyInputs(t *testing.T) {
-	store := beads.NewMemStore()
-	got, err := MembersBatch(beadstest.Work(store), nil, true)
-	if err != nil {
-		t.Fatalf("MembersBatch(nil ids): %v", err)
-	}
-	if got == nil || len(got) != 0 {
-		t.Errorf("MembersBatch(nil ids) = %+v, want empty non-nil map", got)
-	}
-
-	var typedNil *beads.MemStore
-	if _, err := MembersBatch(beadstest.Work(typedNil), []string{"gc-1"}, true); err == nil {
-		t.Error("MembersBatch(nil store) = nil error, want ErrNoConvoyClass")
-	}
 }
 
 func trackOrFatal(t *testing.T, store beads.Store, convoyID, itemID string) {

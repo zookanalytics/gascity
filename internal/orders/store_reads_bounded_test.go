@@ -5,7 +5,6 @@ import (
 	"errors"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -134,11 +133,11 @@ func TestListTrackingUnlimitedStaysUnlimited(t *testing.T) {
 }
 
 // nativeTrackingLedger is a native Dolt storage whose reader answers a listing
-// as bd's does for the requests the sweep readers send: a named status, or a
-// comma-separated list of them, selects only the rows recorded with one of
-// them, while no status (the native store always sends AllFlag) selects every
-// status, closed included. It keeps the id of every row it serves, which is
-// every row the native store decodes.
+// as bd's does for the requests the sweep readers send: a named status selects
+// only the rows recorded with it and an excluded status drops the rows recorded
+// with it, while a request with neither (the native store always sends AllFlag)
+// selects every status, closed included. It keeps the id of every row it
+// serves, which is every row the native store decodes.
 type nativeTrackingLedger struct {
 	beadslib.Storage
 	rows   []*beadslib.Issue
@@ -150,7 +149,10 @@ func (l *nativeTrackingLedger) IssueReader() (issueops.Reader, error) { return l
 func (l *nativeTrackingLedger) List(_ context.Context, req issueops.ListRequest) (issueops.IssuePage, error) {
 	page := issueops.IssuePage{Items: []*issueops.IssueWithCounts{}}
 	for _, row := range l.rows {
-		if req.Status != "" && !slices.Contains(strings.Split(req.Status, ","), string(row.Status)) {
+		if req.Status != "" && string(row.Status) != req.Status {
+			continue
+		}
+		if slices.Contains(req.ExcludeStatus, string(row.Status)) {
 			continue
 		}
 		if len(req.Labels) > 0 && !slices.Contains(row.Labels, req.Labels[0]) {
@@ -222,7 +224,7 @@ func TestStaleOpenRunsDecodesNoClosedRowOnNativeDolt(t *testing.T) {
 
 	// The control: a listing that selects no status is served the closed rows,
 	// so the ledger above would have caught one. A not-closed listing is not
-	// such a query: the native store pushes its statuses down as a list.
+	// such a query: the native store excludes the closed status in the request.
 	ledger.served = nil
 	if _, err := store.List(beads.ListQuery{Label: "order-tracking", IncludeClosed: true, TierMode: beads.TierBoth}); err != nil {
 		t.Fatalf("List(every status): %v", err)
