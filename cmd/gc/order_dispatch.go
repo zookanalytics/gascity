@@ -443,7 +443,10 @@ type memoryOrderDispatcher struct {
 // bead, because an open tracking bead is its order's single-flight gate. It
 // counts rather than marks, because scope-local file stores mint the same ids,
 // so a city run and a rig run can hold one id at once, and the first of them to
-// end must not release the other.
+// end must not release the other. An id names no store, so a stale tracking
+// bead of a run that has ended stays open while a run in another store holds
+// its id, at most until that run's timeout, and the watchdog's first pass
+// after that run ends closes it.
 type orderRunsInFlight struct {
 	mu  sync.Mutex
 	ids map[string]int
