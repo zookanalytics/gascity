@@ -81,6 +81,11 @@ const (
 
 var hookClaimMutationTimeout = 10 * time.Second
 
+// hookClaimClock is the clock a `gc hook --claim` invocation reads its claim
+// window from: the start it stamps (cmdHookWithOptions) and the default
+// hookClaimOps.Now. A seam so tests can stall the invocation on a fake clock.
+var hookClaimClock = time.Now
+
 // hookClaimWindowDefault bounds how long after a `gc hook --claim` invocation
 // began a claim mutation may still run. Past it, the turn that invoked the
 // command is assumed gone and the claim would be born into nothing.
@@ -342,9 +347,10 @@ type hookClaimOps struct {
 	// InvokedAt is when this `gc hook --claim` invocation began, and ClaimWindow
 	// is how long after it a claim mutation may still run. Together they are the
 	// turn-binding fence: a claim reaching a CAS past InvokedAt+ClaimWindow has
-	// outlived the turn that asked for it. applyDefaults fills both, once per
-	// invocation, so every federated leg shares ONE window rather than getting a
-	// fresh one each time the loop copies the ops.
+	// outlived the turn that asked for it. `gc hook --claim` stamps InvokedAt when
+	// the command starts (hookCity.claimOps); applyDefaults fills whichever is
+	// still zero, once per invocation, so every federated leg shares ONE window
+	// rather than getting a fresh one each time the loop copies the ops.
 	InvokedAt   time.Time
 	ClaimWindow time.Duration
 	// ClassRoute is the relocated coordination-class binding these seams
@@ -780,7 +786,7 @@ func (ops *hookClaimOps) applyDefaults() {
 		ops.EmitWorkStartedUnrecorded = emitWorkStartedUnrecorded
 	}
 	if ops.Now == nil {
-		ops.Now = time.Now
+		ops.Now = hookClaimClock
 	}
 	if ops.Sleep == nil {
 		ops.Sleep = time.Sleep
@@ -2142,9 +2148,9 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 
 // hookHeldStartedClaim returns the first claim the session's work_started
 // cell names that is still in_progress under one of this seat's identities
-// and on no active hold, read live through the hook's own bd context. A held
-// bead (beadmeta.HasActiveHold) is never work for the hook to serve (gas-kg6),
-// so it does not hold the ack either. err reports a read that
+// and on no dispatch hold, read live through the hook's own bd context. A
+// held bead (hold:mayor, hold:external) is never work for the hook to serve
+// (gas-kg6), so it does not hold the ack either. err reports a read that
 // failed, when no held claim was found. Two reads are answers, not
 // failures: a bead the store no longer has (beads.ErrNotFound) holds
 // nothing, and an entry naming a store this context cannot read, which is
@@ -2186,7 +2192,7 @@ func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaim
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") && hookClaimHasIdentity(b.Assignee, identities) &&
-			!beadmeta.HasActiveHold(b.Labels) {
+			!beadmeta.HasDispatchHold(b.Labels) {
 			return b, nil
 		}
 	}
@@ -2328,12 +2334,12 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 			strings.TrimSpace(sibling.Assignee) != "" ||
 			!strings.EqualFold(strings.TrimSpace(sibling.Status), "open") ||
 			!hookClaimMatchesRoute(sibling, opts.RouteTargets) ||
-			// Pre-assignment is a decision about what to DO with a bead, and an
-			// active hold means the sibling's required next actor is, by
-			// construction, not this claimant — the same beadmeta.HasActiveHold
-			// answer the hook's serve filter (isHeldHookCandidate) gives
-			// (gas-kg6, #6026).
-			beadmeta.HasActiveHold(sibling.Labels) ||
+			// Pre-assignment is a decision about what to DO with a bead, and a
+			// canonical dispatch hold (beadmeta.DispatchHoldLabels) means the
+			// sibling's required next actor is, by construction, not this
+			// claimant — the same beadmeta.HasDispatchHold answer the hook's
+			// serve filter (isHeldHookCandidate) gives (gas-kg6, #6026).
+			beadmeta.HasDispatchHold(sibling.Labels) ||
 			// A pin runs the sibling in this seat's directory, so a sibling
 			// whose evidence binds it to another managed worktree is left
 			// routed for a seat in that worktree, as a fresh claim leaves it.
@@ -2739,8 +2745,9 @@ func hookClaimLifecycleCandidate(bead beads.Bead, opts hookClaimOptions) bool {
 // either key and only from the claiming session's own checkout, which is the one
 // case where the bead has named no workspace for the branch to come from. A bead
 // that records a checkout keeps it, even an unusable one, because overwriting the
-// canonical key while the legacy key disagrees is a state worktreeSpecForBead
-// refuses outright.
+// canonical key while the legacy key disagrees is a state the patch must not
+// create: worktreeSpecForBead refuses it outright whenever the bead carries
+// ownership evidence.
 //
 // gc.claimed_at (OBS-001) is differently shaped from all of those: it is
 // WRITE-ONCE, stamped only when absent from the bead's current metadata and never
@@ -2779,7 +2786,9 @@ func hookClaimIdentityPatch(bead beads.Bead, opts hookClaimOptions, ops hookClai
 	// and stamping the session dir there would write a canonical gc.work_dir while
 	// the legacy key keeps the store path. worktreeSpecForBead
 	// (pool_desired_state.go) treats a canonical/legacy disagreement as a hard
-	// error, so that write would starve the bead of a session rather than help it;
+	// error when the bead carries ownership evidence, so that write would starve
+	// such a bead of a session rather than help it, and it is still a state this
+	// patch must not create for any bead;
 	// workDirStampWouldClobberEvidence (pool_slot_workdir.go) refuses the same
 	// manufactured conflict on the reconciler side for the same reason. A bead that
 	// recorded the store under both keys is therefore left alone: it is stamped with
