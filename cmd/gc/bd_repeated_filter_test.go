@@ -86,6 +86,36 @@ func TestRewriteBdRepeatedFilterArgs(t *testing.T) {
 			want: []string{"--json", "-C", "/some/dir", "list", "-s", "open", "-s", "closed", "--status=open,closed"},
 		},
 		{
+			name: "a filter before the verb repeats the one after it",
+			args: []string{"--status=open", "search", "crash", "--status=closed"},
+			want: []string{"--status=open", "search", "crash", "--status=closed", "--status=open,closed"},
+		},
+		{
+			name: "a filter before the verb with its value apart",
+			args: []string{"--status", "open", "search", "crash", "--status", "closed"},
+			want: []string{"--status", "open", "search", "crash", "--status", "closed", "--status=open,closed"},
+		},
+		{
+			name: "a filter between the command's words repeats the one after them",
+			args: []string{"human", "--status=open", "list", "--status=closed"},
+			want: []string{"human", "--status=open", "list", "--status=closed", "--status=open,closed"},
+		},
+		{
+			name: "a filter before the verb and the flag goes before the --",
+			args: []string{"-s", "open", "search", "--status=closed", "--", "-s"},
+			want: []string{"-s", "open", "search", "--status=closed", "--status=open,closed", "--", "-s"},
+		},
+		{
+			name: "a request for help is left alone",
+			args: []string{"search", "crash", "--status=open", "--status=closed", "--help"},
+			want: []string{"search", "crash", "--status=open", "--status=closed", "--help"},
+		},
+		{
+			name: "a shorthand run ending in a flag that takes the next argument is left alone",
+			args: []string{"search", "crash", "-rs", "open", "-s", "closed"},
+			want: []string{"search", "crash", "-rs", "open", "-s", "closed"},
+		},
+		{
 			name: "the flag goes before the -- that ends the flags",
 			args: []string{"search", "--status=open", "--status=closed", "--", "--status=x"},
 			want: []string{"search", "--status=open", "--status=closed", "--status=open,closed", "--", "--status=x"},
@@ -143,6 +173,29 @@ func TestRewriteBdRepeatedFilterArgs(t *testing.T) {
 				t.Fatalf("rewriteBdRepeatedFilterArgs(%q) = %q, want %q", tt.args, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestRewriteBdRepeatedFilterArgsFoldsForTheBuildsThatAcceptTheArgv pins that
+// a pinned build which rejects the argv has no say in the fold: count's
+// --parent is unknown to some pinned builds, and the builds that know it still
+// get the --id that carries both ids.
+func TestRewriteBdRepeatedFilterArgsFoldsForTheBuildsThatAcceptTheArgv(t *testing.T) {
+	args := []string{"count", "--parent=demo-1", "--id=demo-2", "--id=demo-3"}
+	var accept, reject []string
+	for _, inv := range bdflags.Inventories() {
+		if _, err := inv.Resolve(args); err != nil {
+			reject = append(reject, inv.Name)
+		} else {
+			accept = append(accept, inv.Name)
+		}
+	}
+	if len(accept) == 0 || len(reject) == 0 {
+		t.Fatalf("want a pinned build that accepts %q and one that rejects it; accept=%q reject=%q", args, accept, reject)
+	}
+	want := []string{"count", "--parent=demo-1", "--id=demo-2", "--id=demo-3", "--id=demo-2,demo-3"}
+	if got := rewriteBdRepeatedFilterArgs(args); !equalArgs(got, want) {
+		t.Fatalf("rewriteBdRepeatedFilterArgs(%q) = %q, want %q", args, got, want)
 	}
 }
 
@@ -213,6 +266,27 @@ func TestGcBdListForwardsEveryValueOfARepeatedStatus(t *testing.T) {
 		t.Fatalf("bd was not invoked for %v: %v", args, err)
 	}
 	if want := "list --status=open --status=in_progress --json --status=open,in_progress"; !strings.Contains(string(data), want) {
+		t.Fatalf("bd received %q, want %q", data, want)
+	}
+}
+
+// TestGcBdForwardsAFilterGivenBeforeTheVerb pins the passthrough end to end
+// for a filter given before the command's words: doBd hands the fold the argv
+// as given, so bd receives one --status that carries both values.
+func TestGcBdForwardsAFilterGivenBeforeTheVerb(t *testing.T) {
+	capture := bdSQLRefusalCity(t, "")
+	t.Setenv("BD_STUB_STDOUT", "[]")
+
+	args := []string{"--status=open", "search", "crash", "--status=closed", "--json"}
+	var stdout, stderr bytes.Buffer
+	if code := doBd(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("doBd(%v) = %d; stderr=%q", args, code, stderr.String())
+	}
+	data, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatalf("bd was not invoked for %v: %v", args, err)
+	}
+	if want := "--status=open search crash --status=closed --json --status=open,closed"; !strings.Contains(string(data), want) {
 		t.Fatalf("bd received %q, want %q", data, want)
 	}
 }

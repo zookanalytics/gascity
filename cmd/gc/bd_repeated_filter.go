@@ -37,18 +37,95 @@ var bdCommaListFilters = map[string][][]string{
 // every value, and a list flag's union then holds every value its filter
 // was given, --state's included.
 //
-// Fails open like rewriteBdWispTierArgs: an argv that pflag cannot parse
-// under the pinned builds' flags is forwarded untouched, for bd to report.
+// The argv is read as each pinned build reads it. cobra hands the command it
+// runs every flag in the argv, so a filter given before the command's words
+// or between them counts as well as one given after them: `--status=open
+// search crash --status=closed` repeats search's --status. A build that
+// rejects the argv exits on it whatever is added, so the flag is added only
+// when every build that accepts the argv adds the same one at the same place.
+// Fails open like rewriteBdWispTierArgs: an argv no build accepts, or one the
+// builds read differently, is forwarded untouched, for bd to report or to
+// read as given.
 func rewriteBdRepeatedFilterArgs(bdArgs []string) []string {
-	path, pathArgs, ok := bdCommandPath(bdArgs)
-	filters := bdCommaListFilters[path]
-	if !ok || len(filters) == 0 {
+	if !bdMayRepeatACommaListFilter(bdArgs) {
 		return bdArgs
 	}
-	specs := append(bdflags.CommandFlagSpecs(path), bdflags.GlobalFlagSpecs()...)
-	parsed, err := bdflags.ParseArgs(specs, pathArgs)
-	if err != nil {
+	var out []string
+	for _, inv := range bdflags.Inventories() {
+		res, err := inv.Resolve(bdArgs)
+		if err != nil {
+			continue
+		}
+		folded, ok := bdRepeatedFilterFold(inv, res, bdArgs)
+		if !ok || (out != nil && !slices.Equal(folded, out)) {
+			return bdArgs
+		}
+		out = folded
+	}
+	if out == nil {
 		return bdArgs
+	}
+	return out
+}
+
+// bdMayRepeatACommaListFilter reports whether two of bdArgs' tokens can give
+// a comma-list filter a value, so an argv that cannot repeat one skips the
+// inventory resolve. Such a token is a long spelling bdCommaListFilters
+// names, with its value or without, or a run of shorthands, which can hold a
+// filter's shorthand.
+func bdMayRepeatACommaListFilter(bdArgs []string) bool {
+	n := 0
+	for _, tok := range bdArgs {
+		name, _, _ := strings.Cut(tok, "=")
+		if bdNamesACommaListFilter(name) || (len(tok) > 1 && tok[0] == '-' && tok[1] != '-') {
+			n++
+		}
+	}
+	return n >= 2
+}
+
+// bdNamesACommaListFilter reports whether name is a long spelling of a
+// filter in bdCommaListFilters, under any command.
+func bdNamesACommaListFilter(name string) bool {
+	for _, filters := range bdCommaListFilters {
+		for _, spellings := range filters {
+			if slices.Contains(spellings, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// bdRepeatedFilterFold returns bdArgs with the flags rewriteBdRepeatedFilterArgs
+// adds for the build inv describes, which resolved bdArgs as res. It parses
+// the whole argv under that command's flags, the command's words included as
+// positionals, so a flag on either side of a word counts. It returns false
+// when the build reads the argv in a way that parse cannot follow: it prints
+// help, it does not parse the command's flags, or its command lookup and its
+// flag parser disagree about which arguments name the command (see
+// resolveBdSplitCommand).
+func bdRepeatedFilterFold(inv *bdflags.Inventory, res bdflags.Resolved, bdArgs []string) ([]string, bool) {
+	if res.Help || res.DisableFlagParsing {
+		return nil, false
+	}
+	filters := bdCommaListFilters[res.Path]
+	if len(filters) == 0 {
+		return bdArgs, true
+	}
+	specs := inv.FlagSpecs(res.Path)
+	for _, tok := range bdArgs {
+		if tok == "--" {
+			break
+		}
+		if bdflags.ClusterTakesNextToken(specs, tok) {
+			return nil, false
+		}
+	}
+	parsed, err := bdflags.ParseArgs(specs, bdArgs)
+	words := len(strings.Fields(res.Path))
+	if err != nil || len(parsed.Positionals) != words+len(res.Positionals) || !slices.Equal(parsed.Positionals[words:], res.Positionals) {
+		return nil, false
 	}
 	var folded []string
 	for _, spellings := range filters {
@@ -57,34 +134,16 @@ func rewriteBdRepeatedFilterArgs(bdArgs []string) []string {
 		}
 	}
 	if len(folded) == 0 {
-		return bdArgs
+		return bdArgs, true
 	}
-	end := bdFlagsEnd(specs, pathArgs)
-	if end < 0 {
-		return bdArgs
+	at := bdFlagsEnd(specs, bdArgs)
+	if at < 0 {
+		return nil, false
 	}
-	at := len(bdArgs) - len(pathArgs) + end
 	out := make([]string, 0, len(bdArgs)+len(folded))
 	out = append(out, bdArgs[:at]...)
 	out = append(out, folded...)
-	return append(out, bdArgs[at:]...)
-}
-
-// bdCommandPath returns the bd command path bdArgs runs ("list", "human
-// list") and the arguments after its last word. Before each word it steps
-// over global flags as bdRelocatedClassVerb does, and it takes a further word
-// only when that word names a subcommand of the path so far, so a positional
-// argument such as search's query stays an argument.
-func bdCommandPath(bdArgs []string) (string, []string, bool) {
-	path, rest, ok := bdRelocatedClassVerb(bdArgs)
-	for ok {
-		sub, subRest, more := bdRelocatedClassVerb(rest)
-		if !more || !slices.Contains(bdflags.SubcommandsOf(path), sub) {
-			break
-		}
-		path, rest = path+" "+sub, subRest
-	}
-	return path, rest, ok
+	return append(out, bdArgs[at:]...), true
 }
 
 // bdFoldedFilter returns the one flag that carries every value the parsed
