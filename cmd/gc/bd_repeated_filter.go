@@ -24,14 +24,18 @@ var bdCommaListFilters = map[string][][]string{
 // comma-list filter (bdCommaListFilters) the argv gives more than once with
 // different values, and returns every other argv unchanged.
 //
-// OSS bd declares each such filter as a single-value flag and keeps one of
-// the repeated values, so `list --status=open --status=in_progress` lists the
-// in_progress rows alone and exits 0, and nothing in its output says the open
-// rows are missing. The pinned Enterprise build documents a repeat as more
-// values, and every pinned build documents the comma-separated form as all of
-// its values. So the rewrite adds `--status=open,in_progress` where the flags
-// end, and leaves the given flags as written: OSS bd keeps the last value of
-// the flag, which is now the one with every value.
+// Every pinned build documents the comma-separated form as all of a
+// filter's values. search --status, human list --status and count --id keep
+// the last value of a repeated flag, so `search crash --status=open
+// --status=in_progress` matches the in_progress rows alone and exits 0, and
+// nothing in its output says the open rows are missing. bd 1.4.0's list
+// reads a repeated --status, --state or --id as the union of that flag's
+// values, but reads --state only when --status is empty, so `list
+// --status=open --state=in_progress` lists the open rows alone. So the
+// rewrite adds `--status=open,in_progress` where the flags end, and leaves
+// the given flags as written. A flag that keeps its last value then ends on
+// every value, and a list flag's union then holds every value its filter
+// was given, --state's included.
 //
 // Fails open like rewriteBdWispTierArgs: an argv that pflag cannot parse
 // under the pinned builds' flags is forwarded untouched, for bd to report.
@@ -88,10 +92,13 @@ func bdCommandPath(bdArgs []string) (string, []string, bool) {
 // given, and whether the argv gives that filter values that differ.
 //
 // A status of "all" folds to --status=all, because bd reads "all" as every
-// status and refuses it beside another status. A given value that names
-// nothing, such as --status=, folds nothing and leaves the argv for bd to
-// read: bd takes an empty filter as no filter, and a comma list cannot say
-// that beside other values.
+// status and refuses it beside another status. A flag that keeps its last
+// value then reads every status. bd 1.4.0's list unions its --status
+// values, so it refuses such an argv with or without the added flag.
+//
+// A given value that names nothing, such as --status=, folds nothing and
+// leaves the argv for bd to read: bd takes an empty filter as no filter, and
+// a comma list cannot say that beside other values.
 func bdFoldedFilter(parsed bdflags.ParsedArgs, spellings []string) (string, bool) {
 	var given []string
 	for _, f := range parsed.Flags {

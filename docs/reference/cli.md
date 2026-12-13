@@ -382,9 +382,13 @@ dropped when "--skip-labels" is set, which bd will not combine with
 "--status" on "list" (or its alias "--state"), "search" and "human list",
 or "--id" on "list" and "count", also gets one flag that carries all of its
 values when the argv gives it more than once with different values, none
-of them empty: "list --status=open --status=in_progress" reaches bd with
-"--status=open,in_progress" added. OSS bd keeps only one value of such a
-flag, so it would otherwise list the rows of one status and exit 0. "heartbeat
+of them empty: "search crash --status=open --status=in_progress" reaches bd
+with "--status=open,in_progress" added. bd keeps the last value of a
+repeated flag on "search", "human list" and "count", so without the added
+flag the read would match one value and exit 0. "list" reads a repeated
+"--status", "--state" or "--id" as all of its values, so there the added
+flag changes the rows only when "--status" and "--state" are both given:
+bd reads "--state" only when "--status" is empty. "heartbeat
 &lt;issue-id&gt;" forwards to bd's native heartbeat, which refreshes the claim's
 lease and fails loudly when the caller no longer owns it. "show &lt;id&gt;
 --watch" (or "show --current --watch", or the "view" alias) is served by gc

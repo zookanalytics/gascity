@@ -147,8 +147,8 @@ func TestRewriteBdRepeatedFilterArgs(t *testing.T) {
 }
 
 // TestBdCommaListFiltersMatchTheInventories keeps bdCommaListFilters equal to
-// what every pinned bd declares. Each spelling is a single-value string flag
-// of its command, the documented spelling's usage says it takes a
+// what every pinned bd declares. Each spelling is a string flag of its
+// command, the documented spelling's usage says it takes a
 // comma-separated list, and a further spelling is bd's hidden alias for the
 // documented one. Every other string flag that documents a comma-separated
 // list belongs to a tracker sync, whose lists choose what the sync writes
@@ -171,7 +171,7 @@ func TestBdCommaListFiltersMatchTheInventories(t *testing.T) {
 					case !ok:
 						t.Errorf("%s: %s declares no %s", inv.Name, path, name)
 					case f.Type != "string":
-						t.Errorf("%s: %s %s is a %s flag, not a single-value string", inv.Name, path, name, f.Type)
+						t.Errorf("%s: %s %s is a %s flag, not a string flag", inv.Name, path, name, f.Type)
 					case i == 0 && !documentsCommaList(f.Usage):
 						t.Errorf("%s: %s %s does not document a comma-separated list: %q", inv.Name, path, name, f.Usage)
 					case i > 0 && (!f.Hidden || f.Usage != "Alias for "+spellings[0]):
