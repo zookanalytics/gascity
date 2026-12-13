@@ -867,13 +867,17 @@ const (
 // its legacy BD_OTEL_* telemetry names translated (translateBdLegacyOTELEnv),
 // so inherited and override-supplied names are treated alike;
 // readsStandardOTEL is consulted only when there is something to translate.
-// Non-bd commands (e.g. direct dolt queries) pass through untouched.
+// Non-bd commands (e.g. direct dolt queries) are otherwise passed through
+// untouched.
+//
+// Whatever the child, its env never carries bd's migrate consent
+// (WithoutBDMigrateConsentEnv): a script this runner starts runs bd too.
 func execEnvFor(name string, baseEnv []string, overrides map[string]string, readsStandardOTEL func() bool) []string {
 	if name != "bd" {
-		return mergeEnv(baseEnv, overrides)
+		return WithoutBDMigrateConsentEnv(mergeEnv(baseEnv, overrides))
 	}
 	baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
-	return translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL)
+	return WithoutBDMigrateConsentEnv(translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL))
 }
 
 // translateBdLegacyOTELEnv rewrites the legacy BD_OTEL_METRICS_URL /
@@ -1053,22 +1057,11 @@ type bdIssue struct {
 	Labels       []string     `json:"labels"`
 	Metadata     StringMap    `json:"metadata,omitempty"`
 	Dependencies []bdIssueDep `json:"dependencies,omitempty"`
-	// DependencyCount is bd's own count of this row's edges, taken from the
-	// dependency tables with no join to the issues they point at. WHICH edges
-	// it counts depends on the command that produced the row, and this store's
-	// two readers of the field differ with it:
-	//
-	//   - `bd list` projects it as COUNT(*) WHERE type = 'blocks', from the
-	//     same query as the inline Dependencies. That makes it the control
-	//     turning "bd carried edges inline" into a falsifiable claim, against
-	//     the blocking edges only — see bdstore_inline_deps.go.
-	//   - `bd show` projects it over EVERY edge of the row, while rendering
-	//     Dependencies through a join that silently drops any edge whose target
-	//     is not resident. A count above the rendered edges is that drop, and
-	//     Get repairs it — see completeShownDependencies.
-	//
-	// A pointer so a bd that omits the field stays distinguishable from one
-	// reporting zero.
+	// DependencyCount is bd's own count of this row's BLOCKING edges,
+	// projected from the same dependency table and the same query as
+	// Dependencies. It is the control that turns "bd carried edges inline"
+	// into a falsifiable claim — see bdstore_inline_deps.go. A pointer so a bd
+	// that omits the field stays distinguishable from one reporting zero.
 	DependencyCount *int         `json:"dependency_count,omitempty"`
 	Ephemeral       bool         `json:"ephemeral,omitempty"`
 	NoHistory       bool         `json:"no_history,omitempty"`
@@ -1267,7 +1260,12 @@ func (b *bdIssue) toBead() Bead {
 	deps := b.normalizedDependencies()
 	parentID := b.ParentID
 	if parentID == "" {
-		parentID = parentIDFromDeps(b.ID, deps)
+		for _, dep := range deps {
+			if dep.IssueID == b.ID && dep.Type == "parent-child" {
+				parentID = dep.DependsOnID
+				break
+			}
+		}
 	}
 	status, indefinitelyDeferred := normalizedBdReadState(b.Status)
 	return Bead{
@@ -1339,19 +1337,6 @@ func (b *bdIssue) normalizedDependencies() []Dep {
 		})
 	}
 	return deps
-}
-
-// parentIDFromDeps reads a bead's parent off its own down-dependency set: the
-// target of its parent-child edge. It is the fallback for a bd that did not
-// project the parent column, and it has to see the edges the bead ends up
-// carrying — so a repaired dependency set re-runs it.
-func parentIDFromDeps(id string, deps []Dep) string {
-	for _, dep := range deps {
-		if dep.IssueID == id && dep.Type == "parent-child" {
-			return dep.DependsOnID
-		}
-	}
-	return ""
 }
 
 // isBdNotFound returns true if the error from bd CLI indicates a "not found" condition.
@@ -1744,9 +1729,6 @@ func (s *BdStore) Get(id string) (Bead, error) {
 		// errors.Is(err, ErrNotFound) callers remain unaffected.
 		return Bead{}, fmt.Errorf("getting bead %q (resolved to %q): %w", id, bead.ID, ErrIDCollision)
 	}
-	if err := s.completeShownDependencies(&bead, &issues[0]); err != nil {
-		return Bead{}, err
-	}
 	return bead, nil
 }
 
@@ -1755,8 +1737,9 @@ func (s *BdStore) Get(id string) (Bead, error) {
 // requested bead, so it is ErrNotFound as is. bd's not-found envelope alone
 // cannot tell a missing bead from a failed lookup (isBdNotFoundEnvelope), so
 // absence must be confirmed by an exact-ID bd query that succeeds with no
-// rows. That query matches wisps too, which is why it runs only after the
-// wisp fallback has had its chance at the bead. Any other outcome (an ID the
+// rows. That query is unqualified and may match wisps too, which is why it
+// runs only after the wisp fallback has had its chance at the bead. Any other
+// outcome (an ID the
 // query cannot carry, a query error, a row, unparseable output) leaves
 // absence unproven and returns the bd show error.
 func (s *BdStore) bdShowMissError(id string, showErr error) error {
@@ -1800,51 +1783,6 @@ func bdSplitSafeKeys(meta map[string]string) error {
 	return nil
 }
 
-// completeShownDependencies repairs the dependency set `bd show` renders when
-// that projection dropped edges.
-//
-// bd answers show's .dependencies by joining every dependency row to the issues
-// table and skipping the ones whose target this database holds no row for
-// (issueops.GetDependenciesWithMetadataInTx). An edge into another rig's store
-// is exactly that case, so it disappears with no error and no marker: the write
-// reported success, the row is in the dependency table, and the read says there
-// is no edge. That is the wrong answer this reader has to stop producing, and
-// the same one DepList's edge-record read closes on its own axis.
-//
-// The shortfall is MEASURED, not assumed. show's dependency_count is a COUNT(*)
-// over the same dependency tables with no join, so the two disagree exactly when
-// rows were dropped, and the disagreement is readable in the answer already in
-// hand. That is what keeps the repair off the hot path: a bead whose edges all
-// resolve — every bead in a city that spans one store — costs no extra
-// subprocess, and only a bead that provably lost an edge pays for one.
-//
-// A repair that does not reach the count is an error rather than a short list,
-// whether the edge records could not be read at all or came back still short of
-// it. Once the count has been read this reader KNOWS the set is incomplete, and
-// handing it back as though it were whole is the silence the whole path exists
-// to close.
-func (s *BdStore) completeShownDependencies(bead *Bead, row *bdIssue) error {
-	if row.DependencyCount == nil || *row.DependencyCount <= len(bead.Dependencies) {
-		return nil
-	}
-	rendered := len(bead.Dependencies)
-	records, err := s.DepList(bead.ID, "down")
-	if err != nil {
-		return fmt.Errorf("getting bead %q: bd show rendered %d of its %d dependency edges and the edge records could not be read: %w",
-			bead.ID, rendered, *row.DependencyCount, err)
-	}
-	repaired := unionDeps(bead.Dependencies, records)
-	if len(repaired) < *row.DependencyCount {
-		return fmt.Errorf("getting bead %q: bd show rendered %d of its %d dependency edges and the edge records brought the set to only %d",
-			bead.ID, rendered, *row.DependencyCount, len(repaired))
-	}
-	bead.Dependencies = repaired
-	if bead.ParentID == "" {
-		bead.ParentID = parentIDFromDeps(bead.ID, bead.Dependencies)
-	}
-	return nil
-}
-
 // ErrBdSplitLabel refuses a label that fails beadmeta.ValidLabel: bd reads
 // --add-label, --remove-label and create's --labels as CSV records, so
 // "note,gc:session" would add gc:session, and '"gc:session"' or
@@ -1882,29 +1820,6 @@ func bdUnsetMetadataArgs(keys []string) []string {
 		args = append(args, "--unset-metadata", key)
 	}
 	return args
-}
-
-// unionDeps merges two readings of one bead's down edges, keeping rendered's
-// order and appending what only records saw.
-//
-// It is a union rather than a replacement because the two readers each see a
-// subset and neither invents an edge: show's join reaches both dependency
-// planes and drops non-resident targets, while the edge records drop nothing
-// but are read from the one plane the anchor lives on. Taking the union is what
-// makes the repair unable to lose an edge the render already had.
-func unionDeps(rendered, records []Dep) []Dep {
-	seen := make(map[Dep]struct{}, len(rendered)+len(records))
-	out := make([]Dep, 0, len(rendered)+len(records))
-	for _, group := range [][]Dep{rendered, records} {
-		for _, dep := range group {
-			if _, dup := seen[dep]; dup {
-				continue
-			}
-			seen[dep] = struct{}{}
-			out = append(out, dep)
-		}
-	}
-	return out
 }
 
 // bdUpdateArgs builds the `bd update` argv for opts, fanning each set field to
@@ -2656,15 +2571,52 @@ func (s *BdStore) runBDTransientReleaseOutput(args ...string) ([]byte, error) {
 func (s *BdStore) runBDTransientWriteOutputWhen(shouldRetry func(error) bool, args ...string) ([]byte, error) {
 	var err error
 	var out []byte
+	operation, id := bdWriteTarget(args)
 	args = s.bdTransientWriteArgs(args)
 	for attempt := 1; attempt <= bdTransientWriteAttempts; attempt++ {
 		out, err = s.runner(s.dir, "bd", args...)
 		if err == nil || !shouldRetry(err) || attempt == bdTransientWriteAttempts {
+			recordWriteBudget(operation, id, attempt, bdTransientWriteAttempts, err, err != nil && shouldRetry(err))
 			return out, err
 		}
 		time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
 	}
 	return out, err
+}
+
+// bdWriteTarget names the store verb and the bead a bd write command targets,
+// for write-conflict telemetry. The verb is args[0]; the bead is the first
+// positional argument after it, skipping flags and the values of the flags
+// that take one. It is empty for a verb whose first positional argument is not
+// a bead (an import file, a sub-command) and for a command with no
+// positional argument. A multi-bead close names its first bead.
+func bdWriteTarget(args []string) (operation, id string) {
+	if len(args) == 0 {
+		return "", ""
+	}
+	operation = args[0]
+	switch operation {
+	case "update", "close", "reopen", "delete", "reclaim", "dep":
+	default:
+		return operation, ""
+	}
+	rest := args[1:]
+	if operation == "dep" && len(rest) > 0 {
+		rest = rest[1:] // dep add|remove <issue> ...
+	}
+	for i := 0; i < len(rest); i++ {
+		switch a := rest[i]; {
+		case a == "--id" && i+1 < len(rest):
+			return operation, rest[i+1]
+		case a == "--reason" || a == "-r" || strings.HasPrefix(a, "--set-") ||
+			a == "--status" || a == "--assignee" || a == "--add-label" || a == "--remove-label":
+			i++ // flag value
+		case strings.HasPrefix(a, "-"):
+		default:
+			return operation, a
+		}
+	}
+	return operation, ""
 }
 
 // runBDTransientRead runs a read-only bd command, retrying on transient Dolt
@@ -3032,15 +2984,9 @@ func (s *BdStore) DeleteBatch(ids []string) error {
 }
 
 // List returns beads matching the query via bd list and bd query.
-//
-// An IDs query reads only those ids (bdIDReads). IDs whose every entry is
-// empty name no bead, so they read nothing.
 func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("bd list: %w", ErrQueryRequiresScan)
-	}
-	if len(query.IDs) > 0 && len(distinctNonEmpty(query.IDs)) == 0 {
-		return []Bead{}, nil
 	}
 
 	found, err := s.listByTier(query)
@@ -3052,7 +2998,8 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 	if err == nil && len(found) == 0 && listReadIsWholeLedger(query) {
 		s.noticeIfStoreCannotSeeItsLedger("bd list")
 	}
-	return found, err
+	// bd returns whole rows; a projected read drops the omitted fields here.
+	return query.Fields.project(found), err
 }
 
 // listByTier runs the query against bd. It is the body List wraps, so the
@@ -3210,89 +3157,13 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 	return filtered, nil
 }
 
-// fetchViaBDList runs the bd list read for query (readBDList) and returns the
-// raw rows (before applyListQuery's client-side filter/sort/limit) plus a
-// partial-parse error if parseIssuesTolerant dropped any. The assignee fan-out
-// above combines several independently-predicated reads' raw rows before a
-// single applyListQuery pass runs over all of them, instead of each read
-// sorting and limiting on its own.
+// fetchViaBDList runs `bd list` for query and returns the raw rows (before
+// applyListQuery's client-side filter/sort/limit) plus a partial-parse error
+// if parseIssuesTolerant dropped any. Split out of listViaBDList so the
+// assignee fan-out above can combine several independently-predicated reads'
+// raw rows before a single applyListQuery pass runs over all of them,
+// instead of each read sorting and limiting on its own.
 func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, error) {
-	read, err := s.readBDList(query)
-	if err != nil {
-		return nil, nil, err
-	}
-	return read.rows, read.partial(), nil
-}
-
-// bdListRead holds the rows a bd list read returned, before the query is
-// matched against them in Go.
-type bdListRead struct {
-	rows []Bead
-	// parseErr joins the failures of the rows bd returned that did not parse.
-	parseErr error
-}
-
-// matched returns the rows that match query, sorted and cut to its limit. A
-// read that dropped rows it could not parse is partial: it reports a
-// PartialResultError beside the rows that match, so callers can tell a
-// complete list from one that silently dropped entries, and a plain error
-// when none match. Treating a partial list as authoritative has driven a
-// runaway cache-reconcile loop in the past (synthesizing bead.closed for beads
-// that were merely dropped by parseIssuesTolerant).
-func (r bdListRead) matched(query ListQuery) ([]Bead, error) {
-	filtered := applyListQuery(r.rows, query)
-	if r.parseErr == nil {
-		return filtered, nil
-	}
-	if len(filtered) == 0 {
-		return nil, fmt.Errorf("bd list: %w", r.parseErr)
-	}
-	return filtered, &PartialResultError{Op: "bd list", Err: r.parseErr}
-}
-
-// partial is the PartialResultError a read that dropped rows it could not
-// parse reports beside its rows, or nil for a complete read.
-func (r bdListRead) partial() *PartialResultError {
-	if r.parseErr == nil {
-		return nil
-	}
-	return &PartialResultError{Op: "bd list", Err: r.parseErr}
-}
-
-// holdsEveryID reports whether the read returned a row for each id ids names,
-// and dropped no row it could not parse. IDs that name no bead hold nothing.
-func (r bdListRead) holdsEveryID(ids []string) bool {
-	want := distinctNonEmpty(ids)
-	if len(want) == 0 || r.parseErr != nil {
-		return false
-	}
-	returned := make(map[string]bool, len(r.rows))
-	for _, b := range r.rows {
-		returned[b.ID] = true
-	}
-	for _, id := range want {
-		if !returned[id] {
-			return false
-		}
-	}
-	return true
-}
-
-// readBDList runs the bd list read for query. An IDs query is read by id
-// (bdIDReads), so the read is bounded by the ids rather than by the store. A
-// query whose field set omits the text asks bd for brief rows (bdBriefFlag).
-func (s *BdStore) readBDList(query ListQuery) (bdListRead, error) {
-	if !query.Fields.omitsText() {
-		return s.readBDListRows(query, false)
-	}
-	return ReadWithBdBrief(s.dir, func(brief bool) (bdListRead, error) {
-		return s.readBDListRows(query, brief)
-	})
-}
-
-// readBDListRows is readBDList's bd invocation, with --brief exactly when
-// brief is set.
-func (s *BdStore) readBDListRows(query ListQuery, brief bool) (bdListRead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	limit := serverQuery.Limit
 	if bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) {
@@ -3339,39 +3210,25 @@ func (s *BdStore) readBDListRows(query ListQuery, brief bool) (bdListRead, error
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
-	if brief {
-		args = append(args, bdBriefFlag)
-	}
 
-	reads := [][]string{args}
-	if len(serverQuery.IDs) > 0 {
-		if byID, ok := bdIDReads(args, serverQuery.IDs, serverQuery.IncludesClosed()); ok {
-			reads = byID
-		}
+	out, err := s.runBDTransientRead(args...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bd list: %w", err)
 	}
-	var issues []bdIssue
-	var parseErrs []error
-	for _, read := range reads {
-		out, err := s.runBDTransientRead(read...)
-		if err != nil {
-			return bdListRead{}, fmt.Errorf("bd %s: %w", read[0], err)
-		}
-		parsed, parseErr := parseIssuesTolerant(extractJSON(out))
-		issues = append(issues, parsed...)
-		if parseErr != nil {
-			parseErrs = append(parseErrs, parseErr)
-		}
-	}
-	// Latched from what bd RETURNED, before the Go-side match: a store that
+	issues, parseErr := parseIssuesTolerant(extractJSON(out))
+	// Latched from what bd RETURNED, before applyListQuery: a store that
 	// answered with rows is the populated one, whatever this query's filters
 	// then reduce that to.
 	s.noteServerRows(len(issues))
-	rows := make([]Bead, len(issues))
+	result := make([]Bead, len(issues))
 	for i := range issues {
-		rows[i] = issues[i].toBead()
+		result[i] = issues[i].toBead()
 	}
-	s.noteInlineDependencyProjection(issues, rows)
-	return bdListRead{rows: rows, parseErr: errors.Join(parseErrs...)}, nil
+	s.noteInlineDependencyProjection(issues, result)
+	if parseErr != nil {
+		return result, &PartialResultError{Op: "bd list", Err: parseErr}, nil
+	}
+	return result, nil, nil
 }
 
 // bdListSortArgs returns the bd list ordering flags for a bounded read. bd
@@ -3408,10 +3265,9 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.SeekAfter != nil {
 		return true
 	}
-	// IDs bound the read to one row per id already. An id list spans several
-	// reads (bdIDReads), or one unfiltered read matched in Go, and a bd-side
-	// limit on any of them would cut rows before the merged result is sorted
-	// and limited.
+	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
+	// has no --id flag, so a bd-side limit could truncate before the
+	// matching IDs are even fetched.
 	if len(serverQuery.IDs) > 0 {
 		return true
 	}
@@ -3451,53 +3307,12 @@ func bdServerQueryForAssignees(query ListQuery) (ListQuery, bool) {
 }
 
 func (s *BdStore) listWispsTier(query ListQuery) ([]Bead, error) {
-	return s.listWithWispLeg(query, TierWisps, "bd list wisps tier")
-}
-
-// listWithWispLeg answers a TierWisps or TierBoth query from two legs: bd
-// list, read in listTier, and the bd query wisp leg (listEphemeral), which
-// returns wisps the bd list leg's defaults leave out, such as a pinned wisp
-// when the read is not closed-inclusive.
-//
-// An IDs query skips the wisp leg when the bd list leg returned a row for
-// every id. The wisp leg answers only those ids, an id lives on one plane, and
-// bd list reads the wisp plane for the ids too and marks its rows ephemeral, so
-// the wisp leg could only repeat rows the merge already holds. It would read
-// every wisp row to do so, since a bd query clause names one id.
-func (s *BdStore) listWithWispLeg(query ListQuery, listTier TierMode, op string) ([]Bead, error) {
 	listQ := query
-	listQ.TierMode = listTier
+	listQ.TierMode = TierWisps
 	ephemeralQ := query
 	ephemeralQ.TierMode = TierWisps
-	if len(distinctNonEmpty(query.IDs)) == 0 {
-		// No ids to decide the wisp leg on: the two legs are independent
-		// reads, so they run at once (listTierPair). listViaBDList does the
-		// two-or-more-assignee fan-out itself.
-		pair := s.listTierPair(listQ, ephemeralQ)
-		return mergeListTierResults(query, op, pair.list, pair.listErr, pair.ephemeral, pair.ephemeralErr)
-	}
-
-	// An IDs query reads the bd list leg first: whether the wisp leg is
-	// needed is known only once that leg has answered.
-	var listResult []Bead
-	var listErr error
-	if listTier != TierWisps && len(listQ.Assignees) >= 2 && nativeListFanOutAssignees(listQ) != nil {
-		// Two or more assignees fan out to one predicated read per assignee
-		// (listViaBDList), which reports no per-id coverage, so the wisp leg
-		// below is read as it always was.
-		listResult, listErr = s.listViaBDList(listQ)
-	} else {
-		var read bdListRead
-		read, listErr = s.readBDList(listQ)
-		if listErr == nil {
-			listResult, listErr = read.matched(listQ)
-			if read.holdsEveryID(query.IDs) {
-				return mergeListTierResults(query, op, listResult, listErr, nil, nil)
-			}
-		}
-	}
-	ephemeralResult, ephemeralErr := s.listEphemeral(ephemeralQ)
-	return mergeListTierResults(query, op, listResult, listErr, ephemeralResult, ephemeralErr)
+	pair := s.listTierPair(listQ, ephemeralQ)
+	return mergeListTierResults(query, "bd list wisps tier", pair.list, pair.listErr, pair.ephemeral, pair.ephemeralErr)
 }
 
 // tierPairResult is what listTierPair read from each tier.
@@ -3779,7 +3594,12 @@ func isBareBdQueryValue(value string) bool {
 }
 
 func (s *BdStore) listBothTiers(query ListQuery) ([]Bead, error) {
-	return s.listWithWispLeg(query, TierBoth, "bd list both tiers")
+	listQ := query
+	listQ.TierMode = TierBoth
+	ephemeralQ := query
+	ephemeralQ.TierMode = TierWisps
+	pair := s.listTierPair(listQ, ephemeralQ)
+	return mergeListTierResults(query, "bd list both tiers", pair.list, pair.listErr, pair.ephemeral, pair.ephemeralErr)
 }
 
 func mergeListTierResults(query ListQuery, op string, primary []Bead, primaryErr error, ephemeral []Bead, ephemeralErr error) ([]Bead, error) {
@@ -3809,8 +3629,6 @@ func mergeListTierResults(query ListQuery, op string, primary []Bead, primaryErr
 	if query.Limit > 0 && len(merged) > query.Limit {
 		merged = merged[:query.Limit]
 	}
-	// The bd query leg has no brief flag, so its rows arrive whole.
-	merged = query.Fields.project(merged)
 
 	switch {
 	case primaryErr != nil:
@@ -3885,20 +3703,12 @@ func (s *BdStore) Children(parentID string, opts ...QueryOpt) ([]Bead, error) {
 }
 
 // Ready returns open ready beads via bd ready, including ephemeral rows for
-// wisp-aware tier modes. A query whose field set omits the text is read
-// through readyBriefOutput.
+// wisp-aware tier modes.
 func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 	q := readyQueryFromArgs(query)
 	includeEphemeral := q.TierMode == TierBoth || q.TierMode == TierWisps
-	var (
-		out []byte
-		err error
-	)
-	if q.Fields.omitsText() {
-		out, err = s.readyBriefOutput(q, includeEphemeral)
-	} else {
-		out, err = s.runBDTransientRead(bdReadyArgs(q, includeEphemeral, 0, false)...)
-	}
+	args := bdReadyArgs(q, includeEphemeral)
+	out, err := s.runBDTransientRead(args...)
 	if err != nil {
 		return nil, fmt.Errorf("bd ready: %w", err)
 	}
@@ -3984,6 +3794,11 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 // blocking" reasoning already used for DepListBatch callers elsewhere
 // (e.g. the Postgres backend's IssueRelations gap, ga-7i7ts), just applied
 // before spending the subprocess call instead of after.
+//
+// The blocker-status lookup itself (blockerStatuses) still costs a real
+// subprocess call, unlike the dependency edges above — but a targeted one:
+// see blockerStatuses for why this must never go through List/bd list
+// (ga-ntr7gn).
 func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	if len(candidates) == 0 {
 		return candidates, nil
@@ -4010,20 +3825,9 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for id := range blockerIDSet {
 		blockerIDs = append(blockerIDs, id)
 	}
-	// Status "closed" is what makes this lookup closed-inclusive: it adds
-	// --all server-side and keeps closed rows through ListQuery.Matches. A
-	// default query drops every closed row on both sides, and a closed
-	// blocker is the ONLY kind this veto can ever fire on, so without it the
-	// statusByID lookup below is empty and the whole check is dead code.
-	blockers, err := s.List(ListQuery{IDs: blockerIDs, TierMode: TierBoth, Status: "closed", Fields: FieldsCore})
+	statusByID, workOutcomeByID, err := s.blockerStatuses(blockerIDs)
 	if err != nil {
 		return nil, fmt.Errorf("checking blocking dependency outcomes: fetching blockers: %w", err)
-	}
-	statusByID := make(map[string]string, len(blockers))
-	workOutcomeByID := make(map[string]string, len(blockers))
-	for _, b := range blockers {
-		statusByID[b.ID] = b.Status
-		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 	}
 	result := make([]Bead, 0, len(candidates))
 	for _, c := range candidates {
@@ -4044,9 +3848,126 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	return result, nil
 }
 
-// bdReadyArgs spells a `bd ready` call for q that returns at most limit rows,
-// with --brief exactly when brief is set. A limit of 0 is bd's unbounded read.
-func bdReadyArgs(q ReadyQuery, includeEphemeral bool, limit int, brief bool) []string {
+// blockerStatuses looks up status and gc.work_outcome for ids via a single
+// batched "bd show" call, the same command Get uses for one ID at a time.
+// This must not go through List: List filters IDs Go-side only (see
+// bdListRequiresClientLimit), so an IDs-filtered List fetches unbounded — here
+// "every closed bead in both tiers of the whole ledger", once per federated
+// leg with a blocking dependency — and that dominated gc ready's wall clock
+// (ga-ntr7gn). bd show resolves exactly the requested IDs instead, in one call.
+//
+// bd show only queries the issues table, so a blocking dependency on a
+// wisp/ephemeral-tier bead is never in its reply. Nor is an omitted ID
+// evidence that the issues table lacks it: bd show skips an ID whose own fetch
+// failed (printing the error to stderr) and still exits 0 when any other ID
+// resolves, and a failure carrying only bd's not-found envelope (a remote bd
+// serve, or a lookup that failed against Dolt; see isBdNotFoundEnvelope) proves
+// nothing either. Every ID bd show did not return is therefore confirmed with
+// the unqualified exact-ID bd query bdShowMissError uses, which covers
+// issues-table omissions. That form is not relied on to reach the wisp tier:
+// an ID it does not return is confirmed again with the explicit
+// "ephemeral=true AND id=…" clause getEphemeralByID uses. Both quote the ID,
+// so they also reach the dotted child IDs molecule steps carry ("ga-abc.1").
+// Only a bead-level miss from both queries (isBdNoIssueMatch,
+// isBdBeadNotFound, or on the wisp leg isBdQueryUnsupported) or an empty
+// result counts as absent, and a blocker absent from both tiers is the
+// no-evidence-of-blocking degrade filterReadyByWorkOutcome documents. A lookup
+// that failed (bd or its database unreachable, a query bd does not support, an
+// undecodable reply, an ID no exact query can carry) proves nothing about the
+// blocker, and serving the dependent on it would fail the
+// gc.work_outcome=blocked veto open, so it fails the whole lookup instead.
+//
+// ids come from dependency rows that agents can write, so they follow "--":
+// one that begins with "-" must reach bd as an argument, not as a flag.
+func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map[string]string, err error) {
+	statusByID = make(map[string]string, len(ids))
+	workOutcomeByID = make(map[string]string, len(ids))
+	found := make(map[string]bool, len(ids))
+
+	args := append([]string{"show", "--json", "--"}, ids...)
+	out, showErr := s.runBDTransientRead(args...)
+	switch {
+	case showErr == nil:
+		issues, parseErr := parseIssuesTolerant(extractJSON(out))
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("bd show (blockers): %w", parseErr)
+		}
+		for _, issue := range issues {
+			b := issue.toBead()
+			statusByID[b.ID] = b.Status
+			workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
+			found[b.ID] = true
+		}
+	case isBdBeadNotFound(showErr):
+		// bd show resolved none of the requested IDs; each is confirmed below.
+		// An infrastructure failure whose text merely says "not found" is not
+		// this case: it takes the default arm.
+	case isBdNotFoundEnvelope(out):
+		// bd show resolved nothing, but the envelope alone does not prove the
+		// issues table lacks these IDs; each is confirmed below.
+	default:
+		return nil, nil, fmt.Errorf("bd show (blockers): %w", showErr)
+	}
+
+	record := func(b Bead) {
+		statusByID[b.ID] = b.Status
+		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
+		found[b.ID] = true
+	}
+	for _, id := range ids {
+		if found[id] {
+			continue
+		}
+		if !isExactIDQueryable(id) {
+			return nil, nil, fmt.Errorf("blocker %q cannot be looked up: no exact bd query can carry its ID", id)
+		}
+		// isExactIDQueryable admits only printable ASCII without '"' or '\',
+		// which strconv.Quote leaves unescaped, so this is exactly id="<id>".
+		quoted := strconv.Quote(id)
+		b, ok, err := s.confirmBlocker(id, "id="+quoted, "bd query", false)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			b, ok, err = s.confirmBlocker(id, "ephemeral=true AND id="+quoted, "bd query (wisp tier)", true)
+			if err != nil {
+				return nil, nil, err
+			}
+			b.Ephemeral = true
+		}
+		if ok {
+			record(b)
+		}
+	}
+	return statusByID, workOutcomeByID, nil
+}
+
+// confirmBlocker runs one exact-ID bd query leg of blockerStatuses for id
+// with the given query clause and reports the row whose ID is id, if any. A
+// bead-level miss (isBdNoIssueMatch, isBdBeadNotFound, and isBdQueryUnsupported
+// when missUnsupported is set) or an empty result is a miss; any other failure,
+// including an undecodable reply, is an error naming the blocker and leg.
+func (s *BdStore) confirmBlocker(id, clause, leg string, missUnsupported bool) (Bead, bool, error) {
+	out, err := s.runBDTransientRead("query", "--json", clause, "--all", "--limit", "1")
+	if err != nil {
+		if isBdNoIssueMatch(err) || isBdBeadNotFound(err) || (missUnsupported && isBdQueryUnsupported(err)) {
+			return Bead{}, false, nil
+		}
+		return Bead{}, false, fmt.Errorf("confirming blocker %q: %s: %w", id, leg, err)
+	}
+	issues, parseErr := parseIssuesTolerant(extractJSON(out))
+	if parseErr != nil {
+		return Bead{}, false, fmt.Errorf("confirming blocker %q: %s: %w", id, leg, parseErr)
+	}
+	for _, issue := range issues {
+		if b := issue.toBead(); b.ID == id {
+			return b, true, nil
+		}
+	}
+	return Bead{}, false, nil
+}
+
+func bdReadyArgs(q ReadyQuery, includeEphemeral bool) []string {
 	args := []string{"ready", "--json"}
 	if includeEphemeral {
 		args = append(args, "--include-ephemeral")
@@ -4054,10 +3975,7 @@ func bdReadyArgs(q ReadyQuery, includeEphemeral bool, limit int, brief bool) []s
 	if q.Assignee != "" {
 		args = append(args, "--assignee", q.Assignee)
 	}
-	args = append(args, "--limit", strconv.Itoa(limit))
-	if brief {
-		args = append(args, bdBriefFlag)
-	}
+	args = append(args, "--limit", "0")
 	return args
 }
 
@@ -4117,70 +4035,17 @@ func (s *BdStore) DepRemove(issueID, dependsOnID string) error {
 	return nil
 }
 
-// bdDepIssue is the JSON shape `bd dep list` returns from its Relations role:
-// a bdIssue — the issue on the far end of the edge — with an added
-// dependency_type field.
+// bdDepIssue is the JSON shape returned by bd dep list --json.
+// It's a bdIssue with an added dependency_type field.
 type bdDepIssue struct {
 	bdIssue
 	DepType string `json:"dependency_type"`
 }
 
 // DepList returns dependencies via bd dep list --json.
-//
-// The "down" direction reads edge records so that an edge whose target is not
-// resident in this store is reported rather than dropped; see depListDown.
-// "up" keeps the issue shape because bd exposes no inbound edge-record role,
-// so a DEPENDENT that this store holds no row for remains invisible on that
-// axis.
 func (s *BdStore) DepList(id, direction string) ([]Dep, error) {
-	if direction == "up" {
-		return s.depListRows(id, true)
-	}
-	return s.depListDown(id)
-}
-
-// depListDown answers the "down" axis from the edge records of the one anchor
-// asked for, read through DepListBatch: bd's one-id call prints the
-// depended-on beads' rows, a join that drops every edge whose target this
-// database holds no row for, and DepListBatch is the read that names a lone
-// anchor twice to get the records instead. Every record that read returns
-// belongs to the anchor, and the anchor is reported as the CALLER spelled it —
-// DepList's long-standing contract, which a short id resolved by bd would
-// otherwise silently restate.
-//
-// A backend that does not implement the edge-record read (DepListBatch reports
-// it with ErrDepListBatchUnsupported) is read in the issues shape instead,
-// which such a backend answers; the cross-store edges that shape drops are
-// edges that backend cannot report either way.
-func (s *BdStore) depListDown(id string) ([]Dep, error) {
-	byAnchor, err := s.DepListBatch([]string{id})
-	if err != nil {
-		if errors.Is(err, ErrDepListBatchUnsupported) {
-			return s.depListRows(id, false)
-		}
-		return nil, fmt.Errorf("listing deps for %q: %w", id, err)
-	}
-	anchors := make([]string, 0, len(byAnchor))
-	for anchor := range byAnchor {
-		anchors = append(anchors, anchor)
-	}
-	sort.Strings(anchors)
-	var result []Dep
-	for _, anchor := range anchors {
-		for _, dep := range byAnchor[anchor] {
-			result = append(result, Dep{IssueID: id, DependsOnID: dep.DependsOnID, Type: dep.Type})
-		}
-	}
-	return result, nil
-}
-
-// depListRows reads one anchor's edges in bd's Relations shape: the issues on
-// the far end of each edge. up selects the issues that depend on id; otherwise
-// the issues id depends on. The shape is a join, so an edge whose far end this
-// store holds no row for is not in it.
-func (s *BdStore) depListRows(id string, up bool) ([]Dep, error) {
 	args := []string{"dep", "list", id, "--json"}
-	if up {
+	if direction == "up" {
 		args = append(args, "--direction=up")
 	}
 	out, err := s.runBDTransientRead(args...)
@@ -4205,10 +4070,11 @@ func (s *BdStore) depListRows(id string, up bool) ([]Dep, error) {
 		if depType == "" {
 			depType = "blocks"
 		}
-		if up {
+		switch direction {
+		case "up":
 			// "up" query on id: returned issues depend on id.
 			result[i] = Dep{IssueID: di.ID, DependsOnID: id, Type: depType}
-		} else {
+		default:
 			// "down" query on id: id depends on returned issues.
 			result[i] = Dep{IssueID: id, DependsOnID: di.ID, Type: depType}
 		}
