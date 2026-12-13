@@ -3342,11 +3342,13 @@ func TestGcBdDisclosesAnsweringStore(t *testing.T) {
 }
 
 // TestGcBdDisclosesTheStoreDBNames pins the disclosure of a read whose argv
-// carries --db. bd opens the store --db names ahead of the one gc resolves,
-// so the line names that store: the rig or the city whose store it is, with a
-// relative value read against the scope root bd runs in, or, quoted, the path
-// bd opens when it names neither. A --db= token that another flag takes as
-// its value names no store. The GC_RIG discard warning names the same store.
+// carries --db or --database. bd opens the store they select ahead of the one
+// gc resolves, so the line names that store: the server database a --database
+// value or a --db database name selects, the rig or the city whose store a
+// --db path is, with a relative value read against the scope root bd runs in,
+// or, quoted, the path bd opens when it names neither. A --db= token that
+// another flag takes as its value names no store. The GC_RIG discard warning
+// names the same store.
 func TestGcBdDisclosesTheStoreDBNames(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -3409,6 +3411,28 @@ func TestGcBdDisclosesTheStoreDBNames(t *testing.T) {
 				return []string{"list", "-qa", "--db=" + filepath.Join(city, "frontend", ".beads")}
 			},
 			want: func(string) string { return "city" },
+		},
+		{
+			name: "a bare name bd reads as a server database",
+			cwd:  ".",
+			args: func(string) []string { return []string{"list", "--db", "other_db"} },
+			want: func(string) string { return `database "other_db"` },
+		},
+		{
+			name: "a bare name that names a path under the scope root",
+			cwd:  filepath.Join("frontend", "src"),
+			args: func(string) []string { return []string{"list", "--db", "src"} },
+			want: func(city string) string {
+				return strconv.Quote(filepath.Join(resolveStoreScopeRoot(city, "frontend"), "src"))
+			},
+		},
+		{
+			name: "the database --database names, beside a --db path",
+			cwd:  ".",
+			args: func(city string) []string {
+				return []string{"list", "--db", filepath.Join(city, "frontend", ".beads"), "--database", "other_db"}
+			},
+			want: func(string) string { return `database "other_db"` },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3477,6 +3501,36 @@ func TestBdArgsFlagValue(t *testing.T) {
 	} {
 		if got := bdArgsFlagValue(tc.args, "--db"); got != tc.want {
 			t.Errorf("bdArgsFlagValue(%q, %q) = %q, want %q", tc.args, "--db", got, tc.want)
+		}
+	}
+}
+
+// TestBdDBValueNamesADatabase pins which --db values the disclosure names as
+// a server database: those bd takes as a database name, a database identifier
+// that names no path under the scope root.
+func TestBdDBValueNamesADatabase(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "present"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		db   string
+		want bool
+	}{
+		{db: ""},
+		{db: "other_db", want: true},
+		{db: "_db", want: true},
+		{db: strings.Repeat("d", 64), want: true},
+		{db: strings.Repeat("d", 65)},
+		{db: "1db"},
+		{db: "other-db"},
+		{db: "other.db"},
+		{db: ".beads"},
+		{db: "present"},
+		{db: filepath.Join(root, "absent")},
+	} {
+		if got := bdDBValueNamesADatabase(root, tc.db); got != tc.want {
+			t.Errorf("bdDBValueNamesADatabase(%q) = %v, want %v", tc.db, got, tc.want)
 		}
 	}
 }

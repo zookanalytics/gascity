@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -1405,15 +1406,24 @@ func scopeLabel(t execStoreTarget) string {
 }
 
 // bdAnsweringStoreLabel renders, as scopeLabel does, the store bd answers
-// bdArgs from when gc runs it for target. bd opens the store a non-empty --db
-// value names ahead of the one gc's environment selects, so an argv carrying
-// one is named from that value: the city or the bound rig whose store it is,
-// or, quoted, the path bd opens when it names neither. bd resolves a relative
-// --db against its working directory, which is target's scope root and not
-// the directory gc was started in, so that path joins the value to the scope
-// root.
+// bdArgs from when gc runs it for target. bd opens the store a non-empty
+// --database or --db value selects ahead of the one gc's environment selects,
+// so an argv carrying one is named from it. A --database value, and a --db
+// value bd takes as a database name (bdDBValueNamesADatabase), select a server
+// database, which the label names. Any other --db value is a path: the label
+// is the city or the bound rig whose store it is, or, quoted, the path bd
+// opens when it names neither. bd resolves a relative --db against its
+// working directory, which is target's scope root and not the directory gc
+// was started in, so that path joins the value to the scope root.
 func bdAnsweringStoreLabel(cfg *config.City, cityPath string, target execStoreTarget, bdArgs []string) string {
 	db := bdArgsFlagValue(bdArgs, "--db")
+	database := bdArgsFlagValue(bdArgs, "--database")
+	if database == "" && bdDBValueNamesADatabase(target.ScopeRoot, db) {
+		database = db
+	}
+	if database != "" {
+		return fmt.Sprintf("database %q", database)
+	}
 	if db == "" {
 		return scopeLabel(target)
 	}
@@ -1435,6 +1445,27 @@ func bdAnsweringStoreLabel(cfg *config.City, cityPath string, target execStoreTa
 	}
 	return fmt.Sprintf("%q", path)
 }
+
+// bdDBValueNamesADatabase reports whether bd takes a --db value as the name of
+// a server database rather than as a path: the value is a database identifier,
+// as bdDatabaseIdentifier and bdDatabaseIdentifierMaxLen define one, and names
+// no path under bd's working directory, the scope root. bd reads that database
+// in proxied-server mode, creating it when the server holds none by that name,
+// and refuses the command in any other mode. bd's init commands, which only
+// the GC_RIG warning can label, take every --db value as a path.
+func bdDBValueNamesADatabase(scopeRoot, db string) bool {
+	if len(db) > bdDatabaseIdentifierMaxLen || !bdDatabaseIdentifier.MatchString(db) {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(scopeRoot, db))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// bdDatabaseIdentifier and bdDatabaseIdentifierMaxLen define the database
+// names bd accepts (ValidateIdentifier in beads' internal/storage/domain/db).
+var bdDatabaseIdentifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+const bdDatabaseIdentifierMaxLen = 64
 
 // bdArgsFlagValue returns the value a bd argv gives the long flag, as pflag
 // parses the argv under the flags the pinned bd builds declare for its verb
