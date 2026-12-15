@@ -232,6 +232,13 @@ type Config struct {
 	// work starts and returns the call that ends it, so an exiting process
 	// can wait for the comparisons still being judged.
 	ComparisonWork func() (done func())
+	// FinishStaging, when set, runs once a start has staged its overlays and
+	// copy files into cfg.WorkDir, before pre_start runs and before the
+	// session is created. It completes a staged file whose final form only
+	// the caller knows, such as a managed hook document bound to its city,
+	// without this package importing the code that knows that form. An error
+	// it returns goes to the start's warnings and does not fail the start.
+	FinishStaging func(cfg runtime.Config) error
 }
 
 // DefaultConfig returns a Config with the original hardcoded values.

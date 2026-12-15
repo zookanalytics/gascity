@@ -138,9 +138,8 @@ func stageCopyFiles(workDir string, copyFiles []CopyEntry) error {
 
 // StageProviderOverlayDir copies a provider-aware overlay directory into a
 // work directory and writes nonfatal preservation warnings to warnings. This is
-// the runtime task-worktree staging path: it stages every overlay file
-// (including reconciler-owned mergeable hook files) because staging is the sole
-// writer for live task sessions — hooks.Install never runs against these dirs.
+// the runtime task-worktree staging path: it stages every overlay file,
+// reconciler-owned mergeable hook files included.
 func StageProviderOverlayDir(srcDir, dstDir string, providers []string, warnings io.Writer, opts ...StageOption) error {
 	return stageProviderOverlayDir(srcDir, dstDir, providers, nil, warnings, opts...)
 }
@@ -220,8 +219,7 @@ func trackedOverlayGitEnv() []string {
 // Not a global invariant: for a persistent (non-task) agent the home dir is
 // also the session workDir, and session-start staging reaches these same paths
 // through the non-skipping StageProviderOverlayDir (tmux.stageStartFiles,
-// StageSessionWorkDir). A hybrid can therefore reappear at session start and is
-// converged by the next tick — permanent drift becomes transient.
+// StageSessionWorkDir), so a hybrid can reappear at session start.
 func StageProviderOverlayDirSkippingMergeable(srcDir, dstDir string, providers []string, warnings io.Writer, opts ...StageOption) error {
 	skip := func(relPath string, isDir bool) bool {
 		return !isDir && overlay.IsMergeablePath(relPath)
@@ -239,8 +237,8 @@ func StageProviderOverlayDirSkippingMergeable(srcDir, dstDir string, providers [
 // first by session-start staging, AFTER the reconcile tick fingerprinted the
 // work dir, so the next tick's CopyFiles probe would find a hook file GC itself
 // generated and read it as config drift. Staging it here keeps one writer on
-// the tick (the installer never touches it) and makes the file exist, with the
-// content session start re-merges idempotently, before every fingerprint.
+// the tick (the installer never touches it) and makes the file exist before
+// every fingerprint.
 func StageProviderOverlayDirSkippingInstalledMergeable(srcDir, dstDir string, providers []string, installed func(relPath string) bool, warnings io.Writer, opts ...StageOption) error {
 	skip := func(relPath string, isDir bool) bool {
 		return !isDir && installed != nil && overlay.IsMergeablePath(relPath) &&
