@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -76,7 +77,6 @@ type fakeStartOps struct {
 	runSetupCommandHook        func(string)
 	hasSessionResult           bool
 	hasSessionErr              error
-	setRemainOnExitErr         error
 	disableMouseAndActivityErr error
 	applyMouseModeErr          error
 	runSetupCommandErr         error
@@ -235,11 +235,6 @@ func (f *fakeStartOps) paneBusy(name string) (bool, error) {
 	return f.paneBusyResult, f.paneBusyErr
 }
 
-func (f *fakeStartOps) setRemainOnExit(name string) error {
-	f.calls = append(f.calls, startCall{method: "setRemainOnExit", name: name})
-	return f.setRemainOnExitErr
-}
-
 func (f *fakeStartOps) disableMouseAndActivity(name string) error {
 	f.calls = append(f.calls, startCall{method: "disableMouseAndActivity", name: name})
 	return f.disableMouseAndActivityErr
@@ -353,7 +348,7 @@ func TestDoStartSession_FireAndForget(t *testing.T) {
 	}
 
 	// No hints → createSession + session-level tmux options.
-	assertCallSequence(t, ops, []string{"createSession", "setRemainOnExit", "disableMouseAndActivity"})
+	assertCallSequence(t, ops, []string{"createSession", "disableMouseAndActivity"})
 
 	// Verify arguments were passed through.
 	c := ops.calls[0]
@@ -383,10 +378,10 @@ func TestDoStartSession_MouseOffDefaultDisables(t *testing.T) {
 	if !containsMethod(methods, "disableMouseAndActivity") {
 		t.Fatalf("disableMouseAndActivity not called; calls = %v", methods)
 	}
-	remainIdx := methodIndex(methods, "setRemainOnExit")
+	createIdx := methodIndex(methods, "createSession")
 	disableIdx := methodIndex(methods, "disableMouseAndActivity")
-	if remainIdx == -1 || disableIdx == -1 || disableIdx != remainIdx+1 {
-		t.Fatalf("disableMouseAndActivity should immediately follow setRemainOnExit; calls = %v", methods)
+	if createIdx == -1 || disableIdx == -1 || disableIdx != createIdx+1 {
+		t.Fatalf("disableMouseAndActivity should immediately follow createSession; calls = %v", methods)
 	}
 }
 
@@ -472,7 +467,6 @@ func TestDoStartSession_FullSequence(t *testing.T) {
 
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -502,13 +496,13 @@ func TestDoStartSession_FullSequence(t *testing.T) {
 	}
 
 	// Verify waitForCommand got the right timeout.
-	wfc := ops.calls[3]
+	wfc := ops.calls[2]
 	if wfc.timeout != 30*time.Second {
 		t.Errorf("waitForCommand timeout = %v, want %v", wfc.timeout, 30*time.Second)
 	}
 
 	// Verify waitForReady got correct RuntimeConfig and timeout.
-	wfr := ops.calls[5]
+	wfr := ops.calls[4]
 	if wfr.timeout != 10*time.Second {
 		t.Errorf("waitForReady timeout = %v, want %v", wfr.timeout, 10*time.Second)
 	}
@@ -549,7 +543,6 @@ func TestDoStartSession_ReturnsContextCanceledAfterBestEffortReadyWait(t *testin
 
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -671,7 +664,7 @@ func TestDoStartSession_CreateRetriesNoServer(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	assertCallSequence(t, ops, []string{"createSession", "createSession", "setRemainOnExit", "disableMouseAndActivity"})
+	assertCallSequence(t, ops, []string{"createSession", "createSession", "disableMouseAndActivity"})
 }
 
 func TestDoStartSession_SessionDiesDuringStartup(t *testing.T) {
@@ -722,7 +715,6 @@ func TestDoStartSession_MissingFinalSessionDoesNotCapturePrefixSibling(t *testin
 	}
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -765,7 +757,6 @@ func TestDoStartSession_ReadyDeadlineWithDeadPaneReportsProviderCrash(t *testing
 	}
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -805,7 +796,6 @@ func TestDoStartSession_FinalDeadPaneReportsProviderCrash(t *testing.T) {
 	}
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -846,7 +836,6 @@ func TestDoStartSession_FinalDeadPaneCaptureErrorFallsBack(t *testing.T) {
 	}
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -887,7 +876,6 @@ func TestDoStartSession_DeadPaneRecordsDurableDiagnostic(t *testing.T) {
 	}
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -942,7 +930,6 @@ func TestDoStartSession_ProcessNamesOnly(t *testing.T) {
 	// No waitForReady.
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -975,7 +962,6 @@ func TestDoStartSession_KimiSkipsStartupDialogAcceptance(t *testing.T) {
 
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"waitForReady",
@@ -987,7 +973,6 @@ func TestDoStartSession_KimiSkipsStartupDialogAcceptance(t *testing.T) {
 func TestDoStartSessionReturnsNudgeDeliveryError(t *testing.T) {
 	wantCalls := []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"hasSession",
 		"isSessionRunning",
@@ -1771,7 +1756,6 @@ func TestDoStartSession_AcceptStartupDialogsOnly(t *testing.T) {
 
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"acceptStartupDialogs",
 		"acceptStartupDialogs",
@@ -1854,7 +1838,6 @@ func TestDoStartSession_ReadyPromptPrefixOnly(t *testing.T) {
 	// No waitForCommand (no ProcessNames), no acceptBypassWarning.
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForReady",
 		"hasSession",
@@ -1862,7 +1845,7 @@ func TestDoStartSession_ReadyPromptPrefixOnly(t *testing.T) {
 	})
 
 	// Verify RuntimeConfig carries the prefix.
-	wfr := ops.calls[3]
+	wfr := ops.calls[2]
 	if wfr.rc.Tmux.ReadyPromptPrefix != "❯ " {
 		t.Errorf("rc.ReadyPromptPrefix = %q, want %q", wfr.rc.Tmux.ReadyPromptPrefix, "❯ ")
 	}
@@ -1885,7 +1868,6 @@ func TestDoStartSession_ReadyDelayOnly(t *testing.T) {
 
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForReady",
 		"hasSession",
@@ -1893,7 +1875,7 @@ func TestDoStartSession_ReadyDelayOnly(t *testing.T) {
 	})
 
 	// Verify RuntimeConfig carries the delay.
-	wfr := ops.calls[3]
+	wfr := ops.calls[2]
 	if wfr.rc.Tmux.ReadyDelayMs != 3000 {
 		t.Errorf("rc.ReadyDelayMs = %d, want %d", wfr.rc.Tmux.ReadyDelayMs, 3000)
 	}
@@ -1929,7 +1911,6 @@ func TestDoStartSession_TreatsDeadlineAfterReadyAsSuccessWhenSessionAlive(t *tes
 
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -1969,7 +1950,6 @@ func TestDoStartSession_TreatsDeadlineAfterPostReadyAsSuccessWhenSessionAlive(t 
 
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -1999,7 +1979,6 @@ func TestDoStartSession_EmitsPermissionWarningOnly(t *testing.T) {
 	// No waitForCommand (no ProcessNames), no waitForReady (no prefix/delay).
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"acceptStartupDialogs",
 		"acceptStartupDialogs",
@@ -2027,7 +2006,6 @@ func TestDoStartSession_ProcessNamesAndReadyPrefix(t *testing.T) {
 	// Both ProcessNames and ReadyPromptPrefix — acceptStartupDialogs always runs.
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -2057,7 +2035,6 @@ func TestDoStartSession_CursorReadinessHintsTriggerRuntimeWait(t *testing.T) {
 
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -2067,7 +2044,7 @@ func TestDoStartSession_CursorReadinessHintsTriggerRuntimeWait(t *testing.T) {
 		"isSessionRunning",
 	})
 
-	wfr := ops.calls[5]
+	wfr := ops.calls[4]
 	if wfr.rc.Tmux.ReadyPromptPrefix != "\u2192 " {
 		t.Errorf("rc.ReadyPromptPrefix = %q, want %q", wfr.rc.Tmux.ReadyPromptPrefix, "\u2192 ")
 	}
@@ -2097,7 +2074,6 @@ func TestDoStartSession_ProcessNamesAndReadyDelayRechecksDialogs(t *testing.T) {
 
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -2108,42 +2084,95 @@ func TestDoStartSession_ProcessNamesAndReadyDelayRechecksDialogs(t *testing.T) {
 	})
 }
 
-func TestDoStartSession_SetRemainOnExit(t *testing.T) {
-	// Even fire-and-forget agents get remain-on-exit.
-	ops := &fakeStartOps{}
+// Start's create sets remain-on-exit in new-session's own tmux command list,
+// the argv list and the staged list a secret takes alike, so tmux keeps the
+// pane of an agent that exits at once. It runs ahead of the program-status
+// capture arm's commands, so an arm command that fails cannot skip it.
+func TestCreateSessionSetsRemainOnExitInNewSessionList(t *testing.T) {
+	rec := &stagedRecorder{fakeExecutor: &fakeExecutor{}}
+	tm := NewTmux()
+	tm.exec = rec
+	ops := newTmuxStartOps(tm, "", 0, runtime.Config{}, true)
 
-	err := doStartSession(context.Background(), ops, "test-sess", runtime.Config{
-		WorkDir: "/w",
-		Command: "sleep 300",
-	}, DefaultConfig().SetupTimeout)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := ops.createSession("gc-roe", "/w", "claude", map[string]string{"GC_RIG": "r"}); err != nil {
+		t.Fatalf("createSession: %v", err)
+	}
+	wantArgv := append([]string{"-u"}, tmuxArgvList([][]string{
+		{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-roe", "-c", "/w", "-e", "GC_RIG=r", "claude"},
+		{"set-option", "-t", "=gc-roe:", "remain-on-exit", "on"},
+	})...)
+	if len(rec.calls) == 0 || !slices.Equal(rec.calls[0], wantArgv) {
+		t.Fatalf("argv create\n got %q\nwant %q", rec.calls, wantArgv)
 	}
 
-	assertCallSequence(t, ops, []string{"createSession", "setRemainOnExit", "disableMouseAndActivity"})
+	if err := ops.createSession("gc-roe-secret", "/w", "claude", map[string]string{testSecretKey: testSecret}); err != nil {
+		t.Fatalf("createSession with a secret: %v", err)
+	}
+	wantLine := `'new-session' '-d' '-P' '-F' '#{pane_id}' '-s' 'gc-roe-secret' '-c' '/w' '-e' '` + testSecretKey + `=` + testSecret + `' 'claude' ; ` +
+		`'set-option' '-t' '=gc-roe-secret:' 'remain-on-exit' 'on'`
+	if len(rec.staged) != 1 || rec.staged[0] != wantLine {
+		t.Fatalf("staged create %q, want exactly %q", rec.staged, wantLine)
+	}
 
-	// Verify session name passed through.
-	c := ops.calls[1]
-	if c.name != "test-sess" {
-		t.Errorf("setRemainOnExit name = %q, want %q", c.name, "test-sess")
+	armedTm, armedRec, _, _ := captureTestTmux(t)
+	armedRec.outs = []string{"%3"}
+	armed := newTmuxStartOps(armedTm, "", 0, runtime.Config{ProgramStatus: runtime.ProgramStatusArm{Capture: true}}, true)
+	if err := armed.createSession("gc-roe-armed", "/w", "codex", map[string]string{"GC_RIG": "r"}); err != nil {
+		t.Fatalf("armed createSession: %v", err)
+	}
+	if len(armedRec.calls) == 0 {
+		t.Fatal("armed createSession ran no tmux command")
+	}
+	create := armedRec.calls[0]
+	i := slices.Index(create, programTapOption)
+	if i < 0 || i+1 >= len(create) {
+		t.Fatalf("armed create did not arm: %q", create)
+	}
+	r := strings.TrimSuffix(create[i+1], ".#{pane_id}")
+	wantArmed := append([]string{"-u"}, tmuxArgvList([][]string{
+		{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-roe-armed", "-c", "/w", "-e", "GC_RIG=r", "codex"},
+		{"set-option", "-t", "=gc-roe-armed:", "remain-on-exit", "on"},
+		{"set-option", "-p", "-F", "-t", "=gc-roe-armed:", programTapOption, r + ".#{pane_id}"},
+		{"pipe-pane", "-O", "-t", "=gc-roe-armed:", wantTapCommand(r, "")},
+	})...)
+	if !slices.Equal(create, wantArmed) {
+		t.Fatalf("armed create\n got %q\nwant %q", create, wantArmed)
 	}
 }
 
-func TestDoStartSession_SetRemainOnExitErrorIgnored(t *testing.T) {
-	// setRemainOnExit error is best-effort — startup still succeeds.
-	ops := &fakeStartOps{
-		setRemainOnExitErr: errors.New("tmux option not supported"),
+// remain-on-exit failing after new-session printed its pane id leaves the
+// session created: the create goes on as for any session and logs the
+// failure. A list that failed before printing a pane id created nothing, and
+// its error comes back unchanged, so a held name still reads ErrSessionExists.
+func TestCreateSessionRemainOnExitFailureStillCreates(t *testing.T) {
+	rec := &stagedRecorder{fakeExecutor: &fakeExecutor{}}
+	tm := NewTmux()
+	tm.exec = rec
+	warnings := captureWarnings(t)
+	ops := newTmuxStartOps(tm, "", 0, runtime.Config{}, true)
+
+	rec.errs = []error{&tmuxOutputError{Stdout: "%9", Err: errors.New("tmux new-session: invalid option: remain-on-exit")}}
+	if err := ops.createSession("gc-roe-fail", "/w", "claude", map[string]string{"GC_RIG": "r"}); err != nil {
+		t.Fatalf("createSession with a failed remain-on-exit = %v, want nil (the session exists)", err)
+	}
+	marked := false
+	for _, c := range rec.calls[1:] {
+		marked = marked || strings.Contains(strings.Join(c, " "), "set-option -p -F -t %9 "+agentPaneOption)
+	}
+	if !marked {
+		t.Fatalf("agent pane %%9 not marked after a partial create; calls %q", rec.calls)
+	}
+	if !strings.Contains(warnings.String(), "gc-roe-fail") || !strings.Contains(warnings.String(), "invalid option") {
+		t.Fatalf("remain-on-exit failure not logged: %q", warnings.String())
 	}
 
-	err := doStartSession(context.Background(), ops, "test", runtime.Config{
-		WorkDir: "/w",
-		Command: "sleep 300",
-	}, DefaultConfig().SetupTimeout)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	rec.calls, rec.errs, rec.idx = nil, []error{ErrSessionExists}, 0
+	if err := ops.createSession("gc-roe-dup", "/w", "claude", map[string]string{"GC_RIG": "r"}); !errors.Is(err, ErrSessionExists) {
+		t.Fatalf("createSession of a held name = %v, want ErrSessionExists", err)
 	}
-
-	assertCallSequence(t, ops, []string{"createSession", "setRemainOnExit", "disableMouseAndActivity"})
+	if len(rec.calls) != 1 {
+		t.Fatalf("calls after a failed create: %q", rec.calls)
+	}
 }
 
 func TestStartupReadyProbeTimeoutUsesReadyDelayBudget(t *testing.T) {
@@ -2167,8 +2196,7 @@ func TestStartupReadyProbeTimeoutFallsBackForPromptOnly(t *testing.T) {
 
 func TestDoStartSession_OneShotLifecycleSkipsPostStartNudgeChecks(t *testing.T) {
 	ops := &fakeStartOps{
-		hasSessionResult:   false,
-		setRemainOnExitErr: ErrNoServer,
+		hasSessionResult: false,
 	}
 
 	err := doStartSession(context.Background(), ops, "test", runtime.Config{
@@ -2181,7 +2209,7 @@ func TestDoStartSession_OneShotLifecycleSkipsPostStartNudgeChecks(t *testing.T) 
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	assertCallSequence(t, ops, []string{"createSession", "setRemainOnExit", "disableMouseAndActivity"})
+	assertCallSequence(t, ops, []string{"createSession", "disableMouseAndActivity"})
 }
 
 // ---------------------------------------------------------------------------
@@ -2214,7 +2242,6 @@ func TestDoStartSession_SessionSetupRunsAfterAlive(t *testing.T) {
 	// Setup commands run between hasSession and sendKeys (no nudge here).
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -2259,10 +2286,8 @@ func TestDoStartSession_SessionSetupScriptRunsAfterCommands(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Order: create, remain, wait, dialogs, hasSession, setup cmd, setup script, nudge.
 	assertCallSequence(t, ops, []string{
 		"createSession",
-		"setRemainOnExit",
 		"disableMouseAndActivity",
 		"waitForCommand",
 		"acceptStartupDialogs",
@@ -2416,7 +2441,7 @@ func TestDoStartSession_PreStartRunsBeforeCreate(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	assertCallSequence(t, ops, []string{"runSetupCommand", "createSession", "setRemainOnExit", "disableMouseAndActivity", "hasSession", "isSessionRunning"})
+	assertCallSequence(t, ops, []string{"runSetupCommand", "createSession", "disableMouseAndActivity", "hasSession", "isSessionRunning"})
 
 	pre := ops.calls[0]
 	if pre.command != "setup-worktree" {
@@ -2782,8 +2807,8 @@ func TestDoStartSession_SetupEnvPassthrough(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // A managed relaunch respawns the agent in the existing box and re-runs the
-// post-launch orchestration — WITHOUT createSession/setRemainOnExit/
-// disableMouseAndActivity (those are box/provision-half, already applied).
+// post-launch orchestration — WITHOUT createSession/disableMouseAndActivity
+// (those are box/provision-half, already applied).
 func TestDoRelaunchSession_RespawnsThenOrchestrates(t *testing.T) {
 	ops := &fakeStartOps{hasSessionResult: true}
 
