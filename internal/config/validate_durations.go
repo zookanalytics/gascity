@@ -121,6 +121,12 @@ func validateDeploymentDurations(cfg *City, source string) []string {
 		}
 	}
 
+	// Beads resilience (circuit breaker) durations.
+	d.check("[beads.resilience]", "open_base", cfg.Beads.Resilience.OpenBase)
+	d.check("[beads.resilience]", "open_max", cfg.Beads.Resilience.OpenMax)
+	d.check("[beads.resilience]", "half_open_interval", cfg.Beads.Resilience.HalfOpenInterval)
+	d.check("[beads.resilience]", "max_admission_wait", cfg.Beads.Resilience.MaxAdmissionWait)
+
 	// Chat sessions config durations.
 	d.check("[chat_sessions]", "idle_timeout", cfg.ChatSessions.IdleTimeout)
 	d.check("[chat_sessions]", "grace_period", cfg.ChatSessions.GracePeriod)
@@ -128,6 +134,11 @@ func validateDeploymentDurations(cfg *City, source string) []string {
 	// Maintenance (dolt) config durations.
 	d.check("[maintenance.dolt]", "interval", cfg.Maintenance.Dolt.Interval)
 	d.check("[maintenance.dolt]", "gc_timeout", cfg.Maintenance.Dolt.GCTimeout)
+
+	// Stalled-bead alarm thresholds.
+	if _, _, err := cfg.StalledBeads.Overrides(); err != nil {
+		d.warnings = append(d.warnings, fmt.Sprintf("%s: %v", source, err))
+	}
 
 	// Session sleep config durations.
 	d.checkSleep("[session_sleep]", "interactive_resume", cfg.SessionSleep.InteractiveResume)

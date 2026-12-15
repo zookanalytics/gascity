@@ -150,7 +150,7 @@ func TestBdStoreBatchedDispatchReadsMatchPerCallReads(t *testing.T) {
 // bead on one transport that the other withholds.
 //
 // The corpus covers what the two reads compute differently. BdStore takes its
-// candidates from `bd ready --brief` and vetoes one whose closed blocker
+// candidates from `bd ready` and vetoes one whose closed blocker
 // recorded gc.work_outcome=blocked, reading the blockers by id with a
 // closed-inclusive `bd list` that includes infra, gate and template rows. A
 // `bd query` of closed wisps runs only when that list misses a blocker. The
