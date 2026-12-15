@@ -8275,7 +8275,6 @@ func materializeProviderOverlaysBeforeFingerprint(
 	// prepareTemplateResolution), so it must be the sole writer of those files
 	// ON THE RECONCILE TICK. Staging them too leaves two writers with
 	// disagreeing hook-entry matchers and a permanent codex-hooks-drift hybrid.
-	// The runtime task-worktree staging path keeps staging them.
 	//
 	// Only the files hooks.Install actually writes are skipped. A mergeable file
 	// no installer owns — a codex agent's .codex/hooks.json when install_agent_hooks
@@ -8290,12 +8289,9 @@ func materializeProviderOverlaysBeforeFingerprint(
 	// session-start staging writes these same files through the NON-skipping
 	// path — internal/runtime/tmux.stageStartFiles and
 	// runtime.StageSessionWorkDir (subprocess/acp) both call
-	// StageProviderOverlayDir with a nil skip. So a session start can merge a
-	// hybrid document back into a file this pass wrote. A tmux start rebinds
-	// the Codex hooks file before the session launches
-	// (normalizeStartStagedCodexHooks); after any other start the hybrid stays
-	// until the session's template is next resolved, which stages and
-	// normalizes it here again.
+	// StageProviderOverlayDir with a nil skip. So a hybrid document can
+	// reappear at session start. For a tmux start's Codex hooks file, see
+	// normalizeStartStagedCodexHooks.
 	//
 	// Versioned hook files are also excluded, via hooks.PreserveManagedFile.
 	// Staging has no version check and writes no backup, so without this it
