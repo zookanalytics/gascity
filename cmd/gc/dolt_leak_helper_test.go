@@ -997,13 +997,70 @@ func TestDoltLeakGuardedTestingMLeakRootsIncludeCheckoutRoot(t *testing.T) {
 	}
 }
 
+// Every layout below sits under ancestor, which holds a go.mod the way the root
+// of a shared temp dir can. An unexpected layout returns empty and never
+// resolves to that ancestor.
 func TestCheckoutRootForTestSourceRejectsUnexpectedLayout(t *testing.T) {
-	sourceRoot := filepath.Join(t.TempDir(), "cmd", "gc")
-	if err := os.MkdirAll(sourceRoot, 0o755); err != nil {
+	ancestor := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ancestor, "go.mod"), []byte("module example.com/stray\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := checkoutRootForTestSource(sourceRoot); got != "" {
-		t.Fatalf("checkoutRootForTestSource() = %q, want empty without go.mod", got)
+	writeCheckoutGoMod := func(t *testing.T, checkout string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module example.com/gascity\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// source is the source root's path below the case's own checkout.
+		source []string
+		setup  func(t *testing.T, checkout string)
+	}{
+		{
+			name:   "no go.mod at the checkout root",
+			source: []string{"cmd", "gc"},
+		},
+		{
+			name:   "go.mod at the checkout root is a directory",
+			source: []string{"cmd", "gc"},
+			setup: func(t *testing.T, checkout string) {
+				t.Helper()
+				if err := os.Mkdir(filepath.Join(checkout, "go.mod"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:   "package directory is not gc",
+			source: []string{"cmd", "other"},
+			setup:  writeCheckoutGoMod,
+		},
+		{
+			name:   "parent directory is not cmd",
+			source: []string{"internal", "gc"},
+			setup:  writeCheckoutGoMod,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkout, err := os.MkdirTemp(ancestor, "checkout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sourceRoot := filepath.Join(append([]string{checkout}, tc.source...)...)
+			if err := os.MkdirAll(sourceRoot, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.setup != nil {
+				tc.setup(t, checkout)
+			}
+			if got := checkoutRootForTestSource(sourceRoot); got != "" {
+				t.Fatalf("checkoutRootForTestSource(%q) = %q, want empty", sourceRoot, got)
+			}
+		})
+	}
+	if got := checkoutRootForTestSource(""); got != "" {
+		t.Fatalf(`checkoutRootForTestSource("") = %q, want empty`, got)
 	}
 }
 
