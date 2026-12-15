@@ -3167,6 +3167,7 @@ prefix = "ct"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
+	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -3194,7 +3195,7 @@ prefix = "ct"
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, envCh)
+	got := orderDispatchTestEnv(t, ad, envCh)
 	wantPackState := filepath.Join(cityDir, ".gc", "runtime", "packs", "maintenance")
 	if got["GC_PACK_STATE_DIR"] != wantPackState {
 		t.Fatalf("GC_PACK_STATE_DIR = %q, want order pack state %q; env=%v", got["GC_PACK_STATE_DIR"], wantPackState, got)
@@ -3242,6 +3243,7 @@ provider = "bd"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
+	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	writeFile(t, filepath.Join(packStateDir, "dolt-state.json"), fmt.Sprintf(
 		`{"running":true,"pid":%d,"port":%d,"data_dir":%q}`,
 		os.Getpid(),
@@ -3263,7 +3265,7 @@ provider = "bd"
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, envCh)
+	got := orderDispatchTestEnv(t, ad, envCh)
 	if got["GC_CITY_RUNTIME_DIR"] != customRuntimeDir {
 		t.Fatalf("GC_CITY_RUNTIME_DIR = %q, want %q; env=%v", got["GC_CITY_RUNTIME_DIR"], customRuntimeDir, got)
 	}
@@ -3314,6 +3316,7 @@ provider = "bd"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
+	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	writeFile(t, filepath.Join(packStateDir, "dolt-state.json"), fmt.Sprintf(
 		`{"running":true,"pid":%d,"port":%d,"data_dir":%q}`,
 		os.Getpid(),
@@ -3335,7 +3338,7 @@ provider = "bd"
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, envCh)
+	got := orderDispatchTestEnv(t, ad, envCh)
 	if got["GC_CITY_RUNTIME_DIR"] != unsafeRuntimeDir {
 		t.Fatalf("GC_CITY_RUNTIME_DIR = %q, want %q; env=%v", got["GC_CITY_RUNTIME_DIR"], unsafeRuntimeDir, got)
 	}
@@ -3472,7 +3475,7 @@ func TestOrderDispatchExecMarksExternalDoltTargetForManagedLocalOnlyOrders(t *te
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, envCh)
+	got := orderDispatchTestEnv(t, ad, envCh)
 	externalRoot := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt", "external-target")
 	checks := map[string]string{
 		"GC_DOLT_MANAGED_LOCAL": "0",
@@ -3516,6 +3519,7 @@ func TestOrderDispatchExecPropagatesManagedDoltLayout(t *testing.T) {
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
+	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -3546,7 +3550,7 @@ func TestOrderDispatchExecPropagatesManagedDoltLayout(t *testing.T) {
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, envCh)
+	got := orderDispatchTestEnv(t, ad, envCh)
 	checks := map[string]string{
 		"GC_DOLT_MANAGED_LOCAL": "1",
 		"GC_DOLT_PORT":          port,
@@ -3586,6 +3590,7 @@ func TestOrderDispatchExecPropagatesLegacyManagedDoltDataDir(t *testing.T) {
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
+	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -3612,7 +3617,7 @@ func TestOrderDispatchExecPropagatesLegacyManagedDoltDataDir(t *testing.T) {
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, envCh)
+	got := orderDispatchTestEnv(t, ad, envCh)
 	checks := map[string]string{
 		"GC_DOLT_MANAGED_LOCAL": "1",
 		"GC_DOLT_PORT":          port,
@@ -3676,7 +3681,7 @@ func TestOrderDispatchExecIgnoresPublishedRunningDataDirWithUnreachablePort(t *t
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, envCh)
+	got := orderDispatchTestEnv(t, ad, envCh)
 	if got["GC_DOLT_DATA_DIR"] != defaultDataDir {
 		t.Fatalf("GC_DOLT_DATA_DIR = %q, want default %q; env=%v", got["GC_DOLT_DATA_DIR"], defaultDataDir, got)
 	}
@@ -7986,8 +7991,17 @@ func slicesContain(values []string, want string) bool {
 	return false
 }
 
-func orderDispatchTestEnv(t *testing.T, envCh <-chan []string) map[string]string {
+// orderDispatchTestEnv waits for the dispatch ad launched to finish and returns
+// the env its exec order ran with. drain returns when the dispatch goroutine
+// does, so the wait ends with the dispatch however long building the exec env
+// takes, and hangBudget only bounds a wedged dispatch.
+func orderDispatchTestEnv(t *testing.T, ad orderDispatcher, envCh <-chan []string) map[string]string {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), hangBudget)
+	defer cancel()
+	if !ad.drain(ctx) {
+		t.Fatalf("order dispatch did not finish within the hang budget (%s)", hangBudget)
+	}
 	select {
 	case entries := <-envCh:
 		env := map[string]string{}
@@ -7998,10 +8012,39 @@ func orderDispatchTestEnv(t *testing.T, envCh <-chan []string) map[string]string
 			}
 		}
 		return env
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for order exec env")
+	default:
+		t.Fatal("order dispatch finished without running the order's exec")
 	}
 	return nil
+}
+
+// fakeLsofForListener puts an lsof on PATH that answers the managed Dolt
+// ownership probes the way lsof answers them for this test process listening on
+// port. Both forms of the port lookup name this process, the cwd lookups name
+// its working directory, and the deleted-inode lookups find nothing. Any other
+// query finds nothing, as lsof does. The real lsof walks every process on the
+// host, which on a loaded macOS host outlasts lsofOutput's deadline, and a cut
+// port lookup leaves the stand-in Dolt owning no port.
+func fakeLsofForListener(t *testing.T, port int) {
+	t.Helper()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	quotedCWD := "'" + strings.ReplaceAll(cwd, "'", `'\''`) + "'"
+	script := fmt.Sprintf(`#!/bin/sh
+case " $* " in
+*" -iTCP:%[2]d "*" -t "*) echo %[1]d ;;
+*" -iTCP:%[2]d "*) printf 'COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\ngc.test %[1]d gc    3u  IPv4 0x0      0t0  TCP 127.0.0.1:%[2]d (LISTEN)\n' ;;
+*" -p %[1]d -d cwd -Fn "*) printf 'p%[1]d\nfcwd\nn%%s\n' %[3]s ;;
+*" -p %[1]d +L1 -Fnk "*) ;;
+*" -p %[1]d "*) printf 'COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\ngc.test %[1]d gc  cwd    DIR   1,13       64    2 %%s\n' %[3]s ;;
+*) exit 1 ;;
+esac
+`, os.Getpid(), port, quotedCWD)
+	dir := t.TempDir()
+	writeExecutable(t, filepath.Join(dir, "lsof"), script)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 // --- rig-scoped dispatch tests ---

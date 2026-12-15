@@ -3127,6 +3127,7 @@ prefix = "ct"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
+	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -3275,6 +3276,7 @@ prefix = "ct"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
+	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
