@@ -189,7 +189,9 @@ jobs:
       - runner-policy
       - gate
     if: needs.gate.outputs.run_shard == 'true'
-    runs-on: ${{ github.repository_owner_id == '255961667' && (needs.gate.outputs.mode == 'remote' && 'blacksmith-2vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404') || 'ubuntu-latest' }}
+    # A fork runs the hermetic toolchain and its tests on this runner, so the
+    # runner is on the workers' release, as bazel.yml's header says.
+    runs-on: ${{ github.repository_owner_id == '255961667' && (needs.gate.outputs.mode == 'remote' && 'blacksmith-2vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404') || 'ubuntu-24.04' }}
     timeout-minutes: 45
     permissions:
       contents: read
