@@ -500,7 +500,11 @@ jobs:
     # critical lanes (ga-vnycm2.12). A fork repository's own CI (mode local)
     # has no Blacksmith: ubuntu-latest.
     runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    timeout-minutes: 90
+    # Mode local runs the integration lane one test at a time (the bazel test
+    # step below), which takes up to about 70 minutes on the fork's
+    # GitHub-hosted runner. 120 leaves room for a slower runner and for one
+    # shard to run to its own --test_timeout.
+    timeout-minutes: ${{ needs.rbe.outputs.mode == 'local' && matrix.lane == 'integration' && 120 || 90 }}
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
@@ -735,6 +739,16 @@ jobs:
         run: |
           set -o pipefail
           read -r -a args <<<"$CMD"
+          # In mode local the tests run on this job's own runner, which has 4
+          # vCPUs for the integration lane, and Bazel's default runs one test
+          # per CPU. An integration test can run a whole city, with its own
+          # supervisor and Dolt server, and four tests at once there miss the
+          # wall-clock bounds that gc and the tests set. So in mode local the
+          # integration lane runs its tests one at a time. Other lanes and
+          # other modes keep Bazel's default.
+          if [ "$MODE" = local ] && [ "$LANE" = integration ]; then
+            args+=(--local_test_jobs=1)
+          fi
           rc=0
           start=$(date +%s)
           bazel "${args[@]}" \

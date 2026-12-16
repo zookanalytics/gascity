@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -156,6 +157,114 @@ func TestBlacksmithRunsOnProblem(t *testing.T) {
 		if !tc.ok && err == nil {
 			t.Errorf("blacksmithRunsOnProblem(%q) = nil, want a problem", tc.value)
 		}
+	}
+}
+
+// TestForkIntegrationLaneRunsOneTestAtATime pins how bazel.yml's lane job
+// runs the integration lane in mode local. Its bazel test step passes
+// --local_test_jobs=1 there and to no other lane or mode, and the job's
+// timeout-minutes is longer there than for the integration lane in any other
+// mode. The job's comments say why. The step runs with a stub bazel for each lane a dispatch
+// starts in each mode.
+func TestForkIntegrationLaneRunsOneTestAtATime(t *testing.T) {
+	wf := readMultiLaneWorkflow(t)
+	var step *multiLaneStep
+	for i, s := range wf.Jobs["lane"].Steps {
+		if s.ID == "test" {
+			step = &wf.Jobs["lane"].Steps[i]
+		}
+	}
+	if step == nil {
+		t.Fatal("bazel.yml's lane job has no test step")
+	}
+	var limits struct {
+		Jobs map[string]struct {
+			TimeoutMinutes string `yaml:"timeout-minutes"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, repoRoot(t), bazelMultiLaneWorkflow)), &limits); err != nil {
+		t.Fatal(err)
+	}
+	lanes := multiLaneRBEStep(t, wf, "lanes")
+	integrationLimit, elsewhereLimit := 0, 0
+	for _, mode := range multiLaneModes {
+		raw, _, out, err := multiLaneLanesFull(t, lanes.Run, "workflow_dispatch", mode, "false", "")
+		if err != nil {
+			t.Fatalf("mode %s: Lanes step: %v\n%s", mode, err, out)
+		}
+		var entries []map[string]any
+		if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+			t.Fatalf("mode %s: lanes %q: %v", mode, raw, err)
+		}
+		sawIntegration := false
+		for _, entry := range entries {
+			lane, _ := entry["lane"].(string)
+			local := mode == "local" && lane == "integration"
+			sawIntegration = sawIntegration || lane == "integration"
+			ctx := map[string]any{
+				"matrix.lane":            lane,
+				"matrix.cmd":             entry["cmd"],
+				"matrix.evidence-only":   entry["evidence-only"],
+				"needs.rbe.outputs.mode": mode,
+			}
+			minutes, err := strconv.Atoi(interpolateGHTyped(t, limits.Jobs["lane"].TimeoutMinutes, ctx))
+			if err != nil {
+				t.Fatalf("mode %s, lane %s: lane job timeout-minutes %q: %v", mode, lane, limits.Jobs["lane"].TimeoutMinutes, err)
+			}
+			if local {
+				integrationLimit = minutes
+			} else if lane == "integration" {
+				elsewhereLimit = max(elsewhereLimit, minutes)
+			}
+
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			argv := filepath.Join(dir, "argv")
+			stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$BAZEL_STUB_ARGV\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "bazel"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env := map[string]string{
+				"PATH":                bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"BAZEL_STUB_ARGV":     argv,
+				"RUNNER_TEMP":         dir,
+				"GITHUB_STEP_SUMMARY": filepath.Join(dir, "summary"),
+			}
+			for k, v := range step.Env {
+				env[k] = interpolateGHTyped(t, v, ctx)
+			}
+			if out, err := runWorkflowStepScript(t, dir, step.Run, env); err != nil {
+				t.Fatalf("mode %s, lane %s: the test step: %v\n%s", mode, lane, err, out)
+			}
+			body, err := os.ReadFile(argv)
+			if err != nil {
+				t.Fatalf("mode %s, lane %s: the test step did not run bazel: %v", mode, lane, err)
+			}
+			var jobs []string
+			for _, arg := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+				if strings.HasPrefix(arg, "--local_test_jobs") {
+					jobs = append(jobs, arg)
+				}
+			}
+			var want []string
+			if local {
+				want = []string{"--local_test_jobs=1"}
+			}
+			if !slices.Equal(jobs, want) {
+				t.Errorf("mode %s, lane %s: the test step passes %q to bazel, want %q", mode, lane, jobs, want)
+			}
+		}
+		if mode == "local" && !sawIntegration {
+			t.Errorf("mode local: a dispatch starts no integration lane (lanes %s), so this test checks nothing there", raw)
+		}
+	}
+	if elsewhereLimit == 0 {
+		t.Error("no mode but local starts the integration lane, so this test compares its limit with nothing")
+	} else if integrationLimit <= elsewhereLimit {
+		t.Errorf("lane job timeout-minutes: %d for the integration lane in mode local, up to %d for it in the other modes; one test at a time takes the lane longer, so mode local needs the longer limit", integrationLimit, elsewhereLimit)
 	}
 }
 
