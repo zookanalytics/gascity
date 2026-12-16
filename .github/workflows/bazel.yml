@@ -500,7 +500,13 @@ jobs:
     # critical lanes (ga-vnycm2.12). A fork repository's own CI (mode local)
     # has no Blacksmith: ubuntu-latest.
     runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    timeout-minutes: 90
+    # In mode local the runner executes every action and test itself, with no
+    # remote cache. On a fork's runner, GitHub's standard runner for a public
+    # repository with 4 vCPU, the unit lane takes 100 to 145 minutes, the
+    # longer the more its largest actions overlap (the swap step below). A
+    # lane still running at 240 is hung, and GitHub cancels it. The other
+    # modes keep 90.
+    timeout-minutes: ${{ needs.rbe.outputs.mode == 'local' && 240 || 90 }}
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
@@ -618,6 +624,31 @@ jobs:
             sudo ln -s "$(go env GOROOT)" /usr/local/go
           elif [ ! -x /usr/local/go/bin/go ]; then
             echo "::warning::/usr/local/go exists without bin/go; tests that exec go may fail"
+          fi
+
+      # A lane that executes here holds Bazel's server and every action Bazel
+      # runs at once, and Bazel starts as many actions as the runner has CPUs
+      # without knowing how much memory a Go action takes. The unit lane's
+      # largest actions are the compile and the nogo check of
+      # //cmd/gc:gc_test and of its productmetrics_testhook variant, 11 to
+      # 14 GB each. Two of them at once took the lane to 30 GB on a standard
+      # GitHub-hosted runner, which has 16 GB of RAM and a 3 GB swap file. Short
+      # of memory, the runner stalls until GitHub loses it, and the lane
+      # reports nothing. A 24 GB swap file lets such a pair page to the end
+      # instead. A runner that cannot add it removes the file and runs the
+      # lane without it.
+      - name: Swap for locally executed actions
+        if: needs.rbe.outputs.mode == 'cache' || needs.rbe.outputs.mode == 'local' || steps.bazel-fallback.outcome == 'success'
+        run: |
+          swap="$RUNNER_TEMP/bazel-lane.swap"
+          if sudo fallocate -l 24G "$swap" && sudo chmod 600 "$swap" && sudo mkswap "$swap" >/dev/null && sudo swapon "$swap"; then
+            echo "swap: 24 GB at $swap"
+            free -m
+          else
+            # A fallocate that runs out of room keeps the blocks it got, and
+            # they would take the disk the lane needs.
+            rm -f "$swap"
+            echo "::warning title=no swap for this lane::no 24 GB swap file at $swap; the lane's largest actions may run this runner out of memory"
           fi
 
       # Integration tests drive tmux, lsof and ssh from the host, as
