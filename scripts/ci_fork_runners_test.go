@@ -248,14 +248,10 @@ func resolveRunsOn(value string, ctx map[string]string) (string, error) {
 }
 
 // TestForkReviewFormulaTestsRunOneAtATime pins how review-formulas.yml's
-// bazel job runs its tests in mode local, a fork repository's own CI, where
-// the job runs on a GitHub-hosted runner with 4 vCPUs. Each test runs a
-// whole city, and four at once miss gc's own bounds on gc init and on gc
-// sling's graph apply. The bazel test step must pass --local_test_jobs=1 in
-// mode local, and leave modes cache and remote, which run on a 16-vCPU
-// runner or on the farm, at Bazel's default. Run back to back, the tests
-// need more time than they do in parallel, so mode local's job limit must be
-// above the other modes'.
+// review-formulas-shard job runs its tests in each mode. The job's bazel test
+// step passes --local_test_jobs=1 in mode local and leaves modes cache and
+// remote at Bazel's default, and the job's timeout-minutes is longest in mode
+// local. The job's comments say why.
 func TestForkReviewFormulaTestsRunOneAtATime(t *testing.T) {
 	const job = "review-formulas-shard"
 	wf := readCriticalPathWorkflow(t, "review-formulas.yml")
