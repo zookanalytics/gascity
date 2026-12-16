@@ -9,12 +9,6 @@ import (
 	"testing"
 )
 
-// A lane that executes on its runner (modes cache and local, and a fork lane
-// that fell back to the read-only cache) runs Bazel's actions there, so the
-// runner must hold the lane's largest actions and the lane must fit the job's
-// time limit. These tests pin bazel.yml's swap step for such a lane and the
-// lane job's time limit in mode local.
-
 const (
 	bazelLaneSwapStep = "Swap for locally executed actions"
 	// bazelLocalLaneIf is the condition of the lane steps a lane needs
@@ -44,10 +38,10 @@ var bazelLaneSwapStubs = map[string]string{
 	"free":   "#!/bin/sh\necho \"free $*\" >>\"$STUB_LOG\"\ncat <<'EOF'\n" + bazelLaneFreeAfterSwap + "EOF\n",
 }
 
-// TestBazelLaneSwapForLocalExecution: the lane job adds a 24 GB swap file
-// before its bazel command exactly when the lane executes on its runner, and
-// a runner that cannot add it removes the file and runs the lane without it,
-// with a warning that says so. No other step adds swap.
+// TestBazelLaneSwapForLocalExecution pins bazelLaneSwapStep, the one step in
+// bazel.yml that may add swap: its condition, its place in the lane job, and
+// its script, which each case runs with bazelLaneSwapStubs. The step's comment
+// in bazel.yml says why a lane needs it.
 func TestBazelLaneSwapForLocalExecution(t *testing.T) {
 	wf := readMultiLaneWorkflow(t)
 	var step *multiLaneStep
@@ -166,10 +160,9 @@ func TestBazelLaneSwapForLocalExecution(t *testing.T) {
 	}
 }
 
-// TestBazelLaneTimeLimitFitsLocalExecution: in mode local the runner executes
-// the whole unit lane itself, 100 to 145 minutes on GitHub's standard runner,
-// so the lane job's time limit is 240 minutes there and 90 in every other
-// mode.
+// TestBazelLaneTimeLimitFitsLocalExecution evaluates the lane job's
+// timeout-minutes in bazel.yml for each needs.rbe.outputs.mode. The comment
+// on timeout-minutes there says why mode local needs a longer limit.
 func TestBazelLaneTimeLimitFitsLocalExecution(t *testing.T) {
 	lane := readMultiLaneWorkflow(t).Jobs["lane"]
 	for _, c := range []struct {
