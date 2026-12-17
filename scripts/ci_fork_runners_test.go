@@ -355,3 +355,77 @@ func resolveRunsOn(value string, ctx map[string]string) (string, error) {
 	})
 	return resolved, firstErr
 }
+
+// TestForkReviewFormulaTestsRunOneAtATime pins how review-formulas.yml's
+// review-formulas-shard job runs its tests in each mode. The job's bazel test
+// step passes --local_test_jobs=1 in mode local and leaves modes cache and
+// remote at Bazel's default, and the job's timeout-minutes is longest in mode
+// local. The job's comments say why.
+func TestForkReviewFormulaTestsRunOneAtATime(t *testing.T) {
+	const job = "review-formulas-shard"
+	wf := readCriticalPathWorkflow(t, "review-formulas.yml")
+	var step *ciCriticalPathStep
+	for i, s := range wf.Jobs[job].Steps {
+		if strings.Contains(s.Run, "bazel test --config=ci --config=integration-review-formulas") {
+			step = &wf.Jobs[job].Steps[i]
+		}
+	}
+	if step == nil {
+		t.Fatalf("review-formulas.yml's %s job has no bazel test step", job)
+	}
+	var limits struct {
+		Jobs map[string]struct {
+			TimeoutMinutes string `yaml:"timeout-minutes"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, repoRoot(t), ".github/workflows/review-formulas.yml")), &limits); err != nil {
+		t.Fatal(err)
+	}
+	limit := map[string]int{}
+	for _, mode := range []string{"local", "cache", "remote"} {
+		ctx := map[string]string{"needs.gate.outputs.mode": mode}
+		minutes, err := strconv.Atoi(interpolateGH(t, limits.Jobs[job].TimeoutMinutes, ctx))
+		if err != nil {
+			t.Fatalf("mode %s: %s job timeout-minutes %q: %v", mode, job, limits.Jobs[job].TimeoutMinutes, err)
+		}
+		limit[mode] = minutes
+
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "bin")
+		if err := os.Mkdir(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		argv := filepath.Join(dir, "argv")
+		stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$BAZEL_STUB_ARGV\"\n"
+		if err := os.WriteFile(filepath.Join(bin, "bazel"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env := map[string]string{
+			"PATH":            bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"BAZEL_STUB_ARGV": argv,
+		}
+		for k, v := range step.Env {
+			env[k] = interpolateGH(t, v, ctx)
+		}
+		if out, err := runWorkflowStepScript(t, dir, step.Run, env); err != nil {
+			t.Fatalf("mode %s: %s step: %v\n%s", mode, step.Name, err, out)
+		}
+		body, err := os.ReadFile(argv)
+		if err != nil {
+			t.Fatalf("mode %s: %s step did not run bazel: %v", mode, step.Name, err)
+		}
+		var jobs []string
+		for _, arg := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+			if strings.HasPrefix(arg, "--local_test_jobs") {
+				jobs = append(jobs, arg)
+			}
+		}
+		want := map[string][]string{"local": {"--local_test_jobs=1"}}[mode]
+		if !slices.Equal(jobs, want) {
+			t.Errorf("mode %s: %s step passes %q to bazel, want %q", mode, step.Name, jobs, want)
+		}
+	}
+	if limit["local"] <= max(limit["cache"], limit["remote"]) {
+		t.Errorf("%s job timeout-minutes: mode local %d, cache %d, remote %d; mode local runs the tests one at a time and needs the longest limit", job, limit["local"], limit["cache"], limit["remote"])
+	}
+}
