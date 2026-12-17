@@ -28,7 +28,7 @@ func TestTapArmedAfterSnapshotIsNotReaderLost(t *testing.T) {
 	}{
 		{"create", func(tm *Tmux, rec *stagedRecorder) error {
 			rec.out, rec.outs = "", []string{"%5"}
-			return tm.newSessionWithCommandAndEnv("s", "/w", "codex", nil, want)
+			return tm.newSessionWithCommandAndEnv("s", "/w", "codex", nil, want, false)
 		}},
 		{"respawn", func(tm *Tmux, rec *stagedRecorder) error {
 			rec.out = "%5"
