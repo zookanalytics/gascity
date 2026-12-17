@@ -16,10 +16,11 @@ import (
 	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
-const (
-	processArgsPSTimeout = 10 * time.Second
-	lsofCommandTimeout   = 2 * time.Second
-)
+const processArgsPSTimeout = 10 * time.Second
+
+// lsofCommandTimeout is the deadline lsofOutput gives each lsof probe. Tests
+// replace it.
+var lsofCommandTimeout = 2 * time.Second
 
 // errManagedDoltIdentityUnavailable reports that a managed Dolt process's
 // ownership could not be established.

@@ -162,3 +162,20 @@ dolt      123 user    5u   REG   1,4     4096  99 /tmp/my city/.beads/dolt/held.
 		t.Fatalf("target = %q, want full spaced path", targets[0])
 	}
 }
+
+// boundLsofProbesByHangBudgetForTests makes hangBudget the deadline lsofOutput
+// gives each lsof probe in this test binary. A test that reaches lsofOutput,
+// with a real lsof or a PATH fake, reads the probe's output, so the deadline
+// only detects a hung probe (TESTING.md "Test deadline rule"), and a real lsof
+// on a starved host can take far longer than the production deadline. A test
+// of lsofOutput's deadline handling passes the deadline it asserts to
+// lsofOutputWithTimeout. TestMain calls it.
+func boundLsofProbesByHangBudgetForTests() {
+	lsofCommandTimeout = hangBudget
+}
+
+func TestLsofProbeDeadlineIsTheHangBudgetInTests(t *testing.T) {
+	if lsofCommandTimeout != hangBudget {
+		t.Fatalf("lsofCommandTimeout = %s in this test binary, want hangBudget (%s): TestMain must call boundLsofProbesByHangBudgetForTests", lsofCommandTimeout, hangBudget)
+	}
+}
