@@ -229,6 +229,7 @@ go_test(
         "//:.bazelrc",
         "//:.bazelversion",
         "//:.goreleaser.yml",
+        "//:BUILD.bazel",
         "//:MODULE.bazel",
         "//:Makefile",
         "//:gazelle.go.work",
