@@ -4,10 +4,8 @@ package events
 
 import (
 	"errors"
-	"fmt"
 	"os"
 
-	"github.com/gastownhall/gascity/internal/platform/filelock"
 	"github.com/gastownhall/gascity/internal/platform/livefile"
 	"golang.org/x/sys/windows"
 )
@@ -52,25 +50,4 @@ func mirrorLinkCount(f *os.File, _ os.FileInfo) (uint64, bool) {
 		return 0, false
 	}
 	return uint64(d.NumberOfLinks), true
-}
-
-// tryLockMirror takes the exclusive, nonblocking mirror lock at path and
-// returns the function that releases it.
-func tryLockMirror(path string) (func(), error) {
-	lock, err := openLockFile(path)
-	if err != nil {
-		return nil, err
-	}
-	held, err := filelock.Acquire(lock, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
-	if err != nil {
-		_ = lock.Close()
-		if errors.Is(err, filelock.ErrBusy) {
-			return nil, errMirrorLockHeld
-		}
-		return nil, fmt.Errorf("locking %s: %w", path, err)
-	}
-	return func() {
-		_ = held.Release()
-		_ = lock.Close()
-	}, nil
 }
