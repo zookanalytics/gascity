@@ -144,7 +144,7 @@ func TestNewSessionArmsOnCommandFilePath(t *testing.T) {
 	rec.outs = []string{"%7"}
 	env := map[string]string{testSecretKey: testSecret, "GC_RIG": "rig-a"}
 	arm := runtime.ProgramStatusArm{Capture: true, App: "codex"}
-	if err := tm.newSessionWithCommandAndEnv("gc-arm", "/work", "codex", env, arm); err != nil {
+	if err := tm.newSessionWithCommandAndEnv("gc-arm", "/work", "codex", env, arm, false); err != nil {
 		t.Fatalf("newSessionWithCommandAndEnv: %v", err)
 	}
 	create := rec.calls[0]
@@ -189,7 +189,7 @@ func TestNewSessionArmsOnArgvPath(t *testing.T) {
 	tm, rec, _, _ := captureTestTmux(t)
 	rec.outs = []string{"%3"}
 	arm := runtime.ProgramStatusArm{Capture: true}
-	if err := tm.newSessionWithCommandAndEnv("gc-argv", "", "codex", map[string]string{"GC_RIG": "r"}, arm); err != nil {
+	if err := tm.newSessionWithCommandAndEnv("gc-argv", "", "codex", map[string]string{"GC_RIG": "r"}, arm, false); err != nil {
 		t.Fatalf("newSessionWithCommandAndEnv: %v", err)
 	}
 	create := rec.calls[0]
@@ -221,7 +221,7 @@ func TestNewSessionArmFailureStillMarksSessionAndWithholdsCredentials(t *testing
 	for k, v := range fenceEnv(runtime.InputFence{Generation: 2, Epoch: 1, Token: "tok"}) {
 		env[k] = v
 	}
-	err := tm.newSessionWithCommandAndEnv("gc-armfail", "", "codex", env, runtime.ProgramStatusArm{Capture: true})
+	err := tm.newSessionWithCommandAndEnv("gc-armfail", "", "codex", env, runtime.ProgramStatusArm{Capture: true}, false)
 	if err != nil {
 		t.Fatalf("create with a failed arm = %v, want nil (the session exists)", err)
 	}
@@ -250,7 +250,7 @@ func TestNewSessionArmFailureStillMarksSessionAndWithholdsCredentials(t *testing
 func TestNewSessionArmedListFailureWithoutPaneIsReturned(t *testing.T) {
 	tm, rec, _, _ := captureTestTmux(t)
 	rec.errs = []error{ErrSessionExists}
-	err := tm.newSessionWithCommandAndEnv("gc-dup", "", "codex", map[string]string{testSecretKey: testSecret}, runtime.ProgramStatusArm{Capture: true})
+	err := tm.newSessionWithCommandAndEnv("gc-dup", "", "codex", map[string]string{testSecretKey: testSecret}, runtime.ProgramStatusArm{Capture: true}, false)
 	if !errors.Is(err, ErrSessionExists) {
 		t.Fatalf("err = %v, want ErrSessionExists", err)
 	}
@@ -334,7 +334,7 @@ func TestUndeclaredProviderIsNeverArmed(t *testing.T) {
 		tm.cfg.ProgramStatus = runtime.ProgramStatusOff
 		rec.outs = []string{"%1"}
 		env := map[string]string{testSecretKey: testSecret}
-		if err := tm.newSessionWithCommandAndEnv("gc-undeclared", "/w", "codex", env, arm); err != nil {
+		if err := tm.newSessionWithCommandAndEnv("gc-undeclared", "/w", "codex", env, arm, false); err != nil {
 			t.Fatal(err)
 		}
 		created := len(rec.calls)
@@ -394,11 +394,15 @@ func TestSwitchOffIsByteIdentical(t *testing.T) {
 	if err := ops.respawnAgent("%4", "/work", "codex", nil); err != nil {
 		t.Fatal(err)
 	}
-	wantLine := `'new-session' '-d' '-P' '-F' '#{pane_id}' '-s' 'gc-off' '-c' '/work' '-e' 'ANTHROPIC_AUTH_TOKEN=` + testSecret + `' 'codex'`
+	wantLine := `'new-session' '-d' '-P' '-F' '#{pane_id}' '-s' 'gc-off' '-c' '/work' '-e' 'ANTHROPIC_AUTH_TOKEN=` + testSecret + `' 'codex' ; ` +
+		`'set-option' '-t' '=gc-off:' 'remain-on-exit' 'on'`
 	if len(rec.staged) != 1 || rec.staged[0] != wantLine {
 		t.Fatalf("staged %q, want exactly %q", rec.staged, wantLine)
 	}
-	wantArgv := []string{"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-off2", "-c", "/work", "-e", "GC_RIG=r", "codex"}
+	wantArgv := []string{
+		"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-off2", "-c", "/work", "-e", "GC_RIG=r", "codex",
+		";", "set-option", "-t", "=gc-off2:", "remain-on-exit", "on",
+	}
 	wantRespawn := []string{"-u", "respawn-pane", "-k", "-t", "%4", "-c", "/work", "codex", ";"}
 	var sawArgv, sawRespawn bool
 	for _, c := range rec.calls {
@@ -424,7 +428,7 @@ func TestRelayWrapInsideEnvUnsetInsideSlice(t *testing.T) {
 	tm.agentSlice.probe = func(string) error { return nil }
 	rec.outs = []string{"%2"}
 	arm := runtime.ProgramStatusArm{Capture: true, Relay: true}
-	if err := tm.newSessionWithCommandAndEnv("gc-order", "", "claude", map[string]string{"LC_ALL": ""}, arm); err != nil {
+	if err := tm.newSessionWithCommandAndEnv("gc-order", "", "claude", map[string]string{"LC_ALL": ""}, arm, false); err != nil {
 		t.Fatal(err)
 	}
 	relayed := shellquote.Join([]string{testCompanion, "relay", "--", "/bin/sh", "-c", "claude"})
@@ -457,7 +461,7 @@ func TestRelayPaneCommandExecsTheRelay(t *testing.T) {
 			tm, rec, _, _ := captureTestTmux(t)
 			rec.outs = []string{"%2"}
 			arm := runtime.ProgramStatusArm{Capture: true, Relay: true}
-			if err := tm.newSessionWithCommandAndEnv("gc-exec", "", "claude", tc.env, arm); err != nil {
+			if err := tm.newSessionWithCommandAndEnv("gc-exec", "", "claude", tc.env, arm, false); err != nil {
 				t.Fatal(err)
 			}
 			create := rec.calls[0]
@@ -518,7 +522,7 @@ func TestRelayDeclaredWithoutCompanionRelayStartsUnwrapped(t *testing.T) {
 			}
 			rec.outs = []string{"%2"}
 			arm := runtime.ProgramStatusArm{Capture: true, App: "claude-code", Relay: true}
-			if err := tm.newSessionWithCommandAndEnv("gc-norelay", "/w", "claude --x", map[string]string{"GC_RIG": "r"}, arm); err != nil {
+			if err := tm.newSessionWithCommandAndEnv("gc-norelay", "/w", "claude --x", map[string]string{"GC_RIG": "r"}, arm, false); err != nil {
 				t.Fatalf("newSessionWithCommandAndEnv: %v", err)
 			}
 			create := rec.calls[0]
@@ -607,7 +611,7 @@ func TestCapabilityGateCarriesCompanionRelayVersion(t *testing.T) {
 			warnings := captureWarnings(t)
 			tm, rec, bin, runs := gateTmux(t, fmt.Sprintf("gc-osc7501 dev codec=%d relay=%d", programstatus.CodecVersion, tc.relay), testShell)
 			arm := runtime.ProgramStatusArm{Capture: true, Relay: true}
-			if err := tm.newSessionWithCommandAndEnv("gc-relayver", "", "claude", nil, arm); err != nil {
+			if err := tm.newSessionWithCommandAndEnv("gc-relayver", "", "claude", nil, arm, false); err != nil {
 				t.Fatal(err)
 			}
 			if err := tm.respawnPaneWithWorkDir("%1", "", "claude", arm); err != nil {
@@ -647,7 +651,7 @@ func TestRelayShellIsServerDefaultShell(t *testing.T) {
 			tm, rec, bin, _ := gateTmux(t, fmt.Sprintf("gc-osc7501 dev codec=%d relay=%d", programstatus.CodecVersion, programstatus.RelayVersion), tc.reported)
 			const command = "[[ -n $GC_RIG ]] && claude"
 			arm := runtime.ProgramStatusArm{Capture: true, Relay: true}
-			if err := tm.newSessionWithCommandAndEnv("gc-shell", "", command, nil, arm); err != nil {
+			if err := tm.newSessionWithCommandAndEnv("gc-shell", "", command, nil, arm, false); err != nil {
 				t.Fatal(err)
 			}
 			if err := tm.respawnPaneWithWorkDir("%1", "", command, arm); err != nil {
@@ -705,7 +709,7 @@ func TestCapabilityGateDisablesArmingWhenCompanionMissing(t *testing.T) {
 	tm.cfg.ProgramStatus = runtime.ProgramStatusOn
 	tm.exec = rec
 	for range 2 {
-		if err := tm.newSessionWithCommandAndEnv("gc-nocomp", "", "codex", nil, runtime.ProgramStatusArm{Capture: true, Relay: true}); err != nil {
+		if err := tm.newSessionWithCommandAndEnv("gc-nocomp", "", "codex", nil, runtime.ProgramStatusArm{Capture: true, Relay: true}, false); err != nil {
 			t.Fatalf("create without a companion = %v, want today's create", err)
 		}
 	}
@@ -729,7 +733,7 @@ func TestCapabilityGateRefusesCompanionCodecMismatchOnce(t *testing.T) {
 	rec := &stagedRecorder{fakeExecutor: &fakeExecutor{out: "%1"}}
 	tm.exec = rec
 	for range 2 {
-		if err := tm.newSessionWithCommandAndEnv("gc-codec", "", "codex", nil, runtime.ProgramStatusArm{Capture: true}); err != nil {
+		if err := tm.newSessionWithCommandAndEnv("gc-codec", "", "codex", nil, runtime.ProgramStatusArm{Capture: true}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -780,7 +784,7 @@ func TestCapabilityGateRefusesOldTmuxAndUnsafeSocket(t *testing.T) {
 	rec := &stagedRecorder{fakeExecutor: &fakeExecutor{outs: []string{"3.1|/tmp/s"}, out: "%1"}}
 	tm.exec = rec
 	for _, name := range []string{"gc-old1", "gc-old2"} {
-		if err := tm.newSessionWithCommandAndEnv(name, "", "codex", nil, runtime.ProgramStatusArm{Capture: true}); err != nil {
+		if err := tm.newSessionWithCommandAndEnv(name, "", "codex", nil, runtime.ProgramStatusArm{Capture: true}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -826,7 +830,7 @@ func TestTapCommandEscapesFormatAndShellCharacters(t *testing.T) {
 func TestInvalidAppIsNeverArmed(t *testing.T) {
 	tm, rec, warnings, probes := captureTestTmux(t)
 	rec.outs = []string{"%1"}
-	if err := tm.newSessionWithCommandAndEnv("gc-badapp", "", "codex", nil, runtime.ProgramStatusArm{Capture: true, App: strings.Repeat("a", 33)}); err != nil {
+	if err := tm.newSessionWithCommandAndEnv("gc-badapp", "", "codex", nil, runtime.ProgramStatusArm{Capture: true, App: strings.Repeat("a", 33)}, false); err != nil {
 		t.Fatal(err)
 	}
 	if *probes != 0 || len(callsContaining(rec.calls, "pipe-pane")) != 0 {
@@ -947,7 +951,7 @@ func TestLiveSwitchOffArmsNothingWhateverTheArm(t *testing.T) {
 			tm, rec, warnings, probes := captureTestTmux(t)
 			setOff(tm)
 			rec.outs = []string{"%1"}
-			if err := tm.newSessionWithCommandAndEnv("gc-stale-arm", "/w", "claude", nil, arm); err != nil {
+			if err := tm.newSessionWithCommandAndEnv("gc-stale-arm", "/w", "claude", nil, arm, false); err != nil {
 				t.Fatal(err)
 			}
 			wantCreate := []string{"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-stale-arm", "-c", "/w", "claude"}
@@ -990,7 +994,7 @@ func TestLiveSwitchOnArmsTheNextStart(t *testing.T) {
 			tm, rec, _, _ := captureTestTmux(t)
 			tm.cfg.ProgramStatus = runtime.ProgramStatusOff
 			rec.outs = []string{"%1"}
-			if err := tm.newSessionWithCommandAndEnv("gc-before", "/w", "claude", nil, arm); err != nil {
+			if err := tm.newSessionWithCommandAndEnv("gc-before", "/w", "claude", nil, arm, false); err != nil {
 				t.Fatal(err)
 			}
 			if got := callsContaining(rec.calls, programstatus.CompanionName); len(got) != 0 || len(rec.staged) != 0 {
@@ -999,7 +1003,7 @@ func TestLiveSwitchOnArmsTheNextStart(t *testing.T) {
 
 			tm.SetProgramStatusMode(mode)
 			rec.calls, rec.outs, rec.idx = nil, []string{"%2"}, 0
-			if err := tm.newSessionWithCommandAndEnv("gc-after", "/w", "claude", nil, arm); err != nil {
+			if err := tm.newSessionWithCommandAndEnv("gc-after", "/w", "claude", nil, arm, false); err != nil {
 				t.Fatal(err)
 			}
 			create := rec.calls[0]
