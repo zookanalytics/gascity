@@ -99,6 +99,7 @@ go_test(
         "bazel_integration_smoke_test.go",
         "bazel_integration_suite_test.go",
         "bazel_key_parity_test.go",
+        "bazel_local_lane_capacity_test.go",
         "bazel_local_runtime_pin_test.go",
         "bazel_multilane_test.go",
         "bazel_nightly_fresh_test.go",
