@@ -45,6 +45,14 @@ go_test(
     # positions: scripts/workladder_shards_test.go fails when two share a shard
     # and prints the counts that keep them apart.
     shard_count = 9,
+    # Bazel reserves one CPU for a test it runs locally, but forEachN in
+    # property_test.go runs each sim on one goroutine per CPU, up to its cap.
+    # With one CPU reserved, a shard runs beside other tests on the CPUs its
+    # sim uses, and the sim can run past the timeout. Each shard reserves
+    # forEachN's cap instead, so Bazel starts nothing beside it on a host
+    # with no more CPUs than that. Remote execution reserves no local CPUs,
+    # so the tag changes nothing there.
+    tags = ["cpu:8"],
     deps = ["//internal/testenv"],
 )
 
