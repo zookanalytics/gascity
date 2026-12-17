@@ -45,6 +45,14 @@ sh_test(
         "@cc_mvdan_gofumpt//:gofumpt",
         "@org_golang_x_tools//cmd/goimports",
     ],
+    # check-go-format.sh runs a formatter process on every CPU of its host,
+    # and Bazel reserves one CPU for a test it runs locally. On a 4-vCPU CI
+    # runner that executes its own tests, the formatters then share those
+    # CPUs with other actions, and the check can run past its timeout. Eight
+    # CPUs is more than that runner has, so Bazel starts the test there only
+    # when nothing else holds a CPU, and starts nothing beside it. Remote
+    # execution reserves no local CPUs, so the tag changes nothing there.
+    tags = ["cpu:8"],
 )
 
 # `goreleaser check` over the release configuration (formerly ci.yml's
@@ -295,6 +303,7 @@ go_library(
 exports_files([
     ".bazelrc",
     ".bazelversion",
+    "BUILD.bazel",
     "MODULE.bazel",
     "Makefile",
     "TESTING.md",
