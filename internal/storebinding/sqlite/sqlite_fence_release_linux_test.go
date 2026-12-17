@@ -7,10 +7,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/storebinding"
+	"golang.org/x/sys/unix"
 )
 
 func TestGraphFenceReleaseRetainsCityClaimUntilComponentReleaseSucceeds(t *testing.T) {
@@ -191,6 +194,83 @@ func TestLinuxSQLiteWriterReservationReleaseRetriesInjectedCloseFailure(t *testi
 	}
 	if calls != 2 {
 		t.Fatalf("close calls = %d, want 2", calls)
+	}
+}
+
+// TestLinuxSQLiteWriterReservationReleaseReportsInjectedUnlockFailure covers
+// an unlock that fails. Release reports it and still closes the descriptor.
+// When the close fails too, Release keeps the descriptor, and the retried
+// Release unlocks it again before it closes it.
+func TestLinuxSQLiteWriterReservationReleaseReportsInjectedUnlockFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failClose bool
+	}{
+		{name: "close succeeds"},
+		{name: "close fails too", failClose: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), graphFilename)
+			if err := os.WriteFile(path, sqliteHeaderForTest(1, 1), 0o600); err != nil {
+				t.Fatalf("writing SQLite source: %v", err)
+			}
+			database, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatalf("opening SQLite source: %v", err)
+			}
+			reservation := &linuxSQLiteWriterReservation{database: database}
+			unlockFailure := errors.New("injected unlock failure")
+			closeFailure := errors.New("injected close failure")
+			originalUnlock := unlockSQLiteOFD
+			originalClose := closeSQLiteReservationFile
+			unlocks, closes := 0, 0
+			unlockSQLiteOFD = func(file *os.File) error {
+				unlocks++
+				if unlocks == 1 {
+					return unlockFailure
+				}
+				return originalUnlock(file)
+			}
+			closeSQLiteReservationFile = func(file *os.File) error {
+				closes++
+				if tc.failClose && closes == 1 {
+					return closeFailure
+				}
+				return originalClose(file)
+			}
+			t.Cleanup(func() {
+				unlockSQLiteOFD = originalUnlock
+				closeSQLiteReservationFile = originalClose
+				_ = reservation.Release()
+			})
+
+			err = reservation.Release()
+			if !errors.Is(err, unlockFailure) {
+				t.Fatalf("releasing with a failed unlock = %v, want the unlock failure", err)
+			}
+			if !strings.Contains(err.Error(), "unlocking SQLite rollback writer lock") {
+				t.Fatalf("release error %q does not name the lock it failed to unlock", err)
+			}
+			if got := errors.Is(err, closeFailure); got != tc.failClose {
+				t.Fatalf("release error %v reports the close failure: %v, want %v", err, got, tc.failClose)
+			}
+			if kept := reservation.database != nil; kept != tc.failClose {
+				t.Fatalf("reservation kept its database descriptor: %v, want %v", kept, tc.failClose)
+			}
+			if err := reservation.Release(); err != nil {
+				t.Fatalf("retrying the release: %v", err)
+			}
+			if reservation.database != nil {
+				t.Fatal("reservation kept its database descriptor after the retry")
+			}
+			want := 1
+			if tc.failClose {
+				want = 2
+			}
+			if unlocks != want || closes != want {
+				t.Fatalf("unlock and close calls = %d and %d, want %d of each", unlocks, closes, want)
+			}
+		})
 	}
 }
 
@@ -465,4 +545,68 @@ func (r *retrySQLiteWriterReservation) Release() error {
 
 func (*retrySQLiteWriterReservation) snapshotFiles() sqliteSnapshotFiles {
 	return sqliteSnapshotFiles{}
+}
+
+// TestLinuxSQLiteWriterReservationReleaseUnlocksWhileADescriptorCopyIsOpen
+// covers a child this process forks while the reservation holds its locks:
+// until the child's exec closes its copies of the descriptors, the copies
+// share the open file descriptions the OFD locks belong to. syscall.Dup makes
+// those copies without a fork. Release must free every lock with the copies
+// still open, or a SQLite writer finds the source fenced after the
+// reservation is gone.
+func TestLinuxSQLiteWriterReservationReleaseUnlocksWhileADescriptorCopyIsOpen(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), graphFilename)
+	shmPath := databasePath + "-shm"
+	if err := os.WriteFile(databasePath, sqliteHeaderForTest(1, 1), 0o600); err != nil {
+		t.Fatalf("writing SQLite source: %v", err)
+	}
+	if err := os.WriteFile(shmPath, nil, 0o600); err != nil {
+		t.Fatalf("writing SQLite WAL-index: %v", err)
+	}
+	openWritable := func(path string) *os.File {
+		t.Helper()
+		file, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("opening %s: %v", path, err)
+		}
+		return file
+	}
+	reservation := &linuxSQLiteWriterReservation{
+		database: openWritable(databasePath),
+		pending:  openWritable(databasePath),
+		shm:      openWritable(shmPath),
+	}
+	t.Cleanup(func() { _ = reservation.Release() })
+	locks := []struct {
+		label         string
+		file          *os.File
+		path          string
+		start, length int64
+	}{
+		{label: "rollback writer", file: reservation.database, path: databasePath, start: sqliteReservedLockByte, length: 1},
+		{label: "pending writer", file: reservation.pending, path: databasePath, start: sqlitePendingLockByte, length: 1},
+		{label: "WAL writer", file: reservation.shm, path: shmPath, start: sqliteWALWriteLockByte, length: sqliteWALLockCount},
+	}
+	for _, lock := range locks {
+		if err := lockSQLiteOFD(lock.file, unix.F_WRLCK, lock.start, lock.length); err != nil {
+			t.Fatalf("taking the %s lock: %v", lock.label, err)
+		}
+		child, err := syscall.Dup(int(lock.file.Fd()))
+		if err != nil {
+			t.Fatalf("copying the %s lock's descriptor: %v", lock.label, err)
+		}
+		t.Cleanup(func() { _ = syscall.Close(child) })
+	}
+
+	if err := reservation.Release(); err != nil {
+		t.Fatalf("releasing the reservation: %v", err)
+	}
+	for _, lock := range locks {
+		writer := openWritable(lock.path)
+		err := lockSQLiteOFD(writer, unix.F_WRLCK, lock.start, lock.length)
+		_ = writer.Close()
+		if err != nil {
+			t.Fatalf("taking the %s lock after Release, with a copy of the reservation's descriptor still open: %v", lock.label, err)
+		}
+	}
 }

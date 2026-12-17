@@ -85,6 +85,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doltpool"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 const (
@@ -180,7 +181,7 @@ type migrationWindowRecord struct {
 // window that starts the provider also starts each of those rigs bd owns a
 // proxied scope for: what the run reads, it starts, and what it starts, it
 // stops.
-func openMigrationSource(lock *os.File, cityPath string, cfg *config.City, logPrefix string, stderr io.Writer, rigRoots ...string) (*migrationSourceWindow, error) {
+func openMigrationSource(lock *filelock.File, cityPath string, cfg *config.City, logPrefix string, stderr io.Writer, rigRoots ...string) (*migrationSourceWindow, error) {
 	if lock == nil {
 		return nil, errors.New("the maintenance window needs the city's controller lock held")
 	}

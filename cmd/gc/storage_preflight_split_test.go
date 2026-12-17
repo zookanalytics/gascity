@@ -954,7 +954,7 @@ func TestSplitPreflightGatesAStoppedProxy(t *testing.T) {
 func TestSplitPreflightProviderCountersCanFail(t *testing.T) {
 	request, _, provider := splitReadyCity(t, 5, nativeDoltLane)
 	stubMigrationProviderDown(t, true)
-	lock, err := os.CreateTemp(t.TempDir(), "lock")
+	lock, err := acquireControllerLock(recoveryCityPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

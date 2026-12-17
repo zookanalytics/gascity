@@ -92,3 +92,42 @@ func TestTimeoutAcquireIsBoundedByTimeoutNotRetryInterval(t *testing.T) {
 		t.Fatalf("releasing the first lock: %v", err)
 	}
 }
+
+// TestAcquireFileLeavesABusyFileOpenToTryAgain covers a caller that opens its
+// lock file once and tries it until the holder lets go: a busy AcquireFile
+// leaves the file open, so the next try on it takes the lock. Close then
+// releases it, and a second Close reports the file already closed.
+func TestAcquireFileLeavesABusyFileOpenToTryAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lifecycle.lock")
+	holder := openAppend(t, path)
+	held, err := AcquireFile(holder, Options{Mode: Exclusive, NonBlocking: true, Label: path})
+	if err != nil {
+		t.Fatalf("acquiring the first lock: %v", err)
+	}
+	contender, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("opening the contender: %v", err)
+	}
+	busy, err := AcquireFile(contender, Options{Mode: Exclusive, NonBlocking: true, Label: path})
+	if !errors.Is(err, ErrBusy) {
+		if busy != nil {
+			_ = busy.Close()
+		}
+		_ = contender.Close()
+		t.Fatalf("AcquireFile while the lock is held: err = %v, want %v", err, ErrBusy)
+	}
+	if err := held.Close(); err != nil {
+		t.Fatalf("closing the first lock: %v", err)
+	}
+	again, err := AcquireFile(contender, Options{Mode: Exclusive, NonBlocking: true, Label: path})
+	if err != nil {
+		_ = contender.Close()
+		t.Fatalf("AcquireFile on the same file once the lock is free: %v", err)
+	}
+	if err := again.Close(); err != nil {
+		t.Fatalf("closing the second lock: %v", err)
+	}
+	if err := again.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("second Close: err = %v, want %v", err, os.ErrClosed)
+	}
+}
