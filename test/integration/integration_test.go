@@ -86,6 +86,12 @@ const (
 	// (cmd/gc/cmd_supervisor_lifecycle.go), the budget `gc supervisor start`
 	// gives the same readiness condition.
 	integrationSupervisorReadyTimeout = 15 * time.Second
+	// integrationGCInitTimeout bounds `gc init` above gc's own wait for the
+	// new city to start (supervisorCityStartTimeout in cmd/gc, which is
+	// config.DefaultStartReadyTimeout for these cities), plus a margin for its
+	// work before and after that wait, so on a slow host gc init fails inside
+	// its own wait, with its own message, before this bound kills it.
+	integrationGCInitTimeout = config.DefaultStartReadyTimeout + 2*time.Minute
 )
 
 const (
@@ -1299,6 +1305,9 @@ func runGCDoltWithEnv(env []string, dir string, args ...string) (string, error) 
 }
 
 func gcDoltCommandTimeout(args []string) time.Duration {
+	if len(args) > 0 && args[0] == "init" {
+		return integrationGCInitTimeout
+	}
 	if len(args) > 0 && args[0] == "sling" {
 		for _, arg := range args[1:] {
 			if strings.HasPrefix(arg, "--on=") {
@@ -1314,7 +1323,9 @@ func gcCommandTimeout(args []string) time.Duration {
 		return integrationGCCommandTimeout
 	}
 	switch args[0] {
-	case "init", "start", "stop", "restart":
+	case "init":
+		return integrationGCInitTimeout
+	case "start", "stop", "restart":
 		return integrationGCLifecycleTimeout
 	case "supervisor":
 		if len(args) > 1 && args[1] == "stop" {
