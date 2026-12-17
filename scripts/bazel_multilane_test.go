@@ -229,7 +229,9 @@ type multiLaneJob struct {
 	Env         map[string]string `yaml:"env"`
 	// A string: some jobs set it from an expression.
 	ContinueOnError string `yaml:"continue-on-error"`
-	Strategy        struct {
+	// A string: the lane job sets it from an expression.
+	TimeoutMinutes string `yaml:"timeout-minutes"`
+	Strategy       struct {
 		FailFast *bool          `yaml:"fail-fast"`
 		Matrix   map[string]any `yaml:"matrix"`
 	} `yaml:"strategy"`
