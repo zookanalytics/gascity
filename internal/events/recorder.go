@@ -465,8 +465,8 @@ func (r *FileRecorder) AppendBatch(batch []Event) (resultErr error) {
 // instead of piling up blocked processes.
 //
 // The returned unlock releases the flock on whatever r.file is by then (a
-// rotation closes the old handle, which drops its flock, and locks the new
-// one), then the sidecar. A rotation owner that found its handle replaced
+// rotation releases the old handle's flock, closes it and locks the new one),
+// then the sidecar. A rotation owner that found its handle replaced
 // warns once both are released, so the warning never holds up other writers.
 func (r *FileRecorder) lockLocked() (unlock func() error, err error) {
 	sidecar, err := lockSidecarFile(r.lock)
@@ -792,8 +792,12 @@ func (r *FileRecorder) rotateLocked() (RotationResult, error) {
 	archivePath := filepath.Join(dir, archiveBase)
 	rotatingPath := filepath.Join(dir, formatRotatingBasename(ts, first, last))
 
-	// Closing the handle drops the data-file lock taken through it.
-	r.dataLock = nil
+	// Release the data-file lock before closing the handle it was taken
+	// through: closing alone would leave the lock held while a child this
+	// process forked has yet to exec.
+	if err := r.releaseDataLockLocked(); err != nil {
+		fmt.Fprintf(r.stderr, "events: rotation: unlock active log: %v\n", err) //nolint:errcheck // best-effort stderr
+	}
 	if err := r.file.Close(); err != nil {
 		return RotationResult{}, fmt.Errorf("closing active log: %w", err)
 	}
