@@ -1598,6 +1598,9 @@ type startOps interface {
 	// writeSystemPrompt writes text to a new system prompt file of the
 	// session's, owned by this launch attempt alone, and returns its path.
 	writeSystemPrompt(name, text string) (string, error)
+	// createSession creates the session running command, its pane kept once
+	// the command exits (remain-on-exit) so that a start whose agent exits at
+	// once can still read the exit status and output off the dead pane.
 	createSession(name, workDir, command string, env map[string]string) error
 	respawnAgent(name, workDir, command string, env map[string]string) error
 	isSessionRunning(name string) bool
@@ -1698,11 +1701,10 @@ const (
 	setupCancelGrace = 10 * time.Second
 )
 
+// createSession sets remain-on-exit in new-session's own command list, so tmux
+// applies it before it can handle the agent's exit.
 func (o *tmuxStartOps) createSession(name, workDir, command string, env map[string]string) error {
-	if command != "" || len(env) > 0 {
-		return o.tm.newSessionWithCommandAndEnv(name, workDir, command, env, o.programStatus)
-	}
-	return o.tm.NewSession(name, workDir)
+	return o.tm.newSessionWithCommandAndEnv(name, workDir, command, env, o.programStatus, true)
 }
 
 // respawnAgent relaunches the agent command in the session's existing agent
