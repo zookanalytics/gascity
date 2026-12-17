@@ -105,3 +105,44 @@ func eventLogOffset(path string) int64 {
 	}
 	return info.Size()
 }
+
+// TestWorkflowAdvanceScoreRisesOnlyWhenTheWorkflowMovesForward pins what
+// waitForWorkflowBeadClosed counts as progress: a claim, a close or a new bead
+// of the workflow, and nothing a claim-and-release loop or another workflow
+// does.
+//
+// It is declared in the last source file on purpose: rules_go shards tests
+// round-robin in source order, so a test added earlier shifts the long tests
+// after it (scripts/integration_shards_test.go).
+func TestWorkflowAdvanceScoreRisesOnlyWhenTheWorkflowMovesForward(t *testing.T) {
+	step := func(id, root, status string) graphBead {
+		return graphBead{ID: id, Status: status, Metadata: map[string]any{"gc.root_bead_id": root}}
+	}
+	root := graphBead{ID: "wf", Status: "open"}
+	other := step("other.step", "other", "open")
+	score := func(beads ...graphBead) int {
+		return workflowAdvanceOf(beads, "wf").score()
+	}
+
+	open := score(root, step("wf.a", "wf", "open"), other)
+	claimed := score(root, step("wf.a", "wf", "in_progress"), other)
+	closed := score(root, step("wf.a", "wf", "closed"), other)
+	added := score(root, step("wf.a", "wf", "closed"), step("wf.b", "wf", "open"), other)
+	if open >= claimed || claimed >= closed || closed >= added {
+		t.Errorf("scores open %d, claimed %d, closed %d, a bead added %d: want each above the one before", open, claimed, closed, added)
+	}
+	if got := score(root, step("wf.a", "wf", "closed")); got != closed {
+		t.Errorf("score with the other workflow's bead gone = %d, want %d: only this workflow's beads count", got, closed)
+	}
+	if got := score(graphBead{ID: "wf", Status: "closed"}, step("wf.a", "wf", "closed"), other); got <= closed {
+		t.Errorf("score with the root closed = %d, want above %d: the root is one of the workflow's beads", got, closed)
+	}
+	if got := score(root, step("wf.a", "wf", "open"), step("other.step", "other", "closed"), graphBead{ID: "loose", Status: "closed"}); got != open {
+		t.Errorf("score after another workflow's step and a loose bead closed = %d, want %d", got, open)
+	}
+	// A claim given back lowers the score, so claiming the step again only
+	// returns to a score already reached and sets no new high.
+	if released := score(root, step("wf.a", "wf", "open"), other); released >= claimed {
+		t.Errorf("score after the claim was given back = %d, want below the claimed %d", released, claimed)
+	}
+}

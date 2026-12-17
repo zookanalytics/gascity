@@ -501,11 +501,13 @@ jobs:
     # has no Blacksmith: ubuntu-latest.
     runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
     # In mode local the runner executes every action and test itself, with no
-    # remote cache. On a fork's runner, GitHub's standard runner for a public
-    # repository with 4 vCPU, the unit lane takes 100 to 145 minutes, the
-    # longer the more its largest actions overlap (the swap step below). A
-    # lane still running at 240 is hung, and GitHub cancels it. The other
-    # modes keep 90.
+    # remote cache, and the integration lane runs one test at a time (the
+    # bazel test step below). On a fork's runner, GitHub's standard runner
+    # for a public repository with 4 vCPU, the unit lane takes 100 to 145
+    # minutes, the longer the more its largest actions overlap (the swap step
+    # below). The integration lane takes up to about 70 minutes there. A lane
+    # still running at 240 is hung, and GitHub cancels it. The other modes
+    # keep 90.
     timeout-minutes: ${{ needs.rbe.outputs.mode == 'local' && 240 || 90 }}
     permissions:
       contents: read
@@ -766,6 +768,16 @@ jobs:
         run: |
           set -o pipefail
           read -r -a args <<<"$CMD"
+          # In mode local the tests run on this job's own runner, which has 4
+          # vCPUs for the integration lane, and Bazel's default runs one test
+          # per CPU. An integration test can run a whole city, with its own
+          # supervisor and Dolt server, and four tests at once there miss the
+          # wall-clock bounds that gc and the tests set. So in mode local the
+          # integration lane runs its tests one at a time. Other lanes and
+          # other modes keep Bazel's default.
+          if [ "$MODE" = local ] && [ "$LANE" = integration ]; then
+            args+=(--local_test_jobs=1)
+          fi
           rc=0
           start=$(date +%s)
           bazel "${args[@]}" \

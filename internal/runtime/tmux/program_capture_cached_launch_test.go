@@ -42,7 +42,7 @@ func TestArmResolvedUnderOffFollowsLiveFlipOn(t *testing.T) {
 			tm.cfg.ProgramStatus = runtime.ProgramStatusOff
 			tm.SetProgramStatusMode(mode)
 			rec.outs = []string{"%1"}
-			if err := tm.newSessionWithCommandAndEnv("gc-cached", "/w", "claude", nil, arm); err != nil {
+			if err := tm.newSessionWithCommandAndEnv("gc-cached", "/w", "claude", nil, arm, false); err != nil {
 				t.Fatal(err)
 			}
 			if len(rec.calls) == 0 || !slices.Contains(rec.calls[0], "exec "+relayed) || !slices.Contains(rec.calls[0], programTapOption) {
@@ -66,7 +66,7 @@ func TestArmResolvedUnderOffArmsNothingWhileOff(t *testing.T) {
 	tm, rec, warnings, probes := captureTestTmux(t)
 	tm.cfg.ProgramStatus = runtime.ProgramStatusOff
 	rec.outs = []string{"%1"}
-	if err := tm.newSessionWithCommandAndEnv("gc-cached", "/w", "claude", nil, arm); err != nil {
+	if err := tm.newSessionWithCommandAndEnv("gc-cached", "/w", "claude", nil, arm, false); err != nil {
 		t.Fatal(err)
 	}
 	wantCreate := []string{"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-cached", "-c", "/w", "claude"}

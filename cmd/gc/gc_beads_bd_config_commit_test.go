@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -497,8 +496,12 @@ func TestEnsureBdRuntimeCustomTypesHealsUpgradedNativeStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nativeDoltOpenEnvForScope: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), nativeStorageFixtureBootTimeout)
-	defer cancel()
+	// The native calls take the test's context and no deadline of the test's
+	// own. They wait on a real Dolt server whose speed follows host load, and
+	// no assertion depends on how long they take. OpenNativeDoltStoreAt bounds
+	// each open itself (nativeDoltOperationContext), and the test run's
+	// timeout bounds the rest, as it bounds the harness.
+	ctx := t.Context()
 
 	// Seed the v1.4.2 registration: row and table both carry the 13-type list
 	// plus an operator extra, as `bd config set` left them.
