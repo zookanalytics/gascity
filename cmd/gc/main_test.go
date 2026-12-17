@@ -250,6 +250,9 @@ func TestMain(m *testing.M) {
 	// Infrastructure spawns never probe the host's systemd user manager from
 	// tests; tests that exercise scoping install a fake (infra_scope_test.go).
 	disableInfraScopeForTests()
+	// Before the testscript branch, so the gc and bd children it re-executes
+	// give lsof the same deadline as the tests do.
+	boundLsofProbesByHangBudgetForTests()
 
 	// testscript re-executes the test binary as "gc" or "bd" for each txtar
 	// command. On that path we must not create a new temp root — the parent
