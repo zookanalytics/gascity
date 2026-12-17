@@ -22,6 +22,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 	"github.com/gastownhall/gascity/internal/platform/localsocket"
 	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -692,7 +693,7 @@ func (p *Provider) startNotConfirmedDead(name string, cause error) error {
 // Expiry reports [runtime.ErrProcessNotConfirmedDead], not ErrSessionExists:
 // Stop's callers branch only on [runtime.IsSessionGone], and the stop is
 // unconfirmed and retryable. Any other lock error returns at once.
-func (p *Provider) lockLifecycleBounded(name string) (*os.File, error) {
+func (p *Provider) lockLifecycleBounded(name string) (*filelock.File, error) {
 	bound := p.stopLockWaitBound()
 	poll := p.stopLockPoll
 	if poll <= 0 {

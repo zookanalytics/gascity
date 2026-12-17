@@ -48,6 +48,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // storeDoltIdentity is the database a scope's store lives in.
@@ -533,7 +534,7 @@ var coTenantLocks struct {
 
 // coTenantLockEntry is one held co-tenant lock and how many holders share it.
 type coTenantLockEntry struct {
-	file *os.File
+	file *filelock.File
 	refs int
 }
 
