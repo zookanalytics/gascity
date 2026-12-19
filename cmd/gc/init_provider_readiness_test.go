@@ -1378,13 +1378,15 @@ func TestRunInitProbeWithRetryDoesNotRetryRealFailures(t *testing.T) {
 }
 
 func TestInitRunDoltConfigGetRetriesSlowProbeOnLoadedHost(t *testing.T) {
-	stubInitProbeBudgets(t, []time.Duration{300 * time.Millisecond, 10 * time.Second})
+	// The first budget cuts the first attempt. The retry's budget is the hang
+	// budget, because the retry only has to outlast the answering exec, and
+	// nothing here asserts how long that takes.
+	stubInitProbeBudgets(t, []time.Duration{300 * time.Millisecond, hangBudget})
 	binDir := t.TempDir()
-	marker := filepath.Join(binDir, "first-call-done")
+	retryStarted := filepath.Join(binDir, "retry-started")
 	doltPath := filepath.Join(binDir, "dolt")
 	script := "#!/bin/sh\n" +
-		"if [ ! -e " + shellQuotePOSIXPath(marker) + " ]; then\n" +
-		"  : > " + shellQuotePOSIXPath(marker) + "\n" +
+		"if [ ! -e " + shellQuotePOSIXPath(retryStarted) + " ]; then\n" +
 		"  exec sleep 30\n" +
 		"fi\n" +
 		"echo 'Test User'\n"
@@ -1392,6 +1394,16 @@ func TestInitRunDoltConfigGetRetriesSlowProbeOnLoadedHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// The fake cannot tell which attempt runs it, because the cut can kill the
+	// first attempt before its script starts. The test creates retry-started
+	// from the notice runInitProbeWithRetry prints before a retry, so only the
+	// retry answers, however far the first attempt got before the cut.
+	initProbeNotice = &capWriter{fn: func([]byte) {
+		if err := os.WriteFile(retryStarted, nil, 0o644); err != nil {
+			t.Fatalf("creating %s: %v", retryStarted, err)
+		}
+	}}
 
 	value, err := initRunDoltConfigGet(context.Background(), "user.name")
 	if err != nil {
