@@ -172,11 +172,11 @@ func (k kubectlCLI) listRecords() ([]*podRecord, error) {
 // locked runs fn under the host lock after reconciling every pod of the
 // namespace (the emulated kubelet acts whenever the API is used).
 func (k kubectlCLI) locked(fn func() int) int {
-	unlock, err := k.host.Lock()
+	held, err := k.host.Lock()
 	if err != nil {
 		return k.fail(1, "kubectl (emulated): %v", err)
 	}
-	defer unlock()
+	defer held.Close() //nolint:errcheck // releasing the host lock
 	recs, err := k.listRecords()
 	if err != nil {
 		return k.fail(1, "kubectl (emulated): %v", err)

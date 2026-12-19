@@ -318,12 +318,12 @@ func withCitySessionIdentifierLock(cityPath, identifier string, fn func() error)
 	if err != nil {
 		return fmt.Errorf("opening session identifier lock: %w", err)
 	}
-	defer f.Close() //nolint:errcheck // best-effort cleanup
-	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, Label: lockPath})
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, Label: lockPath})
 	if err != nil {
+		f.Close() //nolint:errcheck // best-effort cleanup
 		return fmt.Errorf("locking session identifier %q: %w", identifier, err)
 	}
-	defer lock.Release() //nolint:errcheck // best-effort unlock
+	defer held.Close() //nolint:errcheck // best-effort unlock
 	return fn()
 }
 

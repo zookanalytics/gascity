@@ -24,6 +24,7 @@ import (
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // The bd trust policy for split cities: gc bd's allowlist is pinned to bd
@@ -182,11 +183,11 @@ func lockBdTrustCache(cityPath string) (func(), error) {
 	}
 	deadline := time.Now().Add(bdWalkDeadline + 30*time.Second)
 	for {
-		release, busy, err := tryLockBdTrustCacheFile(f)
+		held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
 		if err == nil {
-			return release, nil
+			return func() { _ = held.Close() }, nil
 		}
-		if !busy {
+		if !errors.Is(err, filelock.ErrBusy) {
 			_ = f.Close()
 			return nil, fmt.Errorf("locking %s: %w", path, err)
 		}

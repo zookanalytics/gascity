@@ -15,7 +15,7 @@ import (
 // is acquired with flock(LOCK_EX) so supervisor ticks and stage-2 pre-start
 // commands cannot interleave read-modify-write against the same file.
 //
-// Lock files persist across runs (the flock is released when the fd closes);
+// Lock files persist across runs (releasing the lock leaves its file in place);
 // they are small (a single process PID written on first acquire) and reused
 // on subsequent runs, so no cleanup path is required.
 //
@@ -35,13 +35,13 @@ func withTargetLock(lockRoot, provider, target string, fn func() error) error {
 	if err != nil {
 		return fmt.Errorf("opening lock %s: %w", lockPath, err)
 	}
-	defer f.Close() //nolint:errcheck // lock released on close
-	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, Label: lockPath})
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, Label: lockPath})
 	if err != nil {
+		_ = f.Close()
 		return fmt.Errorf("locking %s: %w", lockPath, err)
 	}
 	defer func() {
-		_ = lock.Release()
+		_ = held.Close()
 	}()
 	return fn()
 }

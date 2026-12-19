@@ -3,8 +3,6 @@
 package main
 
 import (
-	"errors"
-	"os"
 	"os/exec"
 	"syscall"
 
@@ -27,19 +25,6 @@ func statBdBinaryFile(abs string) (bdBinaryID, error) {
 		MTime: st.Mtim.Nano(),
 		CTime: st.Ctim.Nano(),
 	}, nil
-}
-
-// tryLockBdTrustCacheFile takes f's exclusive lock without blocking and
-// returns the function that releases it and closes f. busy reports that
-// another holder has the lock.
-func tryLockBdTrustCacheFile(f *os.File) (release func(), busy bool, err error) {
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, errors.Is(err, syscall.EWOULDBLOCK), err
-	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, false, nil
 }
 
 // cancelBdCommandAsGroup starts cmd in its own process group and makes its
