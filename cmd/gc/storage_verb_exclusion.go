@@ -51,6 +51,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 const (
@@ -162,7 +163,7 @@ type storageVerbScope struct {
 // `gc storage preflight` runs the same ones. It refuses on each that stopping
 // the city does not lift, and reports the rest: the registration and the
 // running sessions, which taking the window ends.
-func acquireStorageVerbExclusion(request storageOperatorRequest, scope storageVerbScope) (*os.File, error) {
+func acquireStorageVerbExclusion(request storageOperatorRequest, scope storageVerbScope) (*filelock.File, error) {
 	cityPath := request.CityPath
 	if err := storageVerbRemoteStageRefusal(cityPath); err != nil {
 		return nil, err

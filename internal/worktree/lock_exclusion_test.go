@@ -1,12 +1,11 @@
-//go:build !windows
-
 package worktree
 
 import (
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // TestPathLockIsExclusive proves the lock actually excludes, using a
@@ -27,28 +26,29 @@ func TestPathLockIsExclusive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lockPath: %v", err)
 	}
-	if err := tryFlock(t, lockFile); err == nil {
+	if err := tryLock(t, lockFile); err == nil {
 		held.unlock()
 		t.Fatal("a second acquisition succeeded while the lock was held")
 	}
 
 	held.unlock()
-	if err := tryFlock(t, lockFile); err != nil {
+	if err := tryLock(t, lockFile); err != nil {
 		t.Fatalf("acquisition after release failed: %v", err)
 	}
 }
 
-// tryFlock attempts a non-blocking exclusive lock on an already-derived lock
+// tryLock attempts a non-blocking exclusive lock on an already-derived lock
 // file and releases it again on success.
-func tryFlock(t *testing.T, lockFile string) error {
+func tryLock(t *testing.T, lockFile string) error {
 	t.Helper()
 	f, err := os.OpenFile(lockFile, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatalf("opening lock file %q: %v", lockFile, err)
 	}
 	defer func() { _ = f.Close() }()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: lockFile})
+	if err != nil {
 		return err
 	}
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return lock.Release()
 }

@@ -4,8 +4,6 @@ go_library(
     name = "suspensionstate",
     srcs = [
         "fence.go",
-        "fence_unix.go",
-        "fence_windows.go",
         "suspensionstate.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/suspensionstate",
@@ -13,12 +11,8 @@ go_library(
     deps = [
         "//internal/citylayout",
         "//internal/fsys",
-    ] + select({
-        "@rules_go//go/platform:windows": [
-            "@org_golang_x_sys//windows",
-        ],
-        "//conditions:default": [],
-    }),
+        "//internal/platform/filelock",
+    ],
 )
 
 go_test(

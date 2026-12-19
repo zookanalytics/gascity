@@ -250,6 +250,9 @@ func TestMain(m *testing.M) {
 	// Infrastructure spawns never probe the host's systemd user manager from
 	// tests; tests that exercise scoping install a fake (infra_scope_test.go).
 	disableInfraScopeForTests()
+	// Before the testscript branch, so the gc and bd children it re-executes
+	// give lsof the same deadline as the tests do.
+	boundLsofProbesByHangBudgetForTests()
 
 	// testscript re-executes the test binary as "gc" or "bd" for each txtar
 	// command. On that path we must not create a new temp root — the parent
@@ -419,6 +422,9 @@ func newTestscriptParams(t *testing.T, files ...string) testscript.Params {
 	params := testscript.Params{
 		Dir:         "testdata",
 		WorkdirRoot: shortSocketTempDir(t, "gc-testscript-"),
+		Cmds: map[string]func(ts *testscript.TestScript, neg bool, args []string){
+			"wait-controller": testscriptWaitController,
+		},
 		Setup: func(env *testscript.Env) error {
 			gcHome := filepath.Join(env.WorkDir, ".gc-home")
 			runtimeDir := filepath.Join(env.WorkDir, ".xdg-runtime")
@@ -438,6 +444,21 @@ func newTestscriptParams(t *testing.T, files ...string) testscript.Params {
 		params.Files = append([]string(nil), files...)
 	}
 	return params
+}
+
+// testscriptWaitController is the scripts' wait-controller command, the
+// script form of waitForController. It waits within the hang budget until the
+// controller of the city at args[0] answers a ping. controllerAlive dials the
+// socket controllerSocketPath gives, the one the controller listens on, so a
+// script holds no copy of that path's rule.
+func testscriptWaitController(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: wait-controller <city-dir>")
+	}
+	cityPath := ts.MkAbs(args[0])
+	if !pollWithinHangBudget(func() bool { return controllerAlive(cityPath) != 0 }) {
+		ts.Fatalf("controller did not answer a ping on %s within the hang budget (%s)", controllerSocketPath(cityPath), hangBudget)
+	}
 }
 
 // --- gc version ---

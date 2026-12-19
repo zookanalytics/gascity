@@ -407,12 +407,12 @@ func WithLock(ctx context.Context, cityPath, scopeRef, sourceBeadID string, fn f
 	if err != nil {
 		return fmt.Errorf("open source workflow lock: %w", err)
 	}
-	defer f.Close() //nolint:errcheck // best-effort cleanup
-	lock, err := lockFile(ctx, f, sourceBeadID)
+	held, err := lockFile(ctx, f, sourceBeadID)
 	if err != nil {
+		f.Close() //nolint:errcheck // best-effort cleanup
 		return err
 	}
-	defer lock.Release() //nolint:errcheck // best-effort unlock
+	defer held.Close() //nolint:errcheck // best-effort unlock
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -465,15 +465,17 @@ func (l *localLock) Unlock() {
 	l.token <- struct{}{}
 }
 
-func lockFile(ctx context.Context, f *os.File, sourceBeadID string) (*filelock.Lock, error) {
+// lockFile takes f's exclusive lock, trying again until ctx ends. On an
+// error, f is left open for the caller to close.
+func lockFile(ctx context.Context, f *os.File, sourceBeadID string) (*filelock.File, error) {
 	for {
-		lock, err := filelock.Acquire(f, filelock.Options{
+		held, err := filelock.AcquireFile(f, filelock.Options{
 			Mode:        filelock.Exclusive,
 			NonBlocking: true,
 			Label:       f.Name(),
 		})
 		if err == nil {
-			return lock, nil
+			return held, nil
 		}
 		if !errors.Is(err, filelock.ErrBusy) {
 			return nil, fmt.Errorf("lock source workflow %q: %w", sourceBeadID, err)

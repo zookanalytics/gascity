@@ -192,7 +192,11 @@ jobs:
     # A fork runs the hermetic toolchain and its tests on this runner, so the
     # runner is on the workers' release, as bazel.yml's header says.
     runs-on: ${{ github.repository_owner_id == '255961667' && (needs.gate.outputs.mode == 'remote' && 'blacksmith-2vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404') || 'ubuntu-24.04' }}
-    timeout-minutes: 45
+    # Mode local runs the review-formula tests one at a time (the bazel test
+    # step below), which takes up to about 50 minutes with setup on the fork's
+    # GitHub-hosted runner. 75 leaves room for one test to run to its own
+    # --test_timeout.
+    timeout-minutes: ${{ needs.gate.outputs.mode == 'local' && 75 || 45 }}
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
@@ -246,10 +250,23 @@ jobs:
           sudo apt-get install -y -qq tmux lsof openssh-client
       - name: Create Bazel test tmpdir
         run: mkdir -p /tmp/bt
+      # Mode local is a fork repository's own CI, which runs this job on the
+      # GitHub-hosted runner above, with 4 vCPUs. Bazel's default there starts
+      # one test per CPU, so four review-formula cities would run at once,
+      # each with its own supervisor and Dolt server, and gc's own bounds on
+      # gc init and on gc sling's graph apply would expire first. One test at
+      # a time gives each city the whole runner. Modes cache and remote keep
+      # the default: they run on the 16-vCPU runner or on the farm.
       - name: bazel test (review formulas)
         if: steps.worker-env.outputs.pin-moved != 'true'
+        env:
+          MODE: ${{ needs.gate.outputs.mode }}
         run: |
-          bazel test --config=ci --config=integration-review-formulas --keep_going \
+          local_jobs=()
+          if [ "$MODE" = local ]; then
+            local_jobs=(--local_test_jobs=1)
+          fi
+          bazel test --config=ci --config=integration-review-formulas --keep_going "${local_jobs[@]}" \
             //test/integration:integration_test
       - name: Upload test logs
         if: failure()

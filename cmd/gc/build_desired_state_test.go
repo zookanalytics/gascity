@@ -3258,11 +3258,10 @@ func TestPrepareTemplateResolution_NormalizesStagedCodexHooks(t *testing.T) {
 		t.Fatalf("precondition: session-start staging should leave an unbound codex hooks file")
 	}
 
-	// The tick must converge it. Upstream's staging comment asserts "the next
-	// tick converges it", but hooks.Install is gated on install_agent_hooks,
+	// The tick must converge it. hooks.Install is gated on install_agent_hooks,
 	// which this agent (the live shape) does not declare — so without the
-	// normalizer no writer runs on the tick and the drift is permanent, not
-	// transient (gc-beez).
+	// normalizer no writer runs on the tick and the drift is permanent
+	// (gc-beez).
 	bp := newAgentBuildParams("test-city", cityDir, cfg, runtime.NewFake(), time.Now().UTC(), nil, io.Discard)
 	prepareTemplateResolution(bp, &cfg.Agents[0], "myrig/polecat-codex", io.Discard)
 

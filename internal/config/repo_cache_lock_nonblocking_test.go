@@ -1,36 +1,37 @@
-//go:build !windows
-
 package config
 
 import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // holdRepoCacheLock takes mode on the cache root's lock file and releases it
 // when the test ends. It returns the root so callers can pass it straight to
 // the helper under test.
-func holdRepoCacheLock(t *testing.T, mode int) string {
+func holdRepoCacheLock(t *testing.T, mode filelock.Mode) string {
 	t.Helper()
 	root := t.TempDir()
-	lockFile, err := os.OpenFile(filepath.Join(root, repoCacheLockName), os.O_CREATE|os.O_RDWR, 0o644)
+	lockPath := filepath.Join(root, repoCacheLockName)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatalf("open lock file: %v", err)
 	}
-	t.Cleanup(func() { lockFile.Close() }) //nolint:errcheck
-	if err := syscall.Flock(int(lockFile.Fd()), mode); err != nil {
-		t.Fatalf("Flock(%d): %v", mode, err)
+	held, err := filelock.AcquireFile(lockFile, filelock.Options{Mode: mode, Label: lockPath})
+	if err != nil {
+		lockFile.Close() //nolint:errcheck
+		t.Fatalf("Acquire(%d): %v", mode, err)
 	}
-	t.Cleanup(func() { syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }) //nolint:errcheck
+	t.Cleanup(func() { held.Close() }) //nolint:errcheck
 	return root
 }
 
 func TestTryWithRepoCacheReadLockReportsBusyWithoutWaiting(t *testing.T) {
-	root := holdRepoCacheLock(t, syscall.LOCK_EX)
+	root := holdRepoCacheLock(t, filelock.Exclusive)
 
 	called := false
 	done := make(chan error, 1)
@@ -80,7 +81,7 @@ func TestTryWithRepoCacheReadLockRunsWhenLockIsFree(t *testing.T) {
 // that would refuse every concurrent reader and quietly disable pack
 // discovery whenever any other gc process is reading the cache.
 func TestTryWithRepoCacheReadLockSharesWithOtherReaders(t *testing.T) {
-	root := holdRepoCacheLock(t, syscall.LOCK_SH)
+	root := holdRepoCacheLock(t, filelock.Shared)
 
 	called := false
 	if err := TryWithRepoCacheReadLock(root, func() error {

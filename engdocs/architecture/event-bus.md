@@ -36,6 +36,15 @@ tailing, and audit logging without coupling producers to consumers.
   returned to callers. Used by subsystems that only need to emit events.
   Defined in `internal/events/events.go`.
 
+- **AckRecorder**: The optional extension of `Recorder` for an
+  acknowledged append. Its `RecordAck` reports whether the event reached
+  the log, which `Record` never does, so a caller that must not act on an
+  event that may have been lost records it through `RecordAck`. The
+  append is not fsynced, so an OS crash can still lose an acknowledged
+  event. Not every `Recorder` implements it, and its doc comment says
+  what a caller does with one that does not. Defined in
+  `internal/events/events.go`.
+
 - **Watcher**: A cursor that yields events one at a time. Created by
   `Provider.Watch(ctx, afterSeq)`. Blocks on `Next()` until a new event
   arrives, the context is canceled, or the watcher is closed. Defined in
@@ -147,6 +156,10 @@ Next() loop:
   sub-interface. Single method `Record(Event)` with best-effort
   semantics.
 
+- **`AckRecorder`** (`internal/events/events.go`) -- The optional
+  extension of `Recorder` that adds `RecordAck(Event) error`, the
+  acknowledged append.
+
 - **`Filter`** (`internal/events/reader.go`) -- Query predicate for
   List and ReadFiltered. Zero values are ignored; non-zero fields are
   ANDed.
@@ -175,9 +188,12 @@ are enforced by the conformance suite in
    the provider fills it with the current time. An explicit non-zero Ts
    is preserved.
 
-5. **Record is best-effort.** Recording errors are logged to stderr but
-   never returned to callers. The caller's operation must not fail
-   because event recording failed.
+5. **Record is best-effort.** `Record` logs a recording error to stderr
+   and never returns it, so an operation that records through `Record`
+   must not fail because recording failed. A caller that must not act on
+   an event that may have been lost records through `RecordAck`
+   (`AckRecorder`) instead, and may fail its operation on the error
+   `RecordAck` returns.
 
 6. **Events are immutable once recorded.** There is no Update or Delete
    operation. In `FileRecorder`, rotation moves recorded events into
@@ -242,7 +258,7 @@ are enforced by the conformance suite in
 
 | Path | Description |
 |---|---|
-| `internal/events/events.go` | Event struct, Recorder interface, Provider interface, Watcher interface, event type constants, Discard sentinel |
+| `internal/events/events.go` | Event struct, Recorder interface, AckRecorder interface, Provider interface, Watcher interface, event type constants, Discard sentinel |
 | `internal/events/recorder.go` | FileRecorder: JSONL file-backed Provider with O_APPEND + mutex; fileWatcher with 250ms polling |
 | `internal/events/reader.go` | Filter struct, ReadAll, ReadFiltered, ReadLatestSeq, ReadFrom (byte-offset incremental reading) |
 | `internal/events/fake.go` | Fake: in-memory Provider for testing with channel-based watcher notification; FailFake: error-returning variant |

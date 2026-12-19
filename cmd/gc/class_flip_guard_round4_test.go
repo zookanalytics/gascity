@@ -276,7 +276,7 @@ func TestGcBdRefusalsNeverAdviseRawBd(t *testing.T) {
 		}
 	}
 	fset := token.NewFileSet()
-	for _, name := range []string{"bd_split_allowlist.go", "bd_split_judges.go", "class_flip_guard.go", "cmd_bd.go", "bd_inventory_trust.go", "doctor_bd_inventory.go", "cmd_bd_by_id.go"} {
+	for _, name := range []string{"bd_split_allowlist.go", "bd_split_judges.go", "class_flip_guard.go", "cmd_bd.go", "bd_inventory_trust.go", "doctor_bd_inventory.go", "cmd_bd_by_id.go", "bd_where.go"} {
 		f, err := parser.ParseFile(fset, name, nil, 0)
 		if err != nil {
 			t.Fatal(err)

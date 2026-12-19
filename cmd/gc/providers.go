@@ -85,15 +85,18 @@ var (
 // tmuxConfigFromSession converts a config.SessionConfig into a
 // sessiontmux.Config with resolved durations and defaults. If the
 // config has no explicit socket name, cityName is used. cityPath, when set,
-// supplies the runtime root for per-session start-crash diagnostics.
+// supplies the runtime root for per-session start-crash diagnostics and the
+// city a start binds the managed Codex hook commands it stages to.
 func tmuxConfigFromSession(sc config.SessionConfig, cityName, cityPath string) sessiontmux.Config {
 	socketName := sc.Socket
 	if socketName == "" {
 		socketName = cityName
 	}
 	var runtimeDir string
+	var finishStaging func(runtime.Config) error
 	if cityPath != "" {
 		runtimeDir = citylayout.RuntimePath(cityPath)
+		finishStaging = normalizeStartStagedCodexHooks(cityPath)
 	}
 	// Every city's leaf gets the shadow sink; the leaf hands it out only
 	// while its live switch is shadow (a reload publishes the switch to a
@@ -121,6 +124,7 @@ func tmuxConfigFromSession(sc config.SessionConfig, cityName, cityPath string) s
 		SocketName:          socketName,
 		RuntimeDir:          runtimeDir,
 		ProgramStatus:       sc.ProgramStatusMode(),
+		FinishStaging:       finishStaging,
 	}
 }
 
