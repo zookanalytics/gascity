@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/formulatest"
+	beadslib "github.com/steveyegge/beads"
 )
 
 // TestBuildRecipeApplyPlanBugReportFlowV2 checks that the plan built
@@ -622,40 +623,67 @@ func TestInstantiateGraphApplyIncludesExternalDeps(t *testing.T) {
 	assertGraphPlanEdgeCount(t, store.plan, "wf.step", "", blocker.ID, "blocks", 1)
 }
 
-func TestInstantiateRetriesTransientGraphApplyOnce(t *testing.T) {
-	store := &graphApplySpyStore{
-		MemStore: beads.NewMemStore(),
-		errs: []error{
-			fmt.Errorf("bd create --graph: exit status 1: [mysql] packets.go:58 read tcp 127.0.0.1:41442->127.0.0.1:50546: i/o timeout: graph create: adding edge bd-1->bd-2: failed to check for dependency cycle: invalid connection"),
-			nil,
-		},
-	}
-	prev := IsGraphApplyEnabled()
-	SetGraphApplyEnabled(true)
-	t.Cleanup(func() { SetGraphApplyEnabled(prev) })
-	recipe := &formula.Recipe{
-		Name: "wf",
-		Steps: []formula.RecipeStep{
-			{ID: "wf", Title: "Workflow", Type: "task", IsRoot: true, Metadata: map[string]string{"gc.kind": "workflow"}},
-			{ID: "wf.step", Title: "Work", Type: "task"},
-		},
-		Deps: []formula.RecipeDep{
-			{StepID: "wf.step", DependsOnID: "wf", Type: "parent-child"},
-		},
-	}
+// doltSerializationFailure is Dolt's error for a transaction it refused at
+// commit because another client's committed transaction conflicts with it.
+const doltSerializationFailure = "Error 1213 (40001): serialization failure: this transaction conflicts with a committed transaction from another client, try restarting transaction."
 
-	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), recipe, Options{})
-	if err != nil {
-		t.Fatalf("Instantiate: %v", err)
+// bdGraphSerializationConflict is gc's error for a bd create --graph that Dolt
+// refused for a serialization conflict once bd's own commit-retry budget ran
+// out, as a failed gc sling printed it.
+const bdGraphSerializationConflict = "bd create --graph: exit status 1: Error: graph create: " + doltSerializationFailure
+
+// nativeGraphIndeterminateConflict returns the error of a native graph apply
+// whose regular commit landed before its ignored-table commit lost a
+// serialization race. Its shape is the one beads' finishDoltTransaction
+// (internal/storage/dolt) gives it, wrapped as
+// NativeDoltStore.ApplyGraphPlanWithStorage wraps it.
+func nativeGraphIndeterminateConflict() error {
+	return fmt.Errorf("native graph apply: %w",
+		fmt.Errorf("sql commit (ignored, regular already committed): %w: %w", errors.New(doltSerializationFailure), beadslib.ErrCommitIndeterminate))
+}
+
+func TestInstantiateRetriesTransientGraphApplyOnce(t *testing.T) {
+	tests := []struct {
+		name  string
+		first error
+	}{
+		{name: "dropped connection", first: fmt.Errorf("bd create --graph: exit status 1: [mysql] packets.go:58 read tcp 127.0.0.1:41442->127.0.0.1:50546: i/o timeout: graph create: adding edge bd-1->bd-2: failed to check for dependency cycle: invalid connection")},
+		{name: "serialization conflict", first: errors.New(bdGraphSerializationConflict)},
 	}
-	if store.calls != 2 {
-		t.Fatalf("ApplyGraphPlan calls = %d, want 2", store.calls)
-	}
-	if result.RootID != "bd-1" {
-		t.Fatalf("RootID = %q, want graph apply ID bd-1", result.RootID)
-	}
-	if n := beadCount(t, store); n != 0 {
-		t.Fatalf("the bead-by-bead pour wrote %d beads after the retry succeeded", n)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &graphApplySpyStore{
+				MemStore: beads.NewMemStore(),
+				errs:     []error{tt.first, nil},
+			}
+			prev := IsGraphApplyEnabled()
+			SetGraphApplyEnabled(true)
+			t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+			recipe := &formula.Recipe{
+				Name: "wf",
+				Steps: []formula.RecipeStep{
+					{ID: "wf", Title: "Workflow", Type: "task", IsRoot: true, Metadata: map[string]string{"gc.kind": "workflow"}},
+					{ID: "wf.step", Title: "Work", Type: "task"},
+				},
+				Deps: []formula.RecipeDep{
+					{StepID: "wf.step", DependsOnID: "wf", Type: "parent-child"},
+				},
+			}
+
+			result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), recipe, Options{})
+			if err != nil {
+				t.Fatalf("Instantiate: %v", err)
+			}
+			if store.calls != 2 {
+				t.Fatalf("ApplyGraphPlan calls = %d, want 2", store.calls)
+			}
+			if result.RootID != "bd-1" {
+				t.Fatalf("RootID = %q, want graph apply ID bd-1", result.RootID)
+			}
+			if n := beadCount(t, store); n != 0 {
+				t.Fatalf("the bead-by-bead pour wrote %d beads after the retry succeeded", n)
+			}
+		})
 	}
 }
 
@@ -668,6 +696,7 @@ func TestInstantiateReturnsGraphApplyErrorWithNoBeadByBeadPour(t *testing.T) {
 	doltTimeout := errors.New("bd create --graph: exit status 1: [mysql] packets.go:58 read tcp 127.0.0.1:41442->127.0.0.1:50546: i/o timeout: graph create: adding edge bd-1->bd-2: failed to check for dependency cycle: invalid connection")
 	cycleCheckTimeout := errors.New("adding edge ga-wisp-f5tz43->ga-wisp-oog3my: failed to check for dependency cycle: context deadline exceeded")
 	missingIDs := errors.New("bd create --graph: graph apply result missing IDs for keys: wf.step")
+	serializationConflict := errors.New(bdGraphSerializationConflict)
 	tests := []struct {
 		name string
 		errs []error
@@ -675,6 +704,7 @@ func TestInstantiateReturnsGraphApplyErrorWithNoBeadByBeadPour(t *testing.T) {
 	}{
 		{name: "bd create --graph loses its Dolt connection twice", errs: []error{doltTimeout, doltTimeout}, want: doltTimeout},
 		{name: "native cycle check times out twice", errs: []error{cycleCheckTimeout, cycleCheckTimeout}, want: cycleCheckTimeout},
+		{name: "bd create --graph loses a serialization race twice", errs: []error{serializationConflict, serializationConflict}, want: serializationConflict},
 		{name: "retry fails with an error that is not transient", errs: []error{doltTimeout, missingIDs}, want: missingIDs},
 	}
 	for _, tt := range tests {
@@ -742,10 +772,91 @@ func TestInstantiateDoesNotRetryNonTransientGraphApplyError(t *testing.T) {
 	}
 }
 
+// TestInstantiateDoesNotRetryAnIndeterminateGraphCommit pins that a batch whose
+// commit result is unknown ends the pour after one apply, even when the cause
+// it wraps is a serialization conflict: its graph may have landed, and a
+// retry would pour a second run beside it.
+func TestInstantiateDoesNotRetryAnIndeterminateGraphCommit(t *testing.T) {
+	store := &graphApplySpyStore{
+		MemStore: beads.NewMemStore(),
+		errs:     []error{nativeGraphIndeterminateConflict(), nil},
+	}
+	prev := IsGraphApplyEnabled()
+	SetGraphApplyEnabled(true)
+	t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+	recipe := &formula.Recipe{
+		Name: "wf",
+		Steps: []formula.RecipeStep{
+			{ID: "wf", Title: "Workflow", Type: "task", IsRoot: true, Metadata: map[string]string{"gc.kind": "workflow"}},
+			{ID: "wf.step", Title: "Work", Type: "task"},
+		},
+		Deps: []formula.RecipeDep{
+			{StepID: "wf.step", DependsOnID: "wf", Type: "parent-child"},
+		},
+	}
+
+	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), recipe, Options{})
+	if !errors.Is(err, beadslib.ErrCommitIndeterminate) {
+		t.Fatalf("Instantiate error = %v, want the indeterminate commit", err)
+	}
+	if result != nil {
+		t.Fatalf("Instantiate result = %+v, want nil", result)
+	}
+	if store.calls != 1 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 1", store.calls)
+	}
+	if n := beadCount(t, store); n != 0 {
+		t.Fatalf("the bead-by-bead pour wrote %d beads after an indeterminate batch commit", n)
+	}
+}
+
 func TestIsTransientGraphApplyErrorTreatsCommandTimeoutAsTransient(t *testing.T) {
 	err := fmt.Errorf("bd create --graph: timed out after 45s")
 	if !isTransientGraphApplyError(err) {
 		t.Fatalf("isTransientGraphApplyError(%v) = false, want true", err)
+	}
+}
+
+// TestIsTransientGraphApplyErrorTreatsSerializationConflictAsTransient pins that
+// a graph apply refused for a serialization conflict, which committed nothing,
+// is retried, whether bd's CLI or the native store applied it. The same
+// conflict outside a graph apply is not this classifier's to judge.
+func TestIsTransientGraphApplyErrorTreatsSerializationConflictAsTransient(t *testing.T) {
+	tests := []struct {
+		err  error
+		want bool
+	}{
+		{err: errors.New(bdGraphSerializationConflict), want: true},
+		{err: fmt.Errorf("native graph apply: %w", errors.New(doltSerializationFailure)), want: true},
+		{err: errors.New("bd update: exit status 1: Error: " + doltSerializationFailure), want: false},
+	}
+	for _, tt := range tests {
+		if got := isTransientGraphApplyError(tt.err); got != tt.want {
+			t.Errorf("isTransientGraphApplyError(%q) = %v, want %v", tt.err, got, tt.want)
+		}
+	}
+}
+
+// TestIsTransientGraphApplyErrorNeverRetriesAnIndeterminateCommit pins that a
+// graph apply error wrapping the beads library's indeterminate-commit sentinel
+// is not retried, whatever cause it wraps, because its graph may have landed.
+// The lost connection has the shape beads' wrapSQLCommitError
+// (internal/storage/dolt) gives a batch commit that got no answer.
+func TestIsTransientGraphApplyErrorNeverRetriesAnIndeterminateCommit(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "serialization conflict after the regular commit", err: nativeGraphIndeterminateConflict()},
+		{name: "connection lost at the batch commit", err: fmt.Errorf("native graph apply: %w",
+			fmt.Errorf("commit write tx: %w: %w", errors.New("invalid connection"), beadslib.ErrCommitIndeterminate))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if isTransientGraphApplyError(tt.err) {
+				t.Errorf("isTransientGraphApplyError(%q) = true, want false", tt.err)
+			}
+		})
 	}
 }
 

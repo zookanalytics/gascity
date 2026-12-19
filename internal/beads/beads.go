@@ -46,6 +46,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
+	beadslib "github.com/steveyegge/beads"
 )
 
 // ErrNotFound is returned when a bead ID does not exist in the store.
@@ -126,6 +127,13 @@ var ErrStoreUnavailable = errors.New("bead store unavailable")
 // is BdStore's staged Tx apply, which reads each update back before the next
 // write (waitForUpdateProjection). Check with errors.Is.
 var ErrWriteUnconfirmed = errors.New("bead write committed but its read-back was not confirmed")
+
+// ErrCommitIndeterminate is the beads library's mark on a write error whose
+// durable outcome is unknown. The write may have landed, so a retry layer
+// must not treat any cause such an error wraps as transient. It is the
+// library's own sentinel, so it matches what the native store returns. Check
+// with errors.Is.
+var ErrCommitIndeterminate = beadslib.ErrCommitIndeterminate
 
 // ErrParentProjectionSuperseded reports that a parent update was overtaken by a
 // concurrent reparent before the caller's projection wait could converge.
@@ -759,8 +767,11 @@ func IsCASRetriesExhausted(err error) bool {
 // IsRetryableConflict reports whether err is a store write conflict that is
 // known not to have committed, so that repeating the request is safe: a
 // Dolt/MySQL serialization conflict, or a *CASRetriesExhaustedError. Ambiguous
-// connection failures (i/o timeout, invalid connection, an indeterminate
-// commit) are deliberately not retryable: the write may have landed.
+// connection failures (i/o timeout, invalid connection) are deliberately not
+// retryable: the write may have landed. It recognizes a serialization conflict
+// by its text, so it also reports one that ErrCommitIndeterminate wraps, whose
+// write may have landed. A caller that must not repeat such a write checks
+// ErrCommitIndeterminate first.
 // A bare ErrVersionMismatch is the conditional writers' fence, not exhaustion,
 // and is not retryable either.
 func IsRetryableConflict(err error) bool {

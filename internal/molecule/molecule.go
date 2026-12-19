@@ -869,11 +869,15 @@ func attachStepRefs(step formula.RecipeStep) []string {
 //
 // When graph apply is enabled, the store is a beads.GraphApplyStore and
 // DeferAssignees is unset, the recipe is written as one batch, which leaves
-// the whole graph or none of it. A transient batch error (a timeout or a
-// dropped connection) is retried once after a short wait. Any other batch
-// error, and the retry's error, is returned with no bead written one at a
-// time: a batch that timed out may still have committed, and a pour that
-// stops part way leaves part of a run behind.
+// the whole graph or none of it. A transient batch error (a timeout, a
+// dropped connection, or a write conflict the store reports as uncommitted,
+// such as Dolt's serialization failure) is retried once after a short wait.
+// A batch error that wraps beads.ErrCommitIndeterminate is returned without
+// that retry, because its graph may have landed and a retry would pour a
+// second run beside it. Any other batch error, and the retry's error, is
+// returned with no bead written one at a time: a batch that timed out may
+// still have committed, and a pour that stops part way leaves part of a run
+// behind.
 //
 // Otherwise steps are created one at a time, in order (root first, then
 // children depth-first), and dependencies are wired after all beads exist.
