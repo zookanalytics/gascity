@@ -11,6 +11,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/testutil"
+	"github.com/gastownhall/gascity/test/toolhome"
 )
 
 // gcEnvVars lists the GC_* identity and session-routing variables that
@@ -81,7 +82,7 @@ var inheritedCityRoutingEnvVars = []string{
 	"GC_RUNTIME_EPOCH",
 }
 
-// clearGCEnv clears inherited GC, BEADS, and DOLT state for the duration of
+// clearGCEnv clears inherited gc, bd and dolt state for the duration of
 // the test, preventing host session state from redirecting temp fixtures into
 // live city, rig, or beads stores. GC_HOME is isolated to a temp dir because
 // supervisor registry code fails closed when tests leave it empty.
@@ -157,6 +158,7 @@ func testClearProcessLiveEnvForTestsScrub(t *testing.T) {
 		t.Setenv(key, os.Getenv(key))
 	}
 	cleared := []string{
+		"BD_DOLT_SHARED_SERVER",
 		"BEADS_ACTOR",
 		"BEADS_DIR",
 		"DOLT_CONFIG_PATH",
@@ -171,6 +173,7 @@ func testClearProcessLiveEnvForTestsScrub(t *testing.T) {
 		"GC_SUPERVISOR_SYSTEMD_UNIT",
 	}
 	preserved := []string{
+		"BD_PROVIDER_OWNED_LIFECYCLE_TEST_BIN",
 		"DOLT_DISABLE_EVENT_FLUSH",
 		"GC_FAST_UNIT",
 		"GC_HERDR_LIVE_TESTS",
@@ -231,7 +234,8 @@ func liveEnvKeysForTests() []string {
 		if !ok || preserveTestControlEnv(k) {
 			continue
 		}
-		if strings.HasPrefix(k, "GC_") || strings.HasPrefix(k, "BEADS_") || strings.HasPrefix(k, "DOLT_") {
+		// A gc session exports bd's BD_* variables as well as its BEADS_* ones.
+		if strings.HasPrefix(k, "GC_") || toolhome.IsBeadsVar(k) || strings.HasPrefix(k, "DOLT_") {
 			keys[k] = struct{}{}
 		}
 	}
@@ -254,6 +258,10 @@ func preserveTestControlEnv(key string) bool {
 		// forks a detached `dolt send-metrics`. The DOLT_ prefix scrub below would
 		// otherwise strip it before sanitizedBaseEnv could hand it to a child.
 		key == "DOLT_DISABLE_EVENT_FLUSH" ||
+		// Names the bd that TestGcBeadsBdProviderOwnedRealLifecycleStopsOwnedProcesses
+		// drives in place of the one it would find. The BD_ prefix scrub in
+		// liveEnvKeysForTests would otherwise strip it before that test reads it.
+		key == "BD_PROVIDER_OWNED_LIFECYCLE_TEST_BIN" ||
 		// The live herdr tier's opt-in. Without it here the scrub below would
 		// strip the variable before any cmd/gc live journey could read it, so
 		// `make test-herdr-live` could never reach the journeys in this package.
