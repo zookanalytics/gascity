@@ -20,8 +20,7 @@ type Locker interface {
 // The lock file is created if it does not exist.
 type FileFlock struct {
 	path string
-	f    *os.File
-	lock *filelock.Lock
+	held *filelock.File
 }
 
 // NewFileFlock returns a new FileFlock that locks the given path.
@@ -35,28 +34,22 @@ func (fl *FileFlock) Lock() error {
 	if err != nil {
 		return fmt.Errorf("flock open: %w", err)
 	}
-	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, Label: fl.path})
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, Label: fl.path})
 	if err != nil {
 		_ = f.Close()
 		return fmt.Errorf("flock lock: %w", err)
 	}
-	fl.f = f
-	fl.lock = lock
+	fl.held = held
 	return nil
 }
 
 // Unlock releases the flock and closes the lock file.
 func (fl *FileFlock) Unlock() error {
-	if fl.f == nil {
+	if fl.held == nil {
 		return nil
 	}
-	// Unlock then close; ignore unlock error if close succeeds.
-	if fl.lock != nil {
-		_ = fl.lock.Release()
-	}
-	err := fl.f.Close()
-	fl.f = nil
-	fl.lock = nil
+	err := fl.held.Close()
+	fl.held = nil
 	return err
 }
 

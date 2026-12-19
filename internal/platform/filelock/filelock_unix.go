@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+// flock is flock(2). It is a variable so a test can interrupt a blocking wait
+// the way a signal does.
+var flock = syscall.Flock
+
 func tryAcquire(f *os.File, opts Options, nonblocking bool) (*Lock, error) {
 	mode := syscall.LOCK_SH
 	if opts.Mode == Exclusive {
@@ -18,7 +22,14 @@ func tryAcquire(f *os.File, opts Options, nonblocking bool) (*Lock, error) {
 	if nonblocking {
 		mode |= syscall.LOCK_NB
 	}
-	if err := syscall.Flock(int(f.Fd()), mode); err != nil {
+	err := flock(int(f.Fd()), mode)
+	// A signal that interrupts a blocking wait ends it with EINTR before the
+	// lock is free, so the wait starts again. A nonblocking attempt reports
+	// EINTR to its caller.
+	for !nonblocking && errors.Is(err, syscall.EINTR) {
+		err = flock(int(f.Fd()), mode)
+	}
+	if err != nil {
 		if nonblocking && (errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)) {
 			return nil, fmt.Errorf("%w: %s", ErrBusy, opts.label())
 		}

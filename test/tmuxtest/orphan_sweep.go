@@ -95,16 +95,16 @@ func aliveSentinelHeld(dir string) (exists, held bool) {
 		}
 		return true, true
 	}
-	defer f.Close() //nolint:errcheck
-	lock, err := filelock.Acquire(f, filelock.Options{
+	probe, err := filelock.AcquireFile(f, filelock.Options{
 		Mode:        filelock.Exclusive,
 		NonBlocking: true,
 		Label:       path,
 	})
 	if err != nil {
+		f.Close() //nolint:errcheck
 		return true, true
 	}
-	_ = lock.Release()
+	_ = probe.Close()
 	return true, false
 }
 

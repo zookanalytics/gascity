@@ -401,11 +401,11 @@ func (d dockerCLI) run(args []string) int {
 		}
 		mounts = append(mounts, m)
 	}
-	unlock, err := d.host.Lock()
+	held, err := d.host.Lock()
 	if err != nil {
 		return d.fail(125, "docker: %v", err)
 	}
-	defer unlock()
+	defer held.Close() //nolint:errcheck // releasing the host lock
 	c, err := d.host.Create(CreateOptions{
 		Name: name, Image: image, Labels: labelMap, Env: envList, Mounts: mounts,
 		WorkingDir: workdir, User: user, Network: network, Init: init, Cmd: cmd,
@@ -482,11 +482,11 @@ func (d dockerCLI) stop(args []string) int {
 	if err != nil || len(names) == 0 {
 		return d.fail(125, "docker stop: %v", err)
 	}
-	unlock, err := d.host.Lock()
+	held, err := d.host.Lock()
 	if err != nil {
 		return d.fail(125, "docker: %v", err)
 	}
-	defer unlock()
+	defer held.Close() //nolint:errcheck // releasing the host lock
 	code := 0
 	for _, n := range names {
 		c, err := d.host.Lookup(n)
@@ -511,11 +511,11 @@ func (d dockerCLI) rm(args []string) int {
 	if err != nil || len(names) == 0 {
 		return d.fail(125, "docker rm: %v", err)
 	}
-	unlock, err := d.host.Lock()
+	held, err := d.host.Lock()
 	if err != nil {
 		return d.fail(125, "docker: %v", err)
 	}
-	defer unlock()
+	defer held.Close() //nolint:errcheck // releasing the host lock
 	code := 0
 	for _, n := range names {
 		c, err := d.host.Lookup(n)
