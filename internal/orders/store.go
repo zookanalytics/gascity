@@ -2,6 +2,7 @@ package orders
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +55,27 @@ const (
 // metaRunTimeout is the tracking-bead metadata key that records the dispatch
 // timeout a run was launched with, as a Go duration string.
 const metaRunTimeout = "order_run_timeout"
+
+// metaRunProcess is the tracking-bead metadata key that records the process an
+// exec run's command runs as, "<pid>:<start identity>" (RunProcess).
+const metaRunProcess = "order_run_process"
+
+// RunProcess names the process an exec run's command runs as: its pid, and
+// the start identity the host gives that process (proctable.ProcessIdentity),
+// which tells it apart from a later process given the same pid. The tracking
+// bead records it once the command has started, so a reader in another
+// process, or after a controller restart, can ask the process table whether
+// the run is still going.
+type RunProcess struct {
+	PID   int
+	Start string
+}
+
+// recordable reports whether p names a process: a positive pid and a start
+// identity.
+func (p RunProcess) recordable() bool {
+	return p.PID > 0 && strings.TrimSpace(p.Start) != ""
+}
 
 // RunOutcome enumerates the terminal outcome of an order run. Each value maps
 // to a fixed label set that the dispatcher stamps on the tracking bead. The
@@ -165,6 +187,10 @@ type OrderRun struct {
 	// killed once it has gone this long. Zero means the tracking bead records
 	// none.
 	Timeout time.Duration
+	// Process is the process the run's exec command runs as, recorded once the
+	// command has started. The zero value means the bead records none: a
+	// formula run, or an exec run whose command had not started.
+	Process RunProcess
 }
 
 // State returns the feed-facing lifecycle status of the run: "failed" when the
@@ -346,6 +372,20 @@ func (s *Store) CreateRun(scoped string, opts RunOpts) (OrderRun, error) {
 func (s *Store) SetOutcome(runID string, outcome RunOutcome) error {
 	if err := s.store.Update(runID, beads.UpdateOpts{Labels: outcome.Labels()}); err != nil {
 		return fmt.Errorf("setting order run outcome on %q: %w", runID, err)
+	}
+	return nil
+}
+
+// SetProcess records on an existing tracking bead the process its run's exec
+// command runs as. It refuses a process with no pid or no start identity, which
+// would name no process, or one a later process given the same pid passes for.
+func (s *Store) SetProcess(runID string, process RunProcess) error {
+	if !process.recordable() {
+		return fmt.Errorf("recording order run process on %q: pid %d with start identity %q names no process", runID, process.PID, process.Start)
+	}
+	value := fmt.Sprintf("%d:%s", process.PID, strings.TrimSpace(process.Start))
+	if err := s.store.SetMetadata(runID, metaRunProcess, value); err != nil {
+		return fmt.Errorf("recording order run process on %q: %w", runID, err)
 	}
 	return nil
 }
@@ -561,7 +601,7 @@ func RunFromTrackingBead(b beads.Bead) (OrderRun, bool) {
 // side-effect-free, and backend-invariant (reads only bead fields), matching the
 // projection-invariance invariant. The cooldown clock (CreatedAt), open flag,
 // outcome (from labels), event cursor (max seq from labels), and run timeout
-// (from metadata) are decoded here.
+// and process (from metadata) are decoded here.
 func decodeRun(scoped string, b beads.Bead) OrderRun {
 	return OrderRun{
 		ID:        b.ID,
@@ -572,7 +612,24 @@ func decodeRun(scoped string, b beads.Bead) OrderRun {
 		Open:      b.Status != "closed",
 		Cursor:    EventCursor(MaxSeqFromLabels([][]string{b.Labels})),
 		Timeout:   runTimeoutFromMetadata(b.Metadata),
+		Process:   runProcessFromMetadata(b.Metadata),
 	}
+}
+
+// runProcessFromMetadata reads the run process SetProcess records. A value
+// that does not name a positive pid and a start identity reads as no process,
+// the same as a bead that records none.
+func runProcessFromMetadata(metadata map[string]string) RunProcess {
+	pidText, start, ok := strings.Cut(strings.TrimSpace(metadata[metaRunProcess]), ":")
+	if !ok {
+		return RunProcess{}
+	}
+	pid, err := strconv.Atoi(pidText)
+	process := RunProcess{PID: pid, Start: start}
+	if err != nil || !process.recordable() {
+		return RunProcess{}
+	}
+	return process
 }
 
 // runTimeoutFromMetadata reads the run timeout CreateRun records. A value that
