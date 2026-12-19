@@ -4011,7 +4011,13 @@ type Agent struct {
 	// or reconciler closed it, so a session that closes while no controller
 	// runs keeps its folder. Removal keeps the safety gates
 	// [daemon] auto_prune_worker_dir lists, and auto_prune_worker_dir = false
-	// keeps every session's folder.
+	// keeps every session's folder. Agents that share a work_dir must not
+	// prune it. Set prune_worker_dir = false on each of them: a pool-managed
+	// agent prunes when the setting is unset. Pruning deletes the shared
+	// folder whenever the other agent has no open session, with every file
+	// git ignores in it, such as build output and caches, and nothing reports
+	// that loss. An agent that starts in the folder while it is being removed
+	// finds it gone.
 	PruneWorkerDir *bool `toml:"prune_worker_dir,omitempty"`
 	// TmuxAlias overrides the tmux session_name for pool and factory-created
 	// manual sessions of this agent. When unset, sessions fall back to the
