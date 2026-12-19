@@ -1013,6 +1013,7 @@ func isZeroAgentConfig(cfg agentFile) bool {
 		len(cfg.InstallAgentHooks) == 0 &&
 		cfg.HooksInstalled == nil &&
 		cfg.InjectAssignedSkills == nil &&
+		cfg.PruneWorkerDir == nil &&
 		len(cfg.SessionSetup) == 0 &&
 		cfg.SessionSetupScript == "" &&
 		len(cfg.SessionLive) == 0 &&
