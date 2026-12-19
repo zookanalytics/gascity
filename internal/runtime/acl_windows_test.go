@@ -81,7 +81,7 @@ func setExplicitDACL(t *testing.T, path string, directory bool, sddl string) {
 	}
 	t.Cleanup(func() { _ = exec.Command("icacls.exe", path, "/reset").Run() })
 	got := pathDACL(t, path, directory)
-	if !strings.Contains(got, "(D;") || !strings.Contains(got, currentSID(t)) {
+	if !strings.Contains(got, "(D;") || !strings.Contains(got, ";"+ownerTrustee(t, currentSID(t))+")") {
 		t.Fatalf("precondition: %q has DACL %q, want the explicit entries alongside this user's inherited access", path, got)
 	}
 }
