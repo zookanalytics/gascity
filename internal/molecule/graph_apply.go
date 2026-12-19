@@ -2,6 +2,7 @@ package molecule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -83,11 +84,17 @@ func isTransientGraphApplyError(err error) bool {
 	if err == nil {
 		return false
 	}
+	// A batch whose commit result is unknown may have landed its graph, and a
+	// retry would pour a second one beside it, whatever cause the error wraps.
+	if errors.Is(err, beads.ErrCommitIndeterminate) {
+		return false
+	}
 	text := strings.ToLower(err.Error())
 	if !isGraphApplyErrorText(text) {
 		return false
 	}
-	return strings.Contains(text, "i/o timeout") ||
+	return beads.IsRetryableConflict(err) ||
+		strings.Contains(text, "i/o timeout") ||
 		strings.Contains(text, "timed out after") ||
 		strings.Contains(text, "deadline exceeded") ||
 		strings.Contains(text, "invalid connection") ||
