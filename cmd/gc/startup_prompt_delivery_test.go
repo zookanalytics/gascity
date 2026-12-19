@@ -193,18 +193,21 @@ func TestPlanStartupPromptTruthTable(t *testing.T) {
 // rendered prompt in the agent's system prompt, and what its first turn is
 // then. Every launch on a provider that declares the flag, on a runtime that
 // passes a file to the agent's CLI, passes the prompt that way, resumes
-// included. A fresh launch routes the opener (beacon, blank line, nudge or the
-// default instruction) where the prompt went before; a resume types the opener
-// only for a conversation that began with the prompt in its system prompt, and
-// replays the prompt for any other. Everything else keeps today's delivery.
+// included, and the system prompt is the prompt past its beacon line. A fresh
+// launch routes the opener (beacon, blank line, nudge or the default
+// instruction) where the prompt went before; a resume types the opener only for
+// a conversation that began with the prompt in its system prompt, and replays
+// the whole prompt for any other. Everything else keeps today's delivery.
 func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 	const (
 		beacon = "[city] gascity/worker-1 \u2022 2026-11-22T10:00:00"
 		flag   = "--append-system-prompt-file"
 		claim  = "Claim your work."
 	)
-	prompt := beacon + "\n\n# Role\n\nDo the work."
-	oversized := beacon + "\n\n" + repeatToBytes("a", maxPromptSuffixRawBytes)
+	body := "# Role\n\nDo the work."
+	prompt := beacon + "\n\n" + body
+	oversizedBody := repeatToBytes("a", maxPromptSuffixRawBytes)
+	oversized := beacon + "\n\n" + oversizedBody
 	claude := &config.ResolvedProvider{Name: "claude", PromptMode: "arg", SystemPromptFileFlag: flag}
 	claudeNone := &config.ResolvedProvider{Name: "claude", PromptMode: "none", SystemPromptFileFlag: flag}
 	claudeFlag := &config.ResolvedProvider{Name: "claude", PromptMode: "flag", PromptFlag: "--prompt", SystemPromptFileFlag: flag}
@@ -233,28 +236,28 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			name:       "fresh: the prompt rides the system prompt and the opener is the first message",
 			src:        src(nil),
 			wantSuffix: shellquote.Quote(defaultOpener),
-			wantSystem: prompt,
+			wantSystem: body,
 			wantMarked: true,
 		},
 		{
 			name:       "fresh with a nudge: the opener carries it and nothing is typed after",
 			src:        src(func(s *startupPromptSource) { s.HintNudge = claim }),
 			wantSuffix: shellquote.Quote(opener(claim)),
-			wantSystem: prompt,
+			wantSystem: body,
 			wantMarked: true,
 		},
 		{
 			name:       "fresh on the default session provider",
 			src:        src(func(s *startupPromptSource) { s.RuntimeName = "" }),
 			wantSuffix: shellquote.Quote(defaultOpener),
-			wantSystem: prompt,
+			wantSystem: body,
 			wantMarked: true,
 		},
 		{
 			name:       "fresh none mode types the opener",
 			src:        src(func(s *startupPromptSource) { s.ResolvedProvider = claudeNone; s.HintNudge = claim }),
 			wantNudge:  opener(claim),
-			wantSystem: prompt,
+			wantSystem: body,
 			wantMarked: true,
 		},
 		{
@@ -262,14 +265,14 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			src:        src(func(s *startupPromptSource) { s.ResolvedProvider = claudeFlag }),
 			wantSuffix: shellquote.Quote(defaultOpener),
 			wantFlag:   "--prompt",
-			wantSystem: prompt,
+			wantSystem: body,
 			wantMarked: true,
 		},
 		{
 			name:       "fresh oversized prompt rides the file with no argv fallback",
 			src:        src(func(s *startupPromptSource) { s.Prompt = oversized }),
 			wantSuffix: shellquote.Quote(defaultOpener),
-			wantSystem: oversized,
+			wantSystem: oversizedBody,
 			wantMarked: true,
 		},
 		{
@@ -277,7 +280,7 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			src:        src(func(s *startupPromptSource) { s.ConversationHasSystemPrompt = true; s.HintNudge = claim }),
 			launch:     startupPromptResumeLaunch,
 			wantNudge:  opener(claim),
-			wantSystem: prompt,
+			wantSystem: body,
 			wantMarked: true,
 		},
 		{
@@ -285,7 +288,7 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			src:        src(func(s *startupPromptSource) { s.ConversationHasSystemPrompt = true }),
 			launch:     startupPromptResumeLaunch,
 			wantNudge:  defaultOpener,
-			wantSystem: prompt,
+			wantSystem: body,
 			wantMarked: true,
 		},
 		{
@@ -293,7 +296,7 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			src:        src(func(s *startupPromptSource) { s.HintNudge = claim }),
 			launch:     startupPromptResumeLaunch,
 			wantNudge:  prompt + startupPromptNudgeSeparator + claim,
-			wantSystem: prompt,
+			wantSystem: body,
 			wantMarked: true,
 		},
 		{
@@ -489,8 +492,8 @@ func TestStartupPromptPlanApplyOwnsPayloadAndMarker(t *testing.T) {
 		}
 		var cfg runtime.Config
 		plan.applyTo(&cfg)
-		if cfg.SystemPrompt != src.Prompt || cfg.SystemPromptFileFlag != "--append-system-prompt-file" {
-			t.Fatalf("system prompt = %q via %q, want the prompt via the provider flag", cfg.SystemPrompt, cfg.SystemPromptFileFlag)
+		if cfg.SystemPrompt != "# Role" || cfg.SystemPromptFileFlag != "--append-system-prompt-file" {
+			t.Fatalf("system prompt = %q via %q, want the prompt past its beacon via the provider flag", cfg.SystemPrompt, cfg.SystemPromptFileFlag)
 		}
 		src.ResolvedProvider = &config.ResolvedProvider{PromptMode: "arg"}
 		plan, err = planStartupPrompt(src, startupPromptResumeLaunch)
