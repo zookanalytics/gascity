@@ -3,11 +3,9 @@
 package main
 
 import (
-	"errors"
 	"os"
 	"os/exec"
 
-	"github.com/gastownhall/gascity/internal/platform/filelock"
 	"github.com/gastownhall/gascity/internal/processgroup"
 	"golang.org/x/sys/windows"
 )
@@ -33,20 +31,6 @@ func statBdBinaryFile(abs string) (bdBinaryID, error) {
 		MTime: d.LastWriteTime.Nanoseconds(),
 		CTime: d.CreationTime.Nanoseconds(),
 	}, nil
-}
-
-// tryLockBdTrustCacheFile takes f's exclusive lock without blocking and
-// returns the function that releases it and closes f. busy reports that
-// another holder has the lock.
-func tryLockBdTrustCacheFile(f *os.File) (release func(), busy bool, err error) {
-	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true})
-	if err != nil {
-		return nil, errors.Is(err, filelock.ErrBusy), err
-	}
-	return func() {
-		_ = lock.Release()
-		_ = f.Close()
-	}, false, nil
 }
 
 // cancelBdCommandAsGroup starts cmd in its own process group; its context

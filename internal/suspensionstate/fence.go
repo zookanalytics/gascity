@@ -8,6 +8,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // FenceFile returns the path of the lock file that orders suspension-state
@@ -42,15 +43,15 @@ func Fence(cityPath string) (release func(), err error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening suspension fence %s: %w", path, err)
 	}
-	if err := lockFile(f); err != nil {
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, Label: path})
+	if err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("locking suspension fence %s: %w", path, err)
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			_ = unlockFile(f)
-			_ = f.Close()
+			_ = held.Close()
 		})
 	}, nil
 }

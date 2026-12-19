@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // Event-log mirror defaults. See MirrorOptions.
@@ -358,6 +360,24 @@ func (m *eventMirror) acquireLock(ctx context.Context) (func(), bool) {
 			return nil, false
 		}
 	}
+}
+
+// tryLockMirror takes the exclusive, nonblocking mirror lock at path and
+// returns the function that releases it.
+func tryLockMirror(path string) (func(), error) {
+	f, err := openLockFile(path)
+	if err != nil {
+		return nil, err
+	}
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
+	if err != nil {
+		_ = f.Close()
+		if errors.Is(err, filelock.ErrBusy) {
+			return nil, errMirrorLockHeld
+		}
+		return nil, fmt.Errorf("locking %s: %w", path, err)
+	}
+	return func() { _ = held.Close() }, nil
 }
 
 // copyOnce opens the mirror, resumes after the last event it holds, and

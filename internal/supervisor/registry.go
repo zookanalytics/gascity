@@ -350,14 +350,13 @@ func (r *Registry) fileLock() (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening registry lock: %w", err)
 	}
-	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, Label: lockPath})
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, Label: lockPath})
 	if err != nil {
 		f.Close() //nolint:errcheck
 		return nil, fmt.Errorf("acquiring registry lock: %w", err)
 	}
 	return func() {
-		lock.Release() //nolint:errcheck
-		f.Close()      //nolint:errcheck
+		held.Close() //nolint:errcheck
 	}, nil
 }
 

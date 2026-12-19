@@ -47,6 +47,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // RootEnv names the state directory shared by every CLI invocation of one
@@ -283,17 +285,20 @@ func (h *Host) statusPath(c *Container, name string) string {
 	return filepath.Join(h.containerDir(c.ID), "status", name)
 }
 
-// Lock serializes state changes across CLI invocations.
-func (h *Host) Lock() (unlock func(), err error) {
-	f, err := os.OpenFile(filepath.Join(h.Root, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+// Lock serializes state changes across CLI invocations, waiting for whoever
+// holds the lock. The caller releases it with the returned lock's Close.
+func (h *Host) Lock() (*filelock.File, error) {
+	path := filepath.Join(h.Root, "lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("opening container host lock: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, Label: path})
+	if err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("locking container host: %w", err)
 	}
-	return func() { _ = f.Close() }, nil
+	return held, nil
 }
 
 // CreateOptions are the container settings a run command carries.

@@ -8,12 +8,11 @@ import (
 	"path/filepath"
 
 	"github.com/gastownhall/gascity/internal/git"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // pathLock serializes provisioning operations on one workspace path across
-// processes. Acquire it with lockPath and release it with unlock; the
-// acquisition itself is platform-specific and lives in lock_unix.go and
-// lock_windows.go.
+// processes. Acquire it with lockPath and release it with unlock.
 //
 // Cleanup's safety is a check-then-act sequence: it verifies registration,
 // ownership, cleanliness, reachability, and merge state, and only then removes.
@@ -21,6 +20,33 @@ import (
 // one at the same path in between, and the removal then lands on a workspace
 // none of the checks ever examined. Ensure has the mirror-image race, where two
 // callers both observe a missing path and one loses the creation.
+type pathLock struct{ held *filelock.File }
+
+// lockPath acquires an exclusive lock for the given workspace path within the
+// given repository, blocking until it is available. The returned lock must be
+// released with unlock.
+func lockPath(repoDir, path string) (*pathLock, error) {
+	f, err := openLockFile(repoDir, path)
+	if err != nil {
+		return nil, err
+	}
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, Label: f.Name()})
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("locking worktree %q: %w", path, err)
+	}
+	return &pathLock{held: held}, nil
+}
+
+// unlock releases the lock. It is safe to call on a nil lock so callers can
+// defer it unconditionally.
+func (l *pathLock) unlock() {
+	if l == nil || l.held == nil {
+		return
+	}
+	_ = l.held.Close()
+	l.held = nil
+}
 
 // openLockFile creates and opens the lock file for a workspace path.
 //

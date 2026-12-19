@@ -1409,32 +1409,30 @@ func withProviderScopeOwnershipLock(cityPath string, fn func() error) error {
 	if err != nil {
 		return fmt.Errorf("open scope ownership lock: %w", err)
 	}
-	heldLock, err := flockWithBoundedWait(lock, providerScopeOwnershipLockWait)
+	held, err := flockWithBoundedWait(lock, providerScopeOwnershipLockWait)
 	if err != nil {
 		_ = lock.Close()
 		return err
 	}
-	defer func() {
-		_ = heldLock.Release()
-		_ = lock.Close()
-	}()
+	defer func() { _ = held.Close() }()
 	return fn()
 }
 
 // flockWithBoundedWait takes an exclusive advisory lock, polling rather than
 // blocking in the kernel so the wait has a deadline the caller chose. A blocking
 // LOCK_EX would be simpler, but it cannot be interrupted, and a wedged holder
-// would hang every later writer with no message.
-func flockWithBoundedWait(lock *os.File, wait time.Duration) (*filelock.Lock, error) {
+// would hang every later writer with no message. On an error, lock is left open
+// for the caller to close.
+func flockWithBoundedWait(lock *os.File, wait time.Duration) (*filelock.File, error) {
 	deadline := time.Now().Add(wait)
 	for {
-		heldLock, err := filelock.Acquire(lock, filelock.Options{
+		held, err := filelock.AcquireFile(lock, filelock.Options{
 			Mode:        filelock.Exclusive,
 			NonBlocking: true,
 			Label:       lock.Name(),
 		})
 		if err == nil {
-			return heldLock, nil
+			return held, nil
 		}
 		if !errors.Is(err, filelock.ErrBusy) {
 			return nil, fmt.Errorf("lock scope ownership journal: %w", err)

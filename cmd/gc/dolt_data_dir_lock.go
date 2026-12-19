@@ -86,14 +86,13 @@ func managedDoltDataDirHeldLocks(dataDir string) []string {
 			}
 			continue
 		}
-		lock, err := filelock.Acquire(f, filelock.Options{
+		probe, err := filelock.AcquireFile(f, filelock.Options{
 			Mode:        filelock.Exclusive,
 			NonBlocking: true,
 			Label:       path,
 		})
 		if err == nil {
-			_ = lock.Release()
-			_ = f.Close()
+			_ = probe.Close()
 			continue
 		}
 		_ = f.Close()

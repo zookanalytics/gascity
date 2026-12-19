@@ -402,15 +402,14 @@ func lockState(cityPath string, waitTimeout time.Duration) (func(), error) {
 
 	deadline := time.Now().Add(waitTimeout)
 	for {
-		lock, lockErr := filelock.Acquire(lockFile, filelock.Options{
+		held, lockErr := filelock.AcquireFile(lockFile, filelock.Options{
 			Mode:        filelock.Exclusive,
 			NonBlocking: true,
 			Label:       lockFile.Name(),
 		})
 		if lockErr == nil {
 			return func() {
-				lock.Release()   //nolint:errcheck
-				lockFile.Close() //nolint:errcheck
+				held.Close() //nolint:errcheck
 			}, nil
 		}
 		if !errors.Is(lockErr, filelock.ErrBusy) {

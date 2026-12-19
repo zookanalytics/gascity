@@ -70,14 +70,11 @@ func runEventsReemitExecution(cmd *cobra.Command, runID string, apply bool, stdo
 	if err != nil {
 		return fmt.Errorf("resolving --city: %w", err)
 	}
-	controllerLock, controllerLockFile, err := requireStoppedExecutionReemitCity(cityPath)
+	controllerLock, err := requireStoppedExecutionReemitCity(cityPath)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = controllerLock.Release()
-		_ = controllerLockFile.Close()
-	}()
+	defer func() { _ = controllerLock.Close() }()
 	executionReemitAfterLockAcquiredHook()
 
 	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
@@ -161,30 +158,30 @@ func requireExistingExecutionReemitBdStore(scopeRoot string) error {
 	return nil
 }
 
-func requireStoppedExecutionReemitCity(cityPath string) (*filelock.Lock, *os.File, error) {
+func requireStoppedExecutionReemitCity(cityPath string) (*filelock.File, error) {
 	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); err != nil {
-		return nil, nil, fmt.Errorf("validating city config: %w", err)
+		return nil, fmt.Errorf("validating city config: %w", err)
 	}
 	runtimeDir := filepath.Join(cityPath, ".gc")
 	if info, err := os.Stat(runtimeDir); err != nil || !info.IsDir() {
 		if err != nil {
-			return nil, nil, fmt.Errorf("validating city runtime: %w", err)
+			return nil, fmt.Errorf("validating city runtime: %w", err)
 		}
-		return nil, nil, fmt.Errorf("validating city runtime: not a directory")
+		return nil, fmt.Errorf("validating city runtime: not a directory")
 	}
 	lock, err := os.OpenFile(filepath.Join(runtimeDir, "controller.lock"), os.O_RDWR, 0)
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening controller lock: %w", err)
+		return nil, fmt.Errorf("opening controller lock: %w", err)
 	}
-	controllerLock, err := filelock.Acquire(lock, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: lock.Name()})
+	controllerLock, err := filelock.AcquireFile(lock, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: lock.Name()})
 	if err != nil {
 		_ = lock.Close()
 		if errors.Is(err, filelock.ErrBusy) {
-			return nil, nil, fmt.Errorf("city controller is running")
+			return nil, fmt.Errorf("city controller is running")
 		}
-		return nil, nil, fmt.Errorf("probing controller lock: %w", err)
+		return nil, fmt.Errorf("probing controller lock: %w", err)
 	}
-	return controllerLock, lock, nil
+	return controllerLock, nil
 }
 
 // projectExecutionReemitRun projects one run from the city's stores: the root

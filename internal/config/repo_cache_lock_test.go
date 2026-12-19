@@ -1,13 +1,12 @@
-//go:build !windows
-
 package config
 
 import (
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 func TestWithRepoCacheReadLockDoesNotCreateMissingRoot(t *testing.T) {
@@ -41,6 +40,7 @@ func TestRepoCacheRootForPathUsesKnownCacheRootsOnly(t *testing.T) {
 	home := t.TempDir()
 	gcHome := filepath.Join(t.TempDir(), "gc-home")
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads it on Windows
 	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
 	t.Setenv("GC_HOME", gcHome)
 
@@ -90,8 +90,9 @@ func TestWithRepoCacheReadLockWaitsOnCacheRoot(t *testing.T) {
 		t.Fatalf("Open(root): %v", err)
 	}
 	defer lockDir.Close() //nolint:errcheck
-	if err := syscall.Flock(int(lockDir.Fd()), syscall.LOCK_EX); err != nil {
-		t.Fatalf("Flock(exclusive): %v", err)
+	held, err := filelock.Acquire(lockDir, filelock.Options{Mode: filelock.Exclusive, Label: lockPath})
+	if err != nil {
+		t.Fatalf("Acquire(exclusive): %v", err)
 	}
 
 	entered := make(chan struct{})
@@ -109,8 +110,8 @@ func TestWithRepoCacheReadLockWaitsOnCacheRoot(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	if err := syscall.Flock(int(lockDir.Fd()), syscall.LOCK_UN); err != nil {
-		t.Fatalf("Flock(unlock): %v", err)
+	if err := held.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
 	}
 	select {
 	case <-entered:

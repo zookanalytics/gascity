@@ -1,5 +1,33 @@
 // Package filelock takes advisory kernel file locks, shared or exclusive,
 // with nonblocking, timeout, and sidecar-file variants.
+//
+// A lock on a file that is only a lock, held as one value from take to
+// release, is taken with [AcquireFile]: the [File] it returns is the held
+// lock, and its Close is the release. [Acquire] returns the lock apart from
+// its file, for a caller that must keep the file: one that reads or writes
+// the locked file, one whose lock lives longer or shorter than its open file,
+// or one that releases in steps of its own. Such a caller releases the lock
+// before it closes the file, for the reason [File] gives.
+//
+// These locks are not held as a [File]:
+//   - internal/session's runtime lease (runtime_lease_unix.go,
+//     runtime_lease_windows.go) reads and writes its locked file.
+//   - internal/events' NUL-tail repair (rotation.go) truncates its locked
+//     file.
+//   - internal/events' sidecar lock and data-file lock (recorder.go) are taken
+//     again for each append, on files that stay open between them.
+//   - internal/beads' sequence-floor directory lock
+//     (sqlite_sequence_floor_lock.go) releases in steps its tests observe.
+//   - test/tmuxtest's HoldAliveSentinel is held for the life of its process.
+//   - internal/storebinding/sqlite's writer reservation holds fcntl OFD
+//     byte-range locks, which this package does not take.
+//   - internal/productmetrics (lock_unix.go) locks a descriptor it opened
+//     behind no-follow checks, and its design restricts what the package
+//     may import.
+//   - internal/connect/tokenrender (write.go) locks directories in device and
+//     inode order under a time budget, through [Acquire].
+//   - internal/storebinding's migration guard (migration_guard_unix.go) pins
+//     its directory's identity and refuses its release while claims are live.
 package filelock
 
 import (
