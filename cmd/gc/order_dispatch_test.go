@@ -4560,7 +4560,7 @@ func TestSweepOrphanedOrderTrackingLimit_ClosesAtMostBudget(t *testing.T) {
 		ids = append(ids, b.ID)
 	}
 
-	closed, err := sweepOrphanedOrderTrackingLimit(store, 2)
+	closed, err := sweepOrphanedOrderTrackingLimit(store, 2, nil)
 	if err != nil {
 		t.Fatalf("sweepOrphanedOrderTrackingLimit: %v", err)
 	}
@@ -4599,7 +4599,7 @@ func TestSweepOrphanedOrderTrackingRetryLimitSpendsRemainingBudget(t *testing.T)
 	}
 
 	fs := &closeFailStore{Store: inner, closeN: 1}
-	n, err := sweepOrphanedOrderTrackingRetryLimit(fs, 3, time.Millisecond, 2)
+	n, err := sweepOrphanedOrderTrackingRetryLimit(fs, 3, time.Millisecond, 2, nil)
 	if err == nil {
 		t.Fatal("expected error from partial close failure")
 	}
