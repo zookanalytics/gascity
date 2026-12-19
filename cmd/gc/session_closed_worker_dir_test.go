@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"github.com/gastownhall/gascity/internal/rollout/gate"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
@@ -32,7 +33,7 @@ type closedWorkerDirCity struct {
 
 func newClosedWorkerDirCity(t *testing.T) *closedWorkerDirCity {
 	t.Helper()
-	return newClosedWorkerDirCityOver(t, func(beads.Store) *sessionListFeed {
+	return newClosedWorkerDirCityOver(t, func(*cliPruneCity) *sessionListFeed {
 		return newSessionListFeedOver(t, sessionListTestBacking(t))
 	})
 }
@@ -42,18 +43,24 @@ func newClosedWorkerDirCity(t *testing.T) *closedWorkerDirCity {
 // no MemStore backing to close in as another process.
 func newAtomicClosedWorkerDirCity(t *testing.T) *closedWorkerDirCity {
 	t.Helper()
-	return newClosedWorkerDirCityOver(t, func(beads.Store) *sessionListFeed {
+	return newClosedWorkerDirCityOver(t, func(*cliPruneCity) *sessionListFeed {
 		return cachedSessionListFeed(t, beads.NewAtomicCloseMemStore())
 	})
 }
 
 // newClosedWorkerDirCityOnItsStore is newClosedWorkerDirCity whose controller
 // caches the city's own store, the one a gc command run as a process of its
-// own writes. Its feed has no MemStore backing.
+// own writes, opened as newControllerState opens it: long-lived, so the
+// controller's class handles view it as they view the controller's own. Its
+// feed has no MemStore backing.
 func newClosedWorkerDirCityOnItsStore(t *testing.T) *closedWorkerDirCity {
 	t.Helper()
-	return newClosedWorkerDirCityOver(t, func(cityStore beads.Store) *sessionListFeed {
-		return cachedSessionListFeed(t, cityStore)
+	return newClosedWorkerDirCityOver(t, func(c *cliPruneCity) *sessionListFeed {
+		opened, err := newControllerStateOpenCityStore(c.cityDir, gate.ModeUnset, beads.NativeTransportOff)
+		if err != nil {
+			t.Fatalf("open the city's store as the controller does: %v", err)
+		}
+		return cachedSessionListFeed(t, opened.Store)
 	})
 }
 
@@ -71,11 +78,11 @@ func cachedSessionListFeed(t *testing.T, backing beads.Store) *sessionListFeed {
 }
 
 // newClosedWorkerDirCityOver is a closedWorkerDirCity whose feed feedOver
-// builds, given the city's own store.
-func newClosedWorkerDirCityOver(t *testing.T, feedOver func(cityStore beads.Store) *sessionListFeed) *closedWorkerDirCity {
+// builds, given the city.
+func newClosedWorkerDirCityOver(t *testing.T, feedOver func(c *cliPruneCity) *sessionListFeed) *closedWorkerDirCity {
 	t.Helper()
 	c := newCLIPruneCity(t)
-	feed := feedOver(c.store)
+	feed := feedOver(c)
 	cfg, err := loadCityConfig(c.cityDir)
 	if err != nil {
 		t.Fatalf("loadCityConfig: %v", err)
@@ -101,11 +108,12 @@ func (c *closedWorkerDirCity) helperPrunes(prune *bool) {
 }
 
 // open creates an open helper session, helper-1, working in a fresh worktree
-// of the rig, through the controller's cache, and delivers its events.
+// of the rig, through the controller's session handle over its cache, and
+// delivers its events.
 func (c *closedWorkerDirCity) open(meta map[string]string) (beads.Bead, string) {
 	c.t.Helper()
 	dir := c.worktree(filepath.Join(c.helperWT, "helper-1"))
-	b := c.sessionIn(c.feed.cache, "helper-1", dir, meta)
+	b := c.sessionIn(c.feed.cs.Stores().Sessions().Store, "helper-1", dir, meta)
 	c.feed.deliver()
 	return b, dir
 }
