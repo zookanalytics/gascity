@@ -1019,6 +1019,9 @@ func (p bdByIDSubjectPositions) pick(positionals []string) []string {
 // `tag <id> <label>`, `label propagate <parent-id> <label>` and
 // `state list <issue-id>` address their first positional (bd's usage lines;
 // the pinned inventories give each no flag beyond help).
+//
+// `where <id>` is gc's own form, not a bd usage line: bd's where addresses no
+// bead, and gc removes the id before bd runs (bd_where.go).
 var bdByIDSubjectTable = map[string]bdByIDSubjectPositions{
 	"comment":         bdByIDSubjectFirst,
 	"comments":        bdByIDSubjectFirst,
@@ -1039,6 +1042,7 @@ var bdByIDSubjectTable = map[string]bdByIDSubjectPositions{
 	"unclaim":         bdByIDSubjectEvery,
 	"defer":           bdByIDSubjectEvery,
 	"undefer":         bdByIDSubjectEvery,
+	"where":           bdByIDSubjectEvery,
 	"dep unrelate":    bdByIDSubjectFirstTwo,
 	"label add":       bdByIDSubjectAllButLast,
 	"label remove":    bdByIDSubjectAllButLast,
