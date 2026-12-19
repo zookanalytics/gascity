@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -317,19 +315,11 @@ func TestSessionCloseKeepsAFolderASessionOpenedSinceRecords(t *testing.T) {
 	assertFolder(t, dir, true, "")
 }
 
-// removalHookProbe is a gitProbe whose WorktreeMove runs beforeMove first and
-// whose WorktreeRemove runs before first, each when set.
+// removalHookProbe is a gitProbe whose WorktreeRemove runs before first, when
+// set.
 type removalHookProbe struct {
 	gitProbe
-	beforeMove func()
-	before     func()
-}
-
-func (p removalHookProbe) WorktreeMove(src, dst string) error {
-	if p.beforeMove != nil {
-		p.beforeMove()
-	}
-	return p.gitProbe.WorktreeMove(src, dst)
+	before func()
 }
 
 func (p removalHookProbe) WorktreeRemove(path string, force bool) error {
@@ -337,73 +327,6 @@ func (p removalHookProbe) WorktreeRemove(path string, force bool) error {
 		p.before()
 	}
 	return p.gitProbe.WorktreeRemove(path, force)
-}
-
-// TestSessionCloseMovesTheFolderAsideBeforeItsLastRead pins the removal's move
-// aside for a session the step's locks do not hold off: one under other names,
-// created under its own names' locks. Created after the step's last read of
-// the open sessions, it finds no folder and starts in a fresh one, where the
-// draft it writes stays, because the removal deletes only the moved folder.
-// Created as the folder moves aside, before that read, it records the folder,
-// which moves back with the draft it wrote.
-func TestSessionCloseMovesTheFolderAsideBeforeItsLastRead(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		atMove bool // the session starts as the folder moves aside, else at the removal
-	}{
-		{name: "after the last read"},
-		{name: "before the last read", atMove: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := newClosedWorkerDirCity(t)
-			b, dir := c.open(poolSession)
-			draft := filepath.Join(dir, "draft.txt")
-			started := false
-			start := func() {
-				if started {
-					return
-				}
-				started = true
-				err := sessionpkg.WithCitySessionIdentifierLocks(c.cityDir, []string{"other-1", "demo/other"}, func() error {
-					c.sessionIn(c.feed.cache, "other-1", dir, map[string]string{"agent_name": "demo/other"})
-					if err := os.MkdirAll(dir, 0o755); err != nil {
-						return err
-					}
-					return os.WriteFile(draft, []byte("unsaved\n"), 0o644)
-				})
-				if err != nil {
-					t.Fatalf("starting the session of another name: %v", err)
-				}
-			}
-			orig := newGitProbe
-			t.Cleanup(func() { newGitProbe = orig })
-			newGitProbe = func(path string) gitProbe {
-				gp := orig(path)
-				if !pathutil.SamePath(path, c.rigRoot) {
-					return gp
-				}
-				if tc.atMove {
-					return removalHookProbe{gitProbe: gp, beforeMove: start}
-				}
-				return removalHookProbe{gitProbe: gp, before: start}
-			}
-			if err := c.feed.cache.Close(b.ID); err != nil {
-				t.Fatalf("Close: %v", err)
-			}
-			c.feed.deliver()
-			if !started {
-				t.Fatal("the session of another name never started; the scenario is vacuous")
-			}
-			if _, err := os.Stat(draft); err != nil {
-				t.Fatalf("the draft of the session of another name is gone: %v", err)
-			}
-			assertFolder(t, dir, true, "")
-			_, err := os.Stat(filepath.Join(dir, ".git"))
-			if moved := err == nil; moved != tc.atMove {
-				t.Fatalf("the folder is the moved-back worktree = %v, want %v (stat .git: %v)", moved, tc.atMove, err)
-			}
-		})
-	}
 }
 
 // TestSessionCloseHoldsTheSlotsNextSessionUntilTheFolderIsGone pins the step's
@@ -500,10 +423,10 @@ func TestSessionCloseReadsTheOpenSessionsFromTheStore(t *testing.T) {
 }
 
 // TestWorktreeRereadBlocksPrune pins the prune's last gate, the late read of
-// the open sessions once the folder is moved aside: another open session the
-// late read lists in the folder moves it back, and so does a late read that
-// fails, while a late read that lists only the closing session's own
-// directory, or none, removes the moved folder.
+// the open sessions just before the removal: another open session the late
+// read lists in the folder keeps it, and so does a late read that fails, while
+// a late read that lists only the closing session's own directory, or none,
+// removes the folder where it is.
 func TestWorktreeRereadBlocksPrune(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -526,23 +449,15 @@ func TestWorktreeRereadBlocksPrune(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newPruneFixture(t)
-			rigProbe := &fakeGitProbe{isRepo: true, worktreeMove: os.Rename}
+			rigProbe := &fakeGitProbe{isRepo: true}
 			fx.setProbe(fx.rigRoot, rigProbe)
-			aside := worktreeAsidePath(fx.workerDir)
 			liveness := livePruneAllowed()
 			if tc.reread != nil {
 				liveness.reread = func() ([]sessionWorkDir, error) { return tc.reread(fx.workerDir) }
 			}
 			pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, liveness, io.Discard)
-			wantMoves := []string{fx.workerDir + " -> " + aside}
-			if !tc.wantPrune {
-				wantMoves = append(wantMoves, aside+" -> "+fx.workerDir)
-			}
-			if !slices.Equal(rigProbe.moves, wantMoves) {
-				t.Fatalf("moves = %q, want %q", rigProbe.moves, wantMoves)
-			}
-			if rigProbe.removeInvoked != tc.wantPrune || (tc.wantPrune && rigProbe.removedPath != aside) {
-				t.Fatalf("WorktreeRemove invoked = %v on %q, want %v on %q", rigProbe.removeInvoked, rigProbe.removedPath, tc.wantPrune, aside)
+			if rigProbe.removeInvoked != tc.wantPrune || (tc.wantPrune && rigProbe.removedPath != fx.workerDir) {
+				t.Fatalf("WorktreeRemove invoked = %v on %q, want %v on %q", rigProbe.removeInvoked, rigProbe.removedPath, tc.wantPrune, fx.workerDir)
 			}
 			if !tc.wantPrune {
 				assertFolder(t, fx.workerDir, true, "")
@@ -551,70 +466,10 @@ func TestWorktreeRereadBlocksPrune(t *testing.T) {
 	}
 }
 
-// TestRemoveWorktreeAsideKeepsAFolderThatCannotMove pins the removal when its
-// move aside cannot happen or cannot be undone. A folder whose aside path is
-// taken, or that git does not move, stays where it is. A folder the late read
-// sends back while something is at its path again stays aside, since git
-// would move it inside that. Nothing is removed in any of them.
-func TestRemoveWorktreeAsideKeepsAFolderThatCannotMove(t *testing.T) {
-	refused := errors.New("fatal: working trees containing submodules cannot be moved or removed")
-	for _, tc := range []struct {
-		name       string
-		asideTaken bool
-		move       func(src, dst string) error
-		retaken    bool // something is at the folder's path again when the late read keeps it
-		wantAside  bool // something is at the aside path at the end
-		wantLog    string
-	}{
-		{name: "its aside path is taken", asideTaken: true, wantAside: true, wantLog: "cannot move it aside"},
-		{name: "git refuses the move", move: func(string, string) error { return refused }, wantLog: "cannot be moved"},
-		{name: "its path is taken again", retaken: true, wantAside: true, wantLog: "stays at"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fx := newPruneFixture(t)
-			move := tc.move
-			if move == nil {
-				move = os.Rename
-			}
-			rigProbe := &fakeGitProbe{isRepo: true, worktreeMove: move}
-			fx.setProbe(fx.rigRoot, rigProbe)
-			aside := worktreeAsidePath(fx.workerDir)
-			if tc.asideTaken {
-				if err := os.MkdirAll(aside, 0o755); err != nil {
-					t.Fatalf("mkdir %s: %v", aside, err)
-				}
-			}
-			liveness := livePruneAllowed()
-			if tc.retaken {
-				liveness.reread = func() ([]sessionWorkDir, error) {
-					if err := os.MkdirAll(fx.workerDir, 0o755); err != nil {
-						return nil, err
-					}
-					return []sessionWorkDir{{sessionID: "session-2", dir: fx.workerDir}}, nil
-				}
-			}
-			var stderr bytes.Buffer
-			pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, liveness, &stderr)
-			if rigProbe.removeInvoked {
-				t.Fatalf("WorktreeRemove ran on %q; stderr=%q", rigProbe.removedPath, stderr.String())
-			}
-			if _, err := os.Stat(fx.workerDir); err != nil {
-				t.Fatalf("nothing is at the folder's path: %v; stderr=%q", err, stderr.String())
-			}
-			_, err := os.Stat(aside)
-			if taken := err == nil; taken != tc.wantAside {
-				t.Fatalf("something is at %s = %v, want %v; stderr=%q", aside, taken, tc.wantAside, stderr.String())
-			}
-			if !strings.Contains(stderr.String(), tc.wantLog) {
-				t.Fatalf("stderr = %q, want it to say %q", stderr.String(), tc.wantLog)
-			}
-		})
-	}
-}
-
 // TestSessionCloseKeepsAWorkerDirThatHoldsWork pins the step's safety rules
 // over real git on a hand-started session whose agent prunes: its folder goes
-// when it holds nothing to lose, and stays when it holds a registered worktree
+// when it holds nothing to lose, a populated submodule of a pushed commit
+// included, and stays when it holds a registered worktree
 // with uncommitted changes, a nested checkout whose detached HEAD alone
 // reaches a commit, a repository with a commit no other repository has,
 // whether a bare clone or a checkout whose git directory sits beside it under
@@ -644,6 +499,13 @@ func TestSessionCloseKeepsAWorkerDirThatHoldsWork(t *testing.T) {
 	review := c.worktree(filepath.Join(detached, "worktrees", "review"))
 	runGit(t, review, append(commitAs, "commit", "--allow-empty", "-m", "only its HEAD reaches this")...)
 	detachedCommit := strings.TrimSpace(runGit(t, review, "rev-parse", "HEAD"))
+	subRepo := filepath.Join(t.TempDir(), "sub")
+	runGit(t, c.rigRoot, "init", subRepo)
+	runGit(t, subRepo, append(commitAs, "commit", "--allow-empty", "-m", "a submodule")...)
+	withSubmodule := c.worktree(filepath.Join(c.helperWT, "holds-a-submodule"))
+	runGit(t, withSubmodule, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "sub")
+	runGit(t, withSubmodule, append(commitAs, "commit", "-m", "add a submodule")...)
+	runGit(t, withSubmodule, "push", "origin", "HEAD:refs/heads/with-submodule")
 	for _, tc := range []struct {
 		name   string
 		dir    string
@@ -653,6 +515,7 @@ func TestSessionCloseKeepsAWorkerDirThatHoldsWork(t *testing.T) {
 	}{
 		{"an agent that prunes", c.worktree(filepath.Join(c.helperWT, "asks")), &yes, false, false},
 		{"an agent that sets nothing", c.worktree(filepath.Join(c.helperWT, "unset")), nil, false, true},
+		{"a clean, pushed worktree with a populated submodule", withSubmodule, &yes, false, false},
 		{"a dirty nested worktree", dirty, &yes, false, true},
 		{"a bare clone holding a commit only it has", bare, &yes, false, true},
 		{"a checkout's git directory under another name", separate, &yes, false, true},

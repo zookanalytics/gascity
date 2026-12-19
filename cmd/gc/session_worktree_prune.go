@@ -33,7 +33,6 @@ type gitProbe interface {
 	HasUnreachableCommitsResult() (bool, error)
 	StatusPorcelain() (string, error)
 	WorktreeList() ([]git.Worktree, error)
-	WorktreeMove(src, dst string) error
 	WorktreeRemove(path string, force bool) error
 }
 
@@ -169,12 +168,12 @@ func worktreeLivenessBlocksPrune(workerDir string, liveness worktreeLivenessInpu
 }
 
 // worktreeRereadBlocksPrune reports whether the open sessions, listed again
-// through liveness.reread once the folder is moved aside (removeWorktreeAside),
-// forbid removing workerDir, the worktree of the closed session selfID,
-// logging the reason to stderr when they do. A session that started in the
-// folder before the move records the folder from its row's creation, before
-// its runtime starts, so it keeps the folder. A list that does not read keeps
-// the folder too.
+// through liveness.reread just before the removal
+// (removeClosedSessionWorktree), forbid removing workerDir, the worktree of the
+// closed session selfID, logging the reason to stderr when they do. A session
+// that started in the folder since the first list records the folder from its
+// row's creation, before its runtime starts, so it keeps the folder. A list
+// that does not read keeps the folder too.
 func worktreeRereadBlocksPrune(workerDir string, liveness worktreeLivenessInputs, selfID string, stderr io.Writer) bool {
 	if liveness.reread == nil {
 		return false
@@ -534,12 +533,9 @@ func formatDirtyBlock(dirtyPaths string) string {
 //   - a repository or a git checkout beneath it holds work the removal would
 //     lose, or the folder cannot be read whole (nestedCheckoutRefusal)
 //   - the worktree's repository cannot list its worktrees
-//   - the folder cannot move aside: its aside path is taken, or git refuses
-//     the move, as it does for a worktree with populated submodules
-//     (removeWorktreeAside)
 //   - another open session records the folder when the open sessions are
-//     listed again once it is moved aside, or that list does not read
-//     (worktreeRereadBlocksPrune); the folder then moves back
+//     listed again just before the removal, or that list does not read
+//     (worktreeRereadBlocksPrune)
 //
 // Removal failures are logged but never surfaced — an orphaned worktree
 // still shows up via `gc doctor` later, which is the operator's existing
@@ -609,7 +605,7 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
 		return false
 	}
-	if !removeWorktreeAside(root, workerDir, session.ID, liveness, stderr) {
+	if !removeClosedSessionWorktree(root, workerDir, session.ID, liveness, stderr) {
 		return false
 	}
 	fmt.Fprintf(stderr, "session reconciler: pruned worker_dir %s (session %s)\n", workerDir, session.Metadata["session_name"]) //nolint:errcheck
@@ -687,7 +683,7 @@ func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg
 		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
 		return
 	}
-	if !removeWorktreeAside(root, workerDir, info.ID, liveness, stderr) {
+	if !removeClosedSessionWorktree(root, workerDir, info.ID, liveness, stderr) {
 		return
 	}
 	fmt.Fprintf(stderr, "session reconciler: pruned worker_dir %s (session %s)\n", workerDir, info.SessionNameMetadata) //nolint:errcheck
@@ -715,66 +711,23 @@ func worktreeRemovalRoot(gp gitProbe, workerDir string) (string, error) {
 	return entries[0].Path, nil
 }
 
-// removeWorktreeAside removes workerDir, a linked worktree of the repository
-// whose main worktree is root, for the closed session selfID, and reports
-// whether it did. It first moves the folder aside (worktreeAsidePath) with
-// `git worktree move`, one rename, so a session that starts in workerDir from
-// then on finds no folder there and starts in a fresh one. It then lists the
-// open sessions again (worktreeRereadBlocksPrune). A session that started in
-// the folder before the move records the folder on its row, which it writes
-// before its runtime starts, so that list sees it, and the folder moves back.
-// What it removes is the moved folder, which no session can start in.
-//
-// The folder stays where it is when its aside path is taken, such as by a
-// folder an earlier removal moved there and did not remove, or when git
-// refuses the move. A folder that is to move back stays aside, logged, when
-// something is at workerDir again, since git would move it inside that.
-func removeWorktreeAside(root, workerDir, selfID string, liveness worktreeLivenessInputs, stderr io.Writer) bool {
-	gp := newGitProbe(root)
-	aside := worktreeAsidePath(workerDir)
-	if reason := pathTaken(aside); reason != "" {
-		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: cannot move it aside: %s\n", workerDir, reason) //nolint:errcheck
-		return false
-	}
-	if err := gp.WorktreeMove(workerDir, aside); err != nil {
-		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
-		return false
-	}
+// removeClosedSessionWorktree removes workerDir, a linked worktree of the
+// repository whose main worktree is root, for the closed session selfID, and
+// reports whether it did. Its last check lists the open sessions again
+// (worktreeRereadBlocksPrune): a session that started in the folder since the
+// first list records the folder on its row, which it writes before its runtime
+// starts, so that list sees it and the folder stays. The removal then deletes
+// the folder where it is, so a session that starts in it after that list finds
+// it gone.
+func removeClosedSessionWorktree(root, workerDir, selfID string, liveness worktreeLivenessInputs, stderr io.Writer) bool {
 	if worktreeRereadBlocksPrune(workerDir, liveness, selfID, stderr) {
-		if reason := pathTaken(workerDir); reason != "" {
-			fmt.Fprintf(stderr, "session reconciler: worker_dir %s stays at %s: %s\n", workerDir, aside, reason) //nolint:errcheck
-		} else if err := gp.WorktreeMove(aside, workerDir); err != nil {
-			fmt.Fprintf(stderr, "session reconciler: worker_dir %s stays at %s: %v\n", workerDir, aside, err) //nolint:errcheck
-		}
 		return false
 	}
-	if err := gp.WorktreeRemove(aside, true); err != nil {
+	if err := newGitProbe(root).WorktreeRemove(workerDir, true); err != nil {
 		fmt.Fprintf(stderr, "session reconciler: pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
 		return false
 	}
 	return true
-}
-
-// worktreeAsidePath is where removeWorktreeAside moves workerDir before
-// removing it: a hidden sibling, so the move is a rename within one directory.
-func worktreeAsidePath(workerDir string) string {
-	dir, base := filepath.Split(filepath.Clean(workerDir))
-	return filepath.Join(dir, "."+base+".removing")
-}
-
-// pathTaken reports why a worktree cannot move to path: an entry is there,
-// which git would move the worktree inside, or path cannot be read. It returns
-// "" when nothing is at path.
-func pathTaken(path string) string {
-	_, err := os.Lstat(path)
-	switch {
-	case err == nil:
-		return path + " exists"
-	case errors.Is(err, fs.ErrNotExist):
-		return ""
-	default:
-		return err.Error()
-	}
 }
 
 // pruneWorktree is pruneAgentHomeWorktreeIfSafeInfo; a test observes it.
@@ -826,12 +779,12 @@ func (cs *controllerState) reclaimClosedSessionWorkerDir(closed sessionpkg.Info)
 // an absolute path to a checkout, since it holds nothing to remove. It then
 // gathers the liveness inputs: the process-table walk, and the working
 // directories every open session row records (session.Store.ListAll, a row
-// that lost its session label included), listed again once the folder is
-// moved aside (removeWorktreeAside), which a session of any name that starts
-// in the folder meets. Both lists read the store, not the controller's cache,
-// which holds a row another process wrote only once that write's event
-// arrives. An open-row list that does not read, or reads only in part, keeps
-// the folder.
+// that lost its session label included), listed again just before the removal
+// (removeClosedSessionWorktree), which a session of any name that started in
+// the folder since the first list meets. Both lists read the store, not the
+// controller's cache, which holds a row another process wrote only once that
+// write's event arrives. An open-row list that does not read, or reads only in
+// part, keeps the folder.
 //
 // From the first list through the removal it holds the city's locks on the
 // closed row's session name, alias and identity
