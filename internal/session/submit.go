@@ -1122,11 +1122,11 @@ func withSessionSubmitPollerPIDLock(pidPath string, fn func() error) error {
 	if err != nil {
 		return fmt.Errorf("opening nudge poller lock: %w", err)
 	}
-	defer lockFile.Close() //nolint:errcheck
-	lock, err := filelock.Acquire(lockFile, filelock.Options{Mode: filelock.Exclusive, Label: lockPath})
+	held, err := filelock.AcquireFile(lockFile, filelock.Options{Mode: filelock.Exclusive, Label: lockPath})
 	if err != nil {
+		lockFile.Close() //nolint:errcheck
 		return fmt.Errorf("locking nudge poller: %w", err)
 	}
-	defer lock.Release() //nolint:errcheck
+	defer held.Close() //nolint:errcheck
 	return fn()
 }
