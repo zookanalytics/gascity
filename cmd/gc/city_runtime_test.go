@@ -2389,7 +2389,7 @@ func TestOrphanedOrderTrackingSweepSeesBeadsWrittenBehindTheCache(t *testing.T) 
 	store, backing := policyWrappedPrimedCache(t, cfg)
 	orphan := createBehindTheCache(t, store, backing, orderTrackingSweepOrder)
 
-	if _, err := sweepOrphanedOrderTrackingLimit(store, orderTrackingSweepCloseBudget); err != nil {
+	if _, err := sweepOrphanedOrderTrackingLimit(store, orderTrackingSweepCloseBudget, nil); err != nil {
 		t.Fatalf("sweepOrphanedOrderTrackingLimit(): %v", err)
 	}
 
@@ -2464,7 +2464,7 @@ func TestOrderTrackingSweepsCloseOldestFirstWithinBudget(t *testing.T) {
 
 	t.Run("orphan sweep", func(t *testing.T) {
 		store := beads.NewMemStoreFrom(len(oldestFirst), seed(), nil)
-		if _, err := sweepOrphanedOrderTrackingLimit(store, orderTrackingSweepCloseBudget); err != nil {
+		if _, err := sweepOrphanedOrderTrackingLimit(store, orderTrackingSweepCloseBudget, nil); err != nil {
 			t.Fatalf("sweepOrphanedOrderTrackingLimit(): %v", err)
 		}
 		assertClosedOldest(t, store)
@@ -2845,10 +2845,10 @@ func orderTrackingStatus(t *testing.T, store beads.Store, id string) string {
 	return got.Status
 }
 
-// launchInFlightOrderRun dispatches order on a dispatcher whose
-// [orders].max_timeout is maxTimeout, the way a lane pass does, and holds the
-// run in flight until the test ends. It returns the run's tracking bead.
-func launchInFlightOrderRun(t *testing.T, store beads.Store, order orders.Order, maxTimeout time.Duration) orders.OrderRun {
+// launchInFlightOrderRun dispatches order on a dispatcher, the way a lane pass
+// does, and holds the run in flight until the test ends. It returns the
+// dispatcher and the run's tracking bead.
+func launchInFlightOrderRun(t *testing.T, store beads.Store, order orders.Order) (*memoryOrderDispatcher, orders.OrderRun) {
 	t.Helper()
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -2862,7 +2862,6 @@ func launchInFlightOrderRun(t *testing.T, store beads.Store, order orders.Order,
 		return nil, nil
 	}
 	od := buildOrderDispatcherFromListExec([]orders.Order{order}, store, nil, blockingExec, nil).(*memoryOrderDispatcher)
-	od.maxTimeout = maxTimeout
 	t.Cleanup(func() {
 		close(release)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2886,59 +2885,50 @@ func launchInFlightOrderRun(t *testing.T, store beads.Store, order orders.Order,
 	if len(open) != 1 {
 		t.Fatalf("open tracking runs of %s = %d, want 1", order.ScopedName(), len(open))
 	}
-	return open[0]
+	return od, open[0]
 }
 
-func TestOrderTrackingSweepWatchdogKeepsInFlightRunInsideOrderTimeout(t *testing.T) {
+func TestOrderTrackingSweepWatchdogKeepsTheGateOfARunItsDispatcherHolds(t *testing.T) {
 	// The open tracking bead is the order's single-flight gate. A run of an
 	// order whose timeout exceeds the watchdog window is still in flight past
 	// that window, and closing its bead then lets the next pass dispatch a
-	// second concurrent run. The watchdog may close it only once the dispatcher
-	// has killed the run: the timeout the run was launched with (the order's
-	// timeout, capped by [orders].max_timeout) plus the watchdog window. A
-	// reload that shortens either one leaves a run already in flight on the
-	// outgoing dispatcher running to its old timeout, so the watchdog must not
-	// judge that run by the reloaded order set.
+	// second concurrent run. The watchdog asks this controller's dispatchers
+	// rather than the run's timeout: a run one of them still has in flight
+	// keeps its bead however old it is, since the dispatcher ends the run at
+	// the timeout it launched it with, whatever a later reload set. That holds
+	// on the active dispatcher, on one a rebuild replaced, which hands its
+	// in-flight runs on, and on one a reload retired before its drain
+	// finished.
 	longPass := orders.Order{Name: "long-pass", Rig: "frontend", Exec: "true", Trigger: "cooldown", Interval: "60s", Timeout: "300s"}
 	shortened := longPass
 	shortened.Timeout = "30s"
 	for _, tc := range []struct {
-		name string
-		// launchMaxTimeout is the [orders].max_timeout of the dispatcher that
-		// launches the run.
-		launchMaxTimeout time.Duration
-		// current and currentMaxTimeout are the runtime's order set and
-		// [orders].max_timeout when the watchdog runs.
-		current           orders.Order
-		currentMaxTimeout string
-		// runTimeout is the timeout the run was launched with.
-		runTimeout time.Duration
+		name    string
+		install func(cr *CityRuntime, od *memoryOrderDispatcher, store beads.Store)
 	}{
-		{name: "order timeout", current: longPass, runTimeout: 300 * time.Second},
-		{name: "capped by max_timeout", launchMaxTimeout: 30 * time.Second, current: longPass, currentMaxTimeout: "30s", runTimeout: 30 * time.Second},
-		{name: "reload shortens the order timeout", current: shortened, runTimeout: 300 * time.Second},
-		{name: "reload lowers max_timeout", current: longPass, currentMaxTimeout: "30s", runTimeout: 300 * time.Second},
+		{name: "active dispatcher", install: func(cr *CityRuntime, od *memoryOrderDispatcher, _ beads.Store) {
+			cr.od = od
+		}},
+		{name: "rebuilt dispatcher", install: func(cr *CityRuntime, od *memoryOrderDispatcher, store beads.Store) {
+			cr.od = od
+			cr.replaceOrderDispatcher(buildOrderDispatcherFromListExec([]orders.Order{shortened}, store, nil, nil, nil))
+		}},
+		{name: "retired dispatcher", install: func(cr *CityRuntime, od *memoryOrderDispatcher, _ beads.Store) {
+			cr.retiredOrderDispatchers = append(cr.retiredOrderDispatchers, od)
+		}},
 	} {
 		// Both of the watchdog's reads list the open bead of a run in flight,
 		// so both must spare it.
 		for _, pass := range staleWatchdogPasses {
 			t.Run(tc.name+"/"+pass.name, func(t *testing.T) {
 				rigStore := beads.NewMemStore()
-				run := launchInFlightOrderRun(t, rigStore, longPass, tc.launchMaxTimeout)
-				cr := newOrderTrackingWatchdogRigRuntime(t, rigStore, []orders.Order{tc.current}, tc.currentMaxTimeout)
+				od, run := launchInFlightOrderRun(t, rigStore, longPass)
+				cr := newOrderTrackingWatchdogRigRuntime(t, rigStore, []orders.Order{shortened}, "30s")
+				tc.install(cr, od, rigStore)
 
-				runStaleWatchdogPass(cr, pass.read, run.CreatedAt.Add(tc.runTimeout+orderTrackingSweepWatchdogStaleAfter-time.Second))
+				runStaleWatchdogPass(cr, pass.read, run.CreatedAt.Add(300*time.Second+orderTrackingSweepWatchdogStaleAfter+time.Minute))
 				if got := orderTrackingStatus(t, rigStore, run.ID); got != "open" {
-					t.Fatalf("tracking status inside the run's %s timeout plus the watchdog window = %s, want open", tc.runTimeout, got)
-				}
-
-				// The second sweep is not throttled by the watchdog interval,
-				// and makes the same read as the first.
-				cr.orderSweepWatchdogLast = time.Time{}
-				cr.orderSweepWatchdogNotClosedDue = time.Time{}
-				runStaleWatchdogPass(cr, pass.read, run.CreatedAt.Add(tc.runTimeout+orderTrackingSweepWatchdogStaleAfter+time.Second))
-				if got := orderTrackingStatus(t, rigStore, run.ID); got != "closed" {
-					t.Fatalf("tracking status past the run's %s timeout plus the watchdog window = %s, want closed", tc.runTimeout, got)
+					t.Fatalf("tracking status of a run the %s still has in flight, past its timeout plus the watchdog window = %s, want open", tc.name, got)
 				}
 			})
 		}

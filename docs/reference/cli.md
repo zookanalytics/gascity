@@ -3376,10 +3376,12 @@ then exits 0 and the next run continues with what is left. The cap counts
 deletions only; it does not bound how long a run takes.
 
 The controller's watchdog also closes stale open tracking beads, at most every
-30s, independent of this command. It keeps the same in-flight exception with a
-2m window in place of --stale-after, and closes any other open tracking bead
-once it is 2m old. A later config reload does not change a run's recorded
-timeout.
+30s, independent of this command. Unlike this command, it can see which runs
+the controller still has in flight, so it keeps a bead only while its run is
+going: while the controller has the run in flight, or while the exec command
+the bead records is still running and the bead is not yet 2m older than the
+recorded timeout. It closes any other open tracking bead once it is 2m old. A
+later config reload does not change a run's recorded timeout.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
