@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -628,7 +629,11 @@ func hasAppliedOwnerOnlyDACL(handle syscall.Handle, sid string) bool {
 	if err != nil {
 		return false
 	}
-	return got == "D:PAI"+ownerOnlyDACL(sid, true)[len("D:P"):]
+	want, err := ownerOnlyDACLString(sid, true)
+	if err != nil {
+		return false
+	}
+	return got == "D:PAI"+strings.TrimPrefix(want, "D:P")
 }
 
 func verifyHandleDACL(handle syscall.Handle, sid string, directory bool) error {
@@ -636,12 +641,29 @@ func verifyHandleDACL(handle syscall.Handle, sid string, directory bool) error {
 	if err != nil {
 		return err
 	}
-	want := ownerOnlyDACL(sid, directory)
-	autoInherited := "D:PAI" + want[len("D:P"):]
+	want, err := ownerOnlyDACLString(sid, directory)
+	if err != nil {
+		return fmt.Errorf("writing the owner-only DACL for %s as SDDL: %w", sid, err)
+	}
+	autoInherited := "D:PAI" + strings.TrimPrefix(want, "D:P")
 	if got != want && got != autoInherited {
 		return fmt.Errorf("DACL is %q, want %q or %q", got, want, autoInherited)
 	}
 	return nil
+}
+
+// ownerOnlyDACLString returns ownerOnlyDACL(sid, directory) as Windows writes
+// it back, which is the form handleDACLString reads from a handle. Windows
+// writes a SID that has an SDDL alias as the alias, such as LA for the
+// built-in Administrator and SY for LocalSystem, so for such a user the text
+// ownerOnlyDACL builds from the SID never equals what is read back.
+func ownerOnlyDACLString(sid string, directory bool) (string, error) {
+	securityDescriptor, err := ownerOnlySecurityDescriptor(sid, directory)
+	if err != nil {
+		return "", err
+	}
+	defer syscall.LocalFree(syscall.Handle(securityDescriptor)) //nolint:errcheck
+	return securityDescriptorDACLString(securityDescriptor)
 }
 
 func handleDACLString(handle syscall.Handle) (string, error) {
@@ -650,7 +672,11 @@ func handleDACLString(handle syscall.Handle) (string, error) {
 		return "", err
 	}
 	defer syscall.LocalFree(syscall.Handle(securityDescriptor)) //nolint:errcheck
+	return securityDescriptorDACLString(securityDescriptor)
+}
 
+// securityDescriptorDACLString returns the DACL of securityDescriptor as SDDL.
+func securityDescriptorDACLString(securityDescriptor uintptr) (string, error) {
 	var raw *uint16
 	r1, _, e1 := procConvertSecurityDescriptorToStringSecurityDescriptorW.Call(
 		securityDescriptor,
