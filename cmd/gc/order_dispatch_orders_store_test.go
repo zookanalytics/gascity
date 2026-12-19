@@ -396,7 +396,16 @@ func TestBootOrphanSweepReachesTheOrdersBinding(t *testing.T) {
 		seeded[name] = bead.ID
 	}
 
-	sweepOrphanedOrderTrackingAtBoot(messagingSplitRoutes(binding), cityPath, &config.City{Workspace: config.Workspace{Name: "test-city"}}, events.Discard, io.Discard)
+	cr := &CityRuntime{
+		storageRoutes: messagingSplitRoutes(binding),
+		cityPath:      cityPath,
+		cityName:      "test-city",
+		rec:           events.Discard,
+		stdout:        io.Discard,
+		stderr:        io.Discard,
+		logPrefix:     "gc test",
+	}
+	cr.sweepOrphanedOrderTrackingAtBoot(&config.City{Workspace: config.Workspace{Name: "test-city"}})
 
 	for name, store := range orphans {
 		got, err := store.Get(seeded[name])
