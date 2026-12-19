@@ -459,10 +459,8 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_OwnRecordedSessionDirDoesNotBlockSelf(
 	rigProbe := &fakeGitProbe{isRepo: true}
 	fx.setProbe(fx.rigRoot, rigProbe)
 
-	// The reconciler gathers the active-session set from the snapshot taken at
-	// tick start, which still lists the session being pruned as open — so its
-	// own worker_dir appears in sessionDirs. That self-reference must not read
-	// as a live signal against its own worktree.
+	// The closing session's own worker_dir appears in sessionDirs. That
+	// self-reference must not read as a live signal against its own worktree.
 	var stderr bytes.Buffer
 	pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, liveViaSession(fx.sessionInfo().ID, fx.workerDir), &stderr)
 	if !rigProbe.removeInvoked {
@@ -495,12 +493,10 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_OtherSessionNestedDirBlocks(t *testing
 }
 
 // TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot
-// reproduces the reconciler's real pre-close composition rather than a
-// hand-built sessionDirs: the pass builds its liveness inputs from the snapshot
-// captured at tick start (via openSessionWorkDirs), which lists the prunable
-// pool session as open, then closes and prunes that same session with the frozen
-// inputs. The session's own worker_dir is therefore in the carried set and must
-// not block reclaiming its now-retired worktree.
+// builds sessionDirs with openSessionWorkDirs, rather than by hand, from a
+// snapshot that lists the prunable pool session as open. The session's own
+// worker_dir is therefore in the set and must not block reclaiming its
+// worktree.
 func TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot(t *testing.T) {
 	fx := newPruneFixture(t)
 	fx.setProbe(fx.workerDir, &fakeGitProbe{isRepo: true})
@@ -513,9 +509,8 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot(t *
 		live:        liveWorktreeState{scanned: true},
 		sessionDirs: openSessionWorkDirs(fx.cityPath, snapshot.OpenInfos()),
 	}
-	// Guard the reproduction: the session's worker_dir really is in the set the
-	// pass would carry, so a passing prune proves the self-filter, not an
-	// accidentally-empty set.
+	// Guard the setup: the session's worker_dir really is in the set, so a
+	// passing prune proves the self-filter, not an accidentally-empty set.
 	if len(pruneLiveness.sessionDirs) == 0 {
 		t.Fatal("snapshot produced no session dirs; test would not exercise the self-reference")
 	}
@@ -528,7 +523,7 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot(t *
 }
 
 // TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderAnotherOpenSessionInTheSnapshotRecords
-// is the same pre-close composition with a second open session in the
+// is the same composition with a second open session in the
 // snapshot that records the same worker_dir, as the next session in the same
 // pool slot does: the prune drops the closing session's own entries, not the
 // other session's, so the folder stays.

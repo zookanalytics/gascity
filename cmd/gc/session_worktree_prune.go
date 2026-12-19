@@ -75,10 +75,8 @@ const (
 // worktreeLivenessInputs bundles the liveness signals the worker_dir auto-prune
 // consults before removing a closed session's worktree: the authoritative
 // process-table scan (live) and the working directories open sessions record,
-// each with the session that records it (sessionDirs). The reconciler gathers
-// both once per pass and shares the same value across every prune decision in
-// that pass, matching the closed-bead reaper's own once-per-pass gather — the
-// process-table walk is far more expensive than the per-worktree git probes.
+// each with the session that records it (sessionDirs). reclaimClosedWorkerDir
+// gathers them for each closed session whose folder it may remove.
 type worktreeLivenessInputs struct {
 	live        liveWorktreeState
 	sessionDirs []sessionWorkDir
@@ -127,10 +125,8 @@ func openSessionWorkDirs(cityPath string, infos []sessionpkg.Info) []sessionWork
 // process is running in it.
 //
 // The directories selfID records are dropped from the active-session
-// cross-check before it runs: a pass gathers sessionDirs from the snapshot
-// taken at tick start, which still lists the session being pruned as open, so
-// its own recorded directory would otherwise read as a live signal against its
-// own worktree and no clean pool worktree would ever be reclaimed. Only
+// cross-check before it runs, so the closed session's own recorded directory
+// never reads as a live signal against its own worktree. Only
 // selfID's entries are dropped: another open session recording the same
 // directory, such as the next session in the same pool slot, still blocks. The
 // /proc cwd scan is consulted unchanged — a process genuinely still running in
@@ -514,9 +510,8 @@ func formatDirtyBlock(dirtyPaths string) string {
 // to reclaim, whichever rig the session's template names, or none. The removal
 // runs through the repository the gates probed (worktreeRemovalRoot).
 //
-// liveness is the pass's once-gathered liveness snapshot (the process-table
-// cwd scan plus the open sessions' recorded working directories); the caller
-// gathers it once and shares it across every prune decision in the pass.
+// liveness holds the process-table cwd scan and the open sessions' recorded
+// working directories (worktreeLivenessInputs).
 //
 // No-op when:
 //   - cfg.Daemon.AutoPruneWorkerDir is false

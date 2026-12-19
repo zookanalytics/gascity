@@ -1191,11 +1191,8 @@ func TestPruneAgentHomeWorktreeIfSafe_OwnRecordedSessionDirDoesNotBlockSelf(t *t
 	rigProbe := &fakeGitProbe{isRepo: true}
 	fx.setProbe(fx.rigRoot, rigProbe)
 
-	// The reconciler gathers the active-session set from the snapshot taken at
-	// tick start, which still lists the session being pruned as open — so its
-	// own worker_dir appears in sessionDirs. That self-reference must not read
-	// as a live signal against its own worktree, or a clean retired pool
-	// worktree is never reclaimed.
+	// The closing session's own worker_dir appears in sessionDirs. That
+	// self-reference must not read as a live signal against its own worktree.
 	var stderr bytes.Buffer
 	if !pruneAgentHomeWorktreeIfSafe(fx.sessionBead(), fx.cityPath, fx.cfg, liveViaSession(fx.sessionBead().ID, fx.workerDir), &stderr) {
 		t.Fatalf("prune skipped a clean worktree whose only session-dir signal was its own retired session; log: %q", stderr.String())
