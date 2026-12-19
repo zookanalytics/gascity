@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -103,8 +104,8 @@ invocation the generated work query builds, not with all of "bd ready" —
 "gc ready --help" lists what it takes. A city that relocates no class is
 unaffected.
 
-All arguments after "gc bd" are forwarded to bd unchanged, apart from the
-flags gc adds below. A "list" that filters on the wisps (ephemeral) tier —
+All arguments after "gc bd" are forwarded to bd unchanged, with these
+exceptions. A "list" that filters on the wisps (ephemeral) tier —
 "--type=molecule", "--type=wisp", "--mol-type", "--wisp-type" — also gets
 "--include-infra". bd skips that tier on any list without the flag, so those
 filters would otherwise return [] and exit 0 on a ledger full of live
@@ -148,6 +149,17 @@ assignee never selects the store. It prints "released" when it cleared the
 assignment and "skipped" when that store holds the bead under another
 assignee or status, and exits 1 when that store does not hold the bead.
 
+"where <issue-id>" names the store gc routes that id to. gc routes it by
+the id's prefix, as it routes "show" and "update", and runs bd's own
+"where" in that store without the id, so bd prints that store as it prints
+its own. When no single bound store owns the prefix, because no store
+does, two do, or the rig that does has no path binding, it exits 1 with a
+message on stderr and prints no store. An explicit --rig or --city, or a
+-C directory, chooses the store without the prefix, and "where" names that
+store. On a city that serves a class from its own [storage] binding, an id
+that binding holds is refused, as other commands gc does not serve for
+such a bead are.
+
 gc bd forces BD_EXPORT_AUTO=false to prevent bd's git auto-export hook
 from wedging the wrapper after printing command output. To write a JSONL
 snapshot, run "gc bd export".`,
@@ -157,7 +169,8 @@ snapshot, run "gc bd export".`,
   gc bd list --rig my-project -s open
   gc bd --city /path/to/city list    # pins the city (HQ) store, no rig auto-detect
   gc bd heartbeat my-project-abc     # refresh the claim lease you hold
-  gc bd release-if-current my-project-abc worker-1`,
+  gc bd release-if-current my-project-abc worker-1
+  gc bd where --json my-project-abc  # names the store the bead routes to`,
 		DisableFlagParsing: true,
 		RunE: func(_ *cobra.Command, args []string) error {
 			// Plumb doBd's numeric exit code through exitForCode so the
@@ -621,6 +634,14 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	if code, handled := maybeRouteBdByID(cityPath, rigName, bdArgs, stdout, stderr); handled {
 		return code
 	}
+	// `where <id>` runs bd's where in the store target names, without the id
+	// (bd_where.go). It follows the by-id door, so a bead a class binding
+	// holds gets the door's refusal and no store.
+	bdArgs, err = bdWhereArgs(cfg, cityPath, cityName != "" || rigName != "", bdArgs)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	if id, expectedAssignee, ok, err := parseBdReleaseIfCurrentArgs(bdArgs); ok || err != nil {
 		if err != nil {
 			fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -717,7 +738,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// code, matching the disclosure style #5162/#5167 established for the
 	// sibling relocated-class invariant.
 	if bdArgsReadOnly(bdArgs) {
-		fmt.Fprintf(stderr, "gc bd: answering from the %s store\n", scopeLabel(target)) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc bd: answering from the %s store\n", bdAnsweringStoreLabel(cfg, cityPath, target, bdArgs)) //nolint:errcheck // best-effort stderr
 	}
 
 	if provider := rawBeadsProviderForScope(target.ScopeRoot, cityPath); !providerUsesBdStoreContract(provider) {
@@ -1271,7 +1292,7 @@ func resolveBdScopeTarget(cfg *config.City, cityPath, rigName string, args []str
 		return execStoreTarget{}, fallbackErr
 	}
 	if gcRigDiscarded != "" {
-		fmt.Fprintf(stderr, "gc bd: warning: GC_RIG=%q does not name a bound rig in this city; ignoring it and answering from the %s store instead (the same value via --rig would exit 1)\n", gcRigDiscarded, scopeLabel(fallback)) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc bd: warning: GC_RIG=%q does not name a bound rig in this city; ignoring it and answering from the %s store instead (the same value via --rig would exit 1)\n", gcRigDiscarded, bdAnsweringStoreLabel(cfg, cityPath, fallback, args)) //nolint:errcheck // best-effort stderr
 	}
 	return fallback, nil
 }
@@ -1417,6 +1438,85 @@ func scopeLabel(t execStoreTarget) string {
 		return fmt.Sprintf("rig %q", t.RigName)
 	}
 	return t.ScopeKind
+}
+
+// bdAnsweringStoreLabel renders, as scopeLabel does, the store bd answers
+// bdArgs from when gc runs it for target. bd opens the store a non-empty
+// --database or --db value selects ahead of the one gc's environment selects,
+// so an argv carrying one is named from it. A --database value, and a --db
+// value bd takes as a database name (bdDBValueNamesADatabase), select a server
+// database, which the label names. Any other --db value is a path: the label
+// is the city or the bound rig whose store it is, or, quoted, the path bd
+// opens when it names neither. bd resolves a relative --db against its
+// working directory, which is target's scope root and not the directory gc
+// was started in, so that path joins the value to the scope root.
+func bdAnsweringStoreLabel(cfg *config.City, cityPath string, target execStoreTarget, bdArgs []string) string {
+	db := bdArgsFlagValue(bdArgs, "--db")
+	database := bdArgsFlagValue(bdArgs, "--database")
+	if database == "" && bdDBValueNamesADatabase(target.ScopeRoot, db) {
+		database = db
+	}
+	if database != "" {
+		return fmt.Sprintf("database %q", database)
+	}
+	if db == "" {
+		return scopeLabel(target)
+	}
+	path := db
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(target.ScopeRoot, path)
+	}
+	opened := normalizePathForCompare(path)
+	stores := []execStoreTarget{bdCityScopeTarget(cityPath, cfg)}
+	for _, rig := range cfg.Rigs {
+		if strings.TrimSpace(rig.Path) != "" {
+			stores = append(stores, bdRigScopeTarget(cityPath, rig))
+		}
+	}
+	for _, store := range stores {
+		if opened == normalizePathForCompare(filepath.Join(store.ScopeRoot, ".beads")) {
+			return scopeLabel(store)
+		}
+	}
+	return fmt.Sprintf("%q", path)
+}
+
+// bdDBValueNamesADatabase reports whether bd takes a --db value as the name of
+// a server database rather than as a path: the value is a database identifier,
+// as bdDatabaseIdentifier and bdDatabaseIdentifierMaxLen define one, and names
+// no path under bd's working directory, the scope root. bd reads that database
+// in proxied-server mode, creating it when the server holds none by that name,
+// and refuses the command in any other mode. bd's init commands, which only
+// the GC_RIG warning can label, take every --db value as a path.
+func bdDBValueNamesADatabase(scopeRoot, db string) bool {
+	if len(db) > bdDatabaseIdentifierMaxLen || !bdDatabaseIdentifier.MatchString(db) {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(scopeRoot, db))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// bdDatabaseIdentifier and bdDatabaseIdentifierMaxLen define the database
+// names bd accepts (ValidateIdentifier in beads' internal/storage/domain/db).
+var bdDatabaseIdentifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+const bdDatabaseIdentifierMaxLen = 64
+
+// bdArgsFlagValue returns the value a bd argv gives the long flag, as pflag
+// parses the argv under the flags the pinned bd builds declare for its verb
+// (bdflags.ParseArgs): the last occurrence wins. An argv that does not parse
+// under those flags gives no value.
+func bdArgsFlagValue(bdArgs []string, long string) string {
+	verb, _ := bdflags.SplitGlobalFlags(bdArgs)
+	parsed, err := bdflags.ParseArgs(append(bdflags.CommandFlagSpecs(verb), bdflags.GlobalFlagSpecs()...), bdArgs)
+	if err != nil {
+		return ""
+	}
+	values := parsed.Values(long)
+	if len(values) == 0 {
+		return ""
+	}
+	return values[len(values)-1]
 }
 
 func bdRigForArg(cfg *config.City, arg string) (config.Rig, bool) {

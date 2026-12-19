@@ -3213,19 +3213,18 @@ func IsControllerRunning(cityPath string) bool {
 		// Lock file doesn't exist — no controller is running.
 		return false
 	}
-	defer f.Close() //nolint:errcheck // probe only
-
-	lock, err := filelock.Acquire(f, filelock.Options{
+	probe, err := filelock.AcquireFile(f, filelock.Options{
 		Mode:        filelock.Exclusive,
 		NonBlocking: true,
 		Label:       path,
 	})
 	if err != nil {
+		f.Close() //nolint:errcheck // probe only
 		// A busy lock means the controller holds it; an unknown lock error is
 		// treated as running so fixers do not race a controller they cannot rule out.
 		return true
 	}
 	// We got the lock, release immediately — no controller running.
-	lock.Release() //nolint:errcheck // best-effort unlock
+	probe.Close() //nolint:errcheck // best-effort unlock
 	return false
 }

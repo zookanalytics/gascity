@@ -72,12 +72,12 @@ func (s *SessionReconcilerTraceArmStore) withLock(fn func() error) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close() //nolint:errcheck
-	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, Label: s.lockPath})
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, Label: s.lockPath})
 	if err != nil {
+		f.Close() //nolint:errcheck
 		return err
 	}
-	defer lock.Release() //nolint:errcheck
+	defer held.Close() //nolint:errcheck
 	return fn()
 }
 

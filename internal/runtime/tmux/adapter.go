@@ -136,7 +136,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (
 		p.mu.Unlock()
 	}
 
-	if err := stageStartFiles(cfg, os.Stderr); err != nil {
+	if err := stageStartFiles(cfg, p.cfg.FinishStaging, os.Stderr); err != nil {
 		return err
 	}
 
@@ -162,7 +162,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (
 	return err
 }
 
-func stageStartFiles(cfg runtime.Config, warnings io.Writer) error {
+func stageStartFiles(cfg runtime.Config, finish func(runtime.Config) error, warnings io.Writer) error {
 	// Copy overlays and CopyFiles before creating the tmux session.
 	// Local provider: files are on the same filesystem.
 	// V2 per-provider overlay support: StageProviderOverlayDir copies universal
@@ -194,6 +194,11 @@ func stageStartFiles(cfg runtime.Config, warnings io.Writer) error {
 			}
 		}
 		_ = overlay.CopyFileOrDir(cf.Src, dst, io.Discard)
+	}
+	if finish != nil && cfg.WorkDir != "" {
+		if err := finish(cfg); err != nil && warnings != nil {
+			fmt.Fprintf(warnings, "finishing staged files in %s: %v\n", cfg.WorkDir, err) //nolint:errcheck // best-effort warning emission
+		}
 	}
 	return nil
 }
@@ -1573,6 +1578,9 @@ type startOps interface {
 	// writeSystemPrompt writes text to a new system prompt file of the
 	// session's, owned by this launch attempt alone, and returns its path.
 	writeSystemPrompt(name, text string) (string, error)
+	// createSession creates the session running command, its pane kept once
+	// the command exits (remain-on-exit) so that a start whose agent exits at
+	// once can still read the exit status and output off the dead pane.
 	createSession(name, workDir, command string, env map[string]string) error
 	respawnAgent(name, workDir, command string, env map[string]string) error
 	isSessionRunning(name string) bool
@@ -1588,7 +1596,6 @@ type startOps interface {
 	recordUnconfirmedNudge(name, message string, cause error) string
 	sendKeys(name, text string) error
 	paneBusy(name string) (bool, error)
-	setRemainOnExit(name string) error
 	disableMouseAndActivity(name string) error
 	applyMouseMode(name string, mouseOn bool) error
 	runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error
@@ -1673,11 +1680,10 @@ const (
 	setupCancelGrace = 10 * time.Second
 )
 
+// createSession sets remain-on-exit in new-session's own command list, so tmux
+// applies it before it can handle the agent's exit.
 func (o *tmuxStartOps) createSession(name, workDir, command string, env map[string]string) error {
-	if command != "" || len(env) > 0 {
-		return o.tm.newSessionWithCommandAndEnv(name, workDir, command, env, o.programStatus)
-	}
-	return o.tm.NewSession(name, workDir)
+	return o.tm.newSessionWithCommandAndEnv(name, workDir, command, env, o.programStatus, true)
 }
 
 // respawnAgent relaunches the agent command in the session's existing agent
@@ -2029,10 +2035,6 @@ func (o *tmuxStartOps) paneBusy(name string) (bool, error) {
 	return o.tm.paneBusy(target)
 }
 
-func (o *tmuxStartOps) setRemainOnExit(name string) error {
-	return o.tm.SetRemainOnExit(name, true)
-}
-
 func (o *tmuxStartOps) disableMouseAndActivity(name string) error {
 	o.tm.run("set-option", "-t", name, "mouse", "off")             //nolint:errcheck
 	o.tm.run("set-option", "-wt", name, "monitor-activity", "off") //nolint:errcheck
@@ -2306,8 +2308,6 @@ func doStartSession(ctx context.Context, ops startOps, name string, cfg runtime.
 		return err
 	}
 
-	// Enable remain-on-exit for crash forensics. Best-effort.
-	_ = ops.setRemainOnExit(name)
 	// Headless sessions disable mouse tracking and monitor-activity to avoid
 	// terminal escape sequences leaking into agent stdin during controller polls.
 	if !cfg.MouseOn {

@@ -189,23 +189,29 @@ func newDoltLeakGuardedTestingM(m testscript.TestingM, tempRoot string, cleanupP
 	}
 }
 
-// checkoutRootForTestSource returns the nearest repository root above cmd/gc's
-// package directory. The go.mod check is a fail-closed safety guard: if the
-// test binary ever runs from an unexpected directory, the process reaper must
-// narrow its scope rather than treating an arbitrary ancestor as test-owned.
+// checkoutRootForTestSource returns the repository root above cmd/gc's package
+// directory. The package's import path fixes where that root sits. sourceRoot
+// must end in cmd/gc, and the directory above cmd must hold a go.mod file,
+// which makes that directory the root. Any other layout returns "", so a test
+// binary run from an unexpected directory narrows the process reaper's scope.
+// No directory above the root's one position is consulted. An ancestor can
+// hold an unrelated go.mod, such as one left at the root of a shared temp dir,
+// and taking that ancestor for the checkout would put every dolt server under
+// it in the reaper's scope.
 func checkoutRootForTestSource(sourceRoot string) string {
 	if sourceRoot == "" {
 		return ""
 	}
-	for root := filepath.Clean(sourceRoot); ; root = filepath.Dir(root) {
-		if info, err := os.Stat(filepath.Join(root, "go.mod")); err == nil && !info.IsDir() {
-			return root
-		}
-		parent := filepath.Dir(root)
-		if parent == root {
-			return ""
-		}
+	pkgDir := filepath.Clean(sourceRoot)
+	cmdDir := filepath.Dir(pkgDir)
+	if filepath.Base(pkgDir) != "gc" || filepath.Base(cmdDir) != "cmd" {
+		return ""
 	}
+	root := filepath.Dir(cmdDir)
+	if info, err := os.Stat(filepath.Join(root, "go.mod")); err != nil || info.IsDir() {
+		return ""
+	}
+	return root
 }
 
 // leakRoots are the config-path roots the guard treats as test-owned. A dolt

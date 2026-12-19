@@ -364,8 +364,8 @@ invocation the generated work query builds, not with all of "bd ready" —
 "gc ready --help" lists what it takes. A city that relocates no class is
 unaffected.
 
-All arguments after "gc bd" are forwarded to bd unchanged, apart from the
-flags gc adds below. A "list" that filters on the wisps (ephemeral) tier —
+All arguments after "gc bd" are forwarded to bd unchanged, with these
+exceptions. A "list" that filters on the wisps (ephemeral) tier —
 "--type=molecule", "--type=wisp", "--mol-type", "--wisp-type" — also gets
 "--include-infra". bd skips that tier on any list without the flag, so those
 filters would otherwise return [] and exit 0 on a ledger full of live
@@ -409,6 +409,17 @@ assignee never selects the store. It prints "released" when it cleared the
 assignment and "skipped" when that store holds the bead under another
 assignee or status, and exits 1 when that store does not hold the bead.
 
+"where &lt;issue-id&gt;" names the store gc routes that id to. gc routes it by
+the id's prefix, as it routes "show" and "update", and runs bd's own
+"where" in that store without the id, so bd prints that store as it prints
+its own. When no single bound store owns the prefix, because no store
+does, two do, or the rig that does has no path binding, it exits 1 with a
+message on stderr and prints no store. An explicit --rig or --city, or a
+-C directory, chooses the store without the prefix, and "where" names that
+store. On a city that serves a class from its own [storage] binding, an id
+that binding holds is refused, as other commands gc does not serve for
+such a bead are.
+
 gc bd forces BD_EXPORT_AUTO=false to prevent bd's git auto-export hook
 from wedging the wrapper after printing command output. To write a JSONL
 snapshot, run "gc bd export".
@@ -427,6 +438,7 @@ gc bd list --rig my-project -s open
 gc bd --city /path/to/city list    # pins the city (HQ) store, no rig auto-detect
 gc bd heartbeat my-project-abc     # refresh the claim lease you hold
 gc bd release-if-current my-project-abc worker-1
+gc bd where --json my-project-abc  # names the store the bead routes to
 ```
 
 ## gc beads
@@ -3386,10 +3398,12 @@ then exits 0 and the next run continues with what is left. The cap counts
 deletions only; it does not bound how long a run takes.
 
 The controller's watchdog also closes stale open tracking beads, at most every
-30s, independent of this command. It keeps the same in-flight exception with a
-2m window in place of --stale-after, and closes any other open tracking bead
-once it is 2m old. A later config reload does not change a run's recorded
-timeout.
+30s, independent of this command. Unlike this command, it can see which runs
+the controller still has in flight, so it keeps a bead only while its run is
+going: while the controller has the run in flight, or while the exec command
+the bead records is still running and the bead is not yet 2m older than the
+recorded timeout. It closes any other open tracking bead once it is 2m old. A
+later config reload does not change a run's recorded timeout.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one

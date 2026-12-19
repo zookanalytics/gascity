@@ -3127,6 +3127,7 @@ prefix = "ct"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
+	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -3275,6 +3276,7 @@ prefix = "ct"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
+	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -3517,7 +3519,7 @@ dolt.auto-start: false
 
 	a := orders.Order{Name: "pg-env", Trigger: "cooldown", Interval: "1m", Exec: "true"}
 	var stdout, stderr bytes.Buffer
-	result := doOrderRunExecResult(a, cityDir, nil, nil, &stdout, &stderr)
+	result := doOrderRunExecResult(a, cityDir, nil, nil, nil, &stdout, &stderr)
 	if result.code == 0 {
 		t.Fatalf("doOrderRunExecResult = 0, want env failure; stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
@@ -3564,7 +3566,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	result := doOrderRunExecResult(a, cityDir, cfg, nil, &stdout, &stderr)
+	result := doOrderRunExecResult(a, cityDir, cfg, nil, nil, &stdout, &stderr)
 	if result.code == 0 {
 		t.Fatalf("doOrderRunExecResult = 0, want exec failure; stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
@@ -3612,7 +3614,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	result := doOrderRunExecResult(a, cityDir, cfg, nil, &stdout, &stderr)
+	result := doOrderRunExecResult(a, cityDir, cfg, nil, nil, &stdout, &stderr)
 	if result.code != 0 {
 		t.Fatalf("doOrderRunExecResult = %d, want exec success; stdout=%q stderr=%q", result.code, stdout.String(), stderr.String())
 	}

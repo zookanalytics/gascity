@@ -232,6 +232,5 @@ func WithConfigLock(home string, fn func() error) error {
 	if err != nil {
 		return fmt.Errorf("opening registry lock: %w", err)
 	}
-	defer lockFile.Close() //nolint:errcheck
 	return withExclusiveFileLock(lockFile, "registry lock", fn)
 }

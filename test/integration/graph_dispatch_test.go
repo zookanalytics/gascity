@@ -62,7 +62,7 @@ func TestGraphWorkflowSuccessPath(t *testing.T) {
 	cityDir := setupGraphWorkflowCity(t, "success")
 	convoyID, workflowID := startScopedWorkflow(t, cityDir)
 
-	workflow := waitForBeadClosed(t, cityDir, workflowID, graphWorkflowCloseTimeout())
+	workflow := waitForWorkflowBeadClosed(t, cityDir, workflowID, workflowID)
 	if got := metaValue(workflow, "gc.outcome"); got != "pass" {
 		t.Fatalf("workflow outcome = %q, want pass", got)
 	}
@@ -108,7 +108,7 @@ func TestGraphWorkflowFailureRunsCleanup(t *testing.T) {
 	cityDir := setupGraphWorkflowCity(t, "fail-preflight")
 	convoyID, workflowID := startScopedWorkflow(t, cityDir)
 
-	workflow := waitForBeadClosed(t, cityDir, workflowID, graphWorkflowCloseTimeout())
+	workflow := waitForWorkflowBeadClosed(t, cityDir, workflowID, workflowID)
 	if got := metaValue(workflow, "gc.outcome"); got != "fail" {
 		t.Fatalf("workflow outcome = %q, want fail", got)
 	}
@@ -162,12 +162,8 @@ func TestGraphWorkflowFailureRunsCleanup(t *testing.T) {
 func waitForWorkflowTeardown(t *testing.T, cityDir, workflowID string) {
 	t.Helper()
 	cleanup := mustFindWorkflowBeadByRefSuffix(t, cityDir, workflowID, ".cleanup-worktree")
-	waitForBeadClosed(t, cityDir, cleanup.ID, graphWorkflowTeardownTimeout)
+	waitForWorkflowBeadClosed(t, cityDir, workflowID, cleanup.ID)
 }
-
-// graphWorkflowTeardownTimeout bounds the wait for the cleanup-worktree step
-// after the root has closed: one worker hop plus its retry control.
-const graphWorkflowTeardownTimeout = 2 * time.Minute
 
 func assertControlDispatcherLane(t *testing.T, cityDir string) {
 	t.Helper()
@@ -194,10 +190,6 @@ func assertControlDispatcherLane(t *testing.T, cityDir string) {
 	if strings.Contains(workerTrace, "unexpected-control") {
 		t.Fatalf("worker should not receive control beads:\n%s", workerTrace)
 	}
-}
-
-func graphWorkflowCloseTimeout() time.Duration {
-	return 6 * time.Minute
 }
 
 func setupGraphWorkflowCity(t *testing.T, mode string) string {
@@ -344,7 +336,7 @@ func findGraphWorkflowRootForInputConvoy(cityDir, inputConvoyID string) (string,
 
 func waitForBeadClosed(t *testing.T, cityDir, beadID string, timeout time.Duration) graphBead {
 	t.Helper()
-	timeout = clampToTestDeadline(t, timeout, 90*time.Second)
+	timeout = clampToTestDeadline(t, timeout, waitDiagnosticsMargin)
 
 	var waitErr error
 	if bead, err := waitForBeadCondition(t, cityDir, beadID, timeout, func(bead graphBead) bool {
@@ -355,6 +347,129 @@ func waitForBeadClosed(t *testing.T, cityDir, beadID string, timeout time.Durati
 		waitErr = err
 		t.Logf("waitForBeadClosed(%s) ended with %v; collecting diagnostics", beadID, err)
 	}
+	fatalWithWorkflowDiagnostics(t, cityDir, beadID, waitErr)
+	return graphBead{}
+}
+
+// waitDiagnosticsMargin is how much of the test's own deadline a bead wait
+// leaves for writing its diagnostics (clampToTestDeadline says why).
+const waitDiagnosticsMargin = 90 * time.Second
+
+// graphWorkflowStallWindow is how long a workflow may go without advancing
+// before waitForWorkflowBeadClosed declares it wedged. On an 18-core macOS
+// host at 1-minute load 150-230, where each of these tests' steps took a
+// minute or more, the longest gap between two advances was under two and a
+// half minutes: a step that waited out two worker restarts. The window gives
+// about three times that. Too short a window fails a slow host's healthy run.
+// Too long a one only delays the report of a wedged workflow, which the test's
+// own deadline also bounds.
+const graphWorkflowStallWindow = 7 * time.Minute
+
+// graphWorkflowPollInterval is how often waitForWorkflowBeadClosed reads the
+// store. It sets how soon the wait sees a close, never whether it passes.
+const graphWorkflowPollInterval = time.Second
+
+// waitForWorkflowBeadClosed waits for beadID, the root workflowID or one of
+// its beads, to close, and returns it as last read. It is a hang detector, not
+// a bound on how long the workflow takes: it fails only when the workflow
+// stops advancing for graphWorkflowStallWindow, or when the test's own
+// deadline comes within waitDiagnosticsMargin. A loaded host slows every step,
+// but each step still advances the workflow.
+func waitForWorkflowBeadClosed(t *testing.T, cityDir, workflowID, beadID string) graphBead {
+	t.Helper()
+
+	var backstop time.Time
+	if deadline, ok := t.Deadline(); ok {
+		backstop = deadline.Add(-waitDiagnosticsMargin)
+	}
+	ticker := time.NewTicker(graphWorkflowPollInterval)
+	defer ticker.Stop()
+
+	var best workflowAdvance
+	bestScore, lastAdvance := -1, time.Now()
+	for {
+		beads, err := listGraphBeads(cityDir)
+		if err != nil {
+			t.Logf("bd list error while waiting for %s (retrying): %v", beadID, err)
+		} else {
+			for _, bead := range beads {
+				if bead.ID == beadID && bead.Status == "closed" {
+					return bead
+				}
+			}
+			if seen := workflowAdvanceOf(beads, workflowID); seen.score() > bestScore {
+				best, bestScore, lastAdvance = seen, seen.score(), time.Now()
+			}
+		}
+
+		var waitErr error
+		switch {
+		case time.Since(lastAdvance) >= graphWorkflowStallWindow:
+			waitErr = fmt.Errorf("workflow %s made no progress for %s, after it reached %s", workflowID, graphWorkflowStallWindow, best)
+		case !backstop.IsZero() && time.Now().After(backstop):
+			waitErr = fmt.Errorf("the test's own deadline is %s away, with workflow %s at %s", waitDiagnosticsMargin, workflowID, best)
+		}
+		if waitErr != nil {
+			t.Logf("waitForWorkflowBeadClosed(%s) ended with %v; collecting diagnostics", beadID, waitErr)
+			fatalWithWorkflowDiagnostics(t, cityDir, beadID, waitErr)
+		}
+		<-ticker.C
+	}
+}
+
+// workflowAdvance counts how far a workflow has got: its beads, which are the
+// root and every bead whose gc.root_bead_id names it, and how many of them are
+// claimed or closed.
+type workflowAdvance struct {
+	beads, claimed, closed int
+}
+
+func workflowAdvanceOf(beads []graphBead, workflowID string) workflowAdvance {
+	var a workflowAdvance
+	for _, bead := range beads {
+		if bead.ID != workflowID && metaValue(bead, "gc.root_bead_id") != workflowID {
+			continue
+		}
+		a.beads++
+		switch bead.Status {
+		case "in_progress":
+			a.claimed++
+		case "closed":
+			a.closed++
+		}
+	}
+	return a
+}
+
+// score rises with each bead the controller adds and with each claim and
+// close, and falls when a claim is given back, so a wait that counts only a
+// new high as progress does not take a claim-and-release loop for progress.
+func (a workflowAdvance) score() int {
+	return a.beads + a.claimed + 2*a.closed
+}
+
+func (a workflowAdvance) String() string {
+	return fmt.Sprintf("%d beads, %d claimed, %d closed", a.beads, a.claimed, a.closed)
+}
+
+// listGraphBeads reads every bead in the city's store.
+func listGraphBeads(cityDir string) ([]graphBead, error) {
+	out, err := bdDolt(cityDir, "list", "--json", "--all", "--limit=0")
+	if err != nil {
+		return nil, fmt.Errorf("bd list --json failed: %w\noutput: %s", err, out)
+	}
+	var beads []graphBead
+	if err := json.Unmarshal([]byte(strings.TrimSpace(extractJSONPayload(out))), &beads); err != nil {
+		return nil, fmt.Errorf("unmarshal bead list: %w", err)
+	}
+	return beads, nil
+}
+
+// fatalWithWorkflowDiagnostics fails the test for a wait on beadID that ended
+// with waitErr, printing the store, the ready queues, the worker session and
+// the traces a reader needs to tell a slow workflow from a wedged one.
+func fatalWithWorkflowDiagnostics(t *testing.T, cityDir, beadID string, waitErr error) {
+	t.Helper()
 
 	out, err := bdDolt(cityDir, "list", "--json", "--all", "--limit=0")
 	if err != nil {
@@ -380,7 +495,6 @@ func waitForBeadClosed(t *testing.T, cityDir, beadID string, timeout time.Durati
 	workflowTraceOut := readGraphWorkflowTraceFiles(cityDir)
 	t.Fatalf("waiting for bead %s to close failed: %v\nready:\n%s\nready worker:\n%s\nsessions:\n%s\nworker peek:\n%s\ntrace:\n%s\nworkflow trace:\n%s\nbeads:\n%s",
 		beadID, waitErr, readyOut, readyAssigneeOut, sessionListOut, sessionPeekOut, traceOut, workflowTraceOut, out)
-	return graphBead{}
 }
 
 func readGraphWorkflowTraceFiles(cityDir string) string {

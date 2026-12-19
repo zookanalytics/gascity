@@ -483,32 +483,20 @@ func newSnapshotID(to string, now time.Time) (string, error) {
 	}
 }
 
-// snapshotDirLock is a held snapshot lock on a snapshot directory. Close
-// releases the lock and closes the lock file.
-type snapshotDirLock struct {
-	file *os.File
-	lock *filelock.Lock
-}
-
-// Close releases the lock and closes its file.
-func (l *snapshotDirLock) Close() error {
-	return errors.Join(l.lock.Release(), l.file.Close())
-}
-
 // lockSnapshotDir takes the directory's snapshot lock, refusing when another
 // snapshot or a restore holds it.
-func lockSnapshotDir(to string) (*snapshotDirLock, error) {
+func lockSnapshotDir(to string) (*filelock.File, error) {
 	path := filepath.Join(to, storageSnapshotLockName)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
+	held, err := filelock.AcquireFile(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
 	if err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("another snapshot or restore is using %s; run this again when it is done", to)
 	}
-	return &snapshotDirLock{file: f, lock: lock}, nil
+	return held, nil
 }
 
 // snapshotIDs lists the snapshot directories in to and whether each is

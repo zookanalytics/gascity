@@ -162,14 +162,12 @@ the [controller](architecture/controller.md), and the
 
 ## Debt
 
-- **A run's tracking bead does not show whether the run is still going.**
-  The controller reads an order's open tracking bead as its run still going,
-  and holds the order's next run back when it finds one. After a restart, a
-  run that ended with the old controller can keep its order from running
-  until the run's timeout passes. After a crash, the next controller can
-  close the tracking bead of an exec run that is still going, and a second
-  run can start beside it. Order dispatch does not yet meet Work converges
-  across a restart. gc-xpnop0 and gc-8utvkm retire it.
+- **An exec order run that outlives its controller is never stopped.**
+  Only the controller that starts an exec run kills it at its timeout. When
+  that controller crashes, the run's command keeps going, and once the
+  run's timeout passes the order's next run can start beside it. Order
+  dispatch does not yet meet Work converges for such a run. gc-s4ncmx
+  retires it.
 - **Some session decisions still sit outside sessions.** The controller's
   reconciler and some `gc` commands decide some session lifecycle changes
   and patch the session's record themselves, so a change to how sessions

@@ -391,3 +391,47 @@ func TestInitRefusesAPlantedGitTemplate(t *testing.T) {
 		t.Errorf("after the hook was removed, GIT_TEMPLATE_DIR=%q, want the same template %q", got, template)
 	}
 }
+
+// TestInitCompletesAGitTemplateACleanerThinnedOut verifies init() puts back
+// what a temp-dir cleaner deleted from the template and runs on. macOS's daily
+// tmp_cleaner deletes config, info/exclude and the empty hooks/ from an old
+// template in /tmp, and keeps info/. The first run makes the template; the
+// second finds those three entries gone, and must report the same template,
+// whole again.
+func TestInitCompletesAGitTemplateACleanerThinnedOut(t *testing.T) {
+	if os.Getenv("GC_TESTENV_CHILD") == "1" {
+		childReportsGitTemplateDir()
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable: %v", err)
+	}
+	const test = "TestInitCompletesAGitTemplateACleanerThinnedOut"
+	root := t.TempDir()
+	env := []string{"TEST_SRCDIR=bazel", "TMPDIR=" + root}
+
+	template := reexecReportingGitTemplateDir(t, exe, test, env...)
+	assertIsGitTemplateIn(t, template, root)
+	if t.Failed() {
+		t.FailNow()
+	}
+	for _, rel := range []string{"config", filepath.Join("info", "exclude"), "hooks"} {
+		if err := os.RemoveAll(filepath.Join(template, rel)); err != nil {
+			t.Fatalf("deleting %s from the template: %v", rel, err)
+		}
+	}
+
+	if got := reexecReportingGitTemplateDir(t, exe, test, env...); got != template {
+		t.Errorf("after a cleaner thinned out the template, GIT_TEMPLATE_DIR=%q, want the same template %q", got, template)
+	}
+	config, err := os.ReadFile(filepath.Join(template, "config"))
+	if err != nil || !strings.Contains(string(config), "auto = false") {
+		t.Errorf("the template's config after init() = %q (err %v), want it to turn auto-maintenance off", config, err)
+	}
+	if fi, err := os.Stat(filepath.Join(template, "hooks")); err != nil || !fi.IsDir() {
+		t.Errorf("no hooks directory in %s after init() (stat err %v)", template, err)
+	}
+	if _, err := os.Stat(filepath.Join(template, "info", "exclude")); err != nil {
+		t.Errorf("no info/exclude in %s after init(): %v", template, err)
+	}
+}

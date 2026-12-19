@@ -611,6 +611,9 @@ func TestAgentBaseImageUpgradesPatchedOSPackages(t *testing.T) {
 	for _, pkg := range []string{
 		// apt set, CVE-2026-109518, fixed in 2.8.4ubuntu0.1.
 		"apt", "libapt-pkg6.0t64",
+		// glibc set, CVE-2026-136270 (privilege escalation in AT_SECURE
+		// programs; the image installs setuid sudo), fixed in 2.39-0ubuntu8.13.
+		"libc6", "libc-bin",
 	} {
 		if !strings.Contains(upgrade, "\n    "+pkg+" \\") {
 			t.Errorf("contrib/k8s/Dockerfile.base --only-upgrade list missing %q", pkg)
@@ -675,6 +678,10 @@ func TestRebuiltToolsForcePatchedXModules(t *testing.T) {
 		// Dolt v1.18.0), which CVE-2026-63209 affects; GO-2026-6865 affects every
 		// version below 1.20.2.
 		"github.com/klauspost/compress": "COMPRESS_VERSION",
+		// The pinned gh source selects go-openapi/swag/yamlutils v0.26.0, which
+		// CVE-2026-85280 (uncontrolled resource consumption parsing YAML) affects;
+		// v0.27.1 is fixed.
+		"github.com/go-openapi/swag/yamlutils": "SWAG_YAMLUTILS_VERSION",
 	}
 	doltModules := map[string]string{
 		"golang.org/x/crypto":           "XCRYPTO_VERSION",
@@ -872,14 +879,12 @@ func TestTrivyIgnoreRejectsPathPatternAndUnscopedWaivers(t *testing.T) {
 
 // TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools enforces that the rebuilt-from-
 // source tools (bd, dolt, gh) carry no waiver at all. They are rebuilt with the Go
-// 1.27.4 toolchain, which fixes every stdlib CVE listed, and Dockerfile.base forces
+// 1.27.5 toolchain, which fixes every stdlib CVE listed, and Dockerfile.base forces
 // x/crypto, x/net, x/text and thrift forward in the gh and Dolt builds the same way
 // it forces grpc, so a waiver on those paths would let the scan gate mask a regressed
-// rebuild instead of proving the fix holds. The surviving reviewed waivers are the
-// three kubectl entries the v1.36.6 pin does not clear (CVE-2026-78669, the
-// owner-approved CVE-2026-56851 and CVE-2026-78661); kubectl is an upstream-signed
-// prebuilt this repo installs rather than builds, so nothing here can move its
-// dependencies, and a kubectl waiver outside that reviewed set fails here too.
+// rebuild instead of proving the fix holds. kubectl is an upstream-signed prebuilt
+// this repo installs rather than builds, so only its pin can move its dependencies,
+// and a kubectl waiver that reviewedWaivers does not name fails here too.
 // gc's module waivers are enforced separately by
 // TestTrivyIgnoreDropsGCModuleWaiversPastThreshold.
 func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
@@ -911,34 +916,16 @@ func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
 		"CVE-2026-56859": true, "CVE-2026-56860": true, "CVE-2026-56862": true,
 	}
 	// Waivers that survive, checked as present so an entry cannot be dropped without
-	// a deliberate edit here, and as the only rebuilt-path entries allowed, so the set
-	// cannot grow without one either. The bd and gc paths of the grpc pair were removed
-	// after both moved to 1.83.2; the gh and Dolt grpc paths (CVE-2026-84304,
-	// CVE-2026-84445) were removed once Dockerfile.base's own GRPC_VERSION also reached
-	// 1.83.2, clearing both CVEs for both binaries. The thrift entry (CVE-2026-43871)
-	// is gone entirely: Dockerfile.agent forced bd's thrift to 0.24.0 first, and
-	// Dockerfile.base's own THRIFT_VERSION has now followed for the Dolt rebuild, so
-	// no rebuilt path is waived for it and a regression below 0.24.0 fails the scan.
-	// Nothing rebuilt from source is waived here any more; only kubectl is, and
-	// kubectl is a prebuilt.
-	reviewedWaivers := map[string]map[string]bool{
-		// No kubectl release ships x/net >= 0.60.0 yet.
-		"CVE-2026-78669": {"usr/local/bin/kubectl": true},
-		// Owner-approved 2026-10-25 (code-scanning alert #481): no kubectl release
-		// ships x/text >= 0.41.0 yet. The statement in .trivyignore.yaml carries the
-		// reasoning.
-		"CVE-2026-56851": {"usr/local/bin/kubectl": true},
-		// Owner-approved 2026-11-06: no kubectl release ships x/net >= 0.62.0 yet,
-		// and the x/net/html parser it fixes is not compiled into kubectl. The
-		// statement in .trivyignore.yaml carries the reasoning.
-		"CVE-2026-78661": {"usr/local/bin/kubectl": true},
-	}
+	// a deliberate edit here, and as the only rebuilt-path or kubectl entries allowed,
+	// so the set cannot grow without one either. It is empty: nothing rebuilt from
+	// source is waived, and neither is kubectl.
+	reviewedWaivers := map[string]map[string]bool{}
 	foundReviewed := map[string]map[string]bool{}
 
 	for _, v := range doc.Vulnerabilities {
 		for _, p := range v.Paths {
 			if stdlibCVEs[v.ID] && rebuiltPaths[p] {
-				t.Errorf("%s still waives rebuilt tool %q for a Go-stdlib CVE the 1.27.4 rebuild clears; drop the path so the scan proves the fix stays effective", v.ID, p)
+				t.Errorf("%s still waives rebuilt tool %q for a Go-stdlib CVE the 1.27.5 rebuild clears; drop the path so the scan proves the fix stays effective", v.ID, p)
 			}
 			if allowedPaths, ok := reviewedWaivers[v.ID]; ok && allowedPaths[p] {
 				if foundReviewed[v.ID] == nil {

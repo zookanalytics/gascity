@@ -66,14 +66,24 @@ func awaitClose(t *testing.T, ch <-chan struct{}, what string) {
 // being waited on and is used to build the failure message.
 func awaitCond(t *testing.T, cond func() bool, what string) {
 	t.Helper()
+	if !pollWithinHangBudget(cond) {
+		t.Fatalf("%s did not happen within the hang budget (%s)", what, hangBudget)
+	}
+}
+
+// pollWithinHangBudget reports whether cond reports true within hangBudget,
+// evaluating it once before any sleep and then every hangPollInterval. It is
+// awaitCond's wait for a caller that has no *testing.T to fail, such as a
+// testscript command.
+func pollWithinHangBudget(cond func() bool) bool {
 	deadline := time.After(hangBudget)
 	for {
 		if cond() {
-			return
+			return true
 		}
 		select {
 		case <-deadline:
-			t.Fatalf("%s did not happen within the hang budget (%s)", what, hangBudget)
+			return false
 		case <-time.After(hangPollInterval):
 		}
 	}
