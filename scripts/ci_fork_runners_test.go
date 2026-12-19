@@ -35,17 +35,8 @@ const forkOwnerID = "1"
 // runs-on that reads the runner-policy job's outputs is runner_policy.py's
 // choice, which test_runner_policy.py covers.
 func TestForkPullRequestWorkflowsGetGitHubHostedRunners(t *testing.T) {
-	root := repoRoot(t)
-	var paths []string
-	for _, pattern := range []string{"*.yml", "*.yaml"} {
-		matches, err := filepath.Glob(filepath.Join(root, ".github", "workflows", pattern))
-		if err != nil {
-			t.Fatal(err)
-		}
-		paths = append(paths, matches...)
-	}
 	var pullRequestWorkflows int
-	for _, path := range paths {
+	for _, path := range workflowPaths(t, repoRoot(t)) {
 		name := filepath.Base(path)
 		body, err := os.ReadFile(path)
 		if err != nil {
@@ -77,6 +68,143 @@ func TestForkPullRequestWorkflowsGetGitHubHostedRunners(t *testing.T) {
 	}
 }
 
+// setupBazelAction is the local action a job that runs Bazel sets it up with.
+const setupBazelAction = "./.github/actions/setup-bazel"
+
+// TestForkBazelJobsRunOnTheWorkersRelease pins the runner a fork gives a job
+// that runs Bazel. A fork's own CI runs the hermetic toolchain and the tests
+// it links on that runner, in place of an rbe-west worker (bazel.yml's mode
+// local, review-formulas' shard), and they load the shared libraries of the
+// workers' release, the os line of tools/rbe/worker-env.txt. A label that
+// names no release, such as ubuntu-latest, moves to a newer release when
+// GitHub moves it, and the job then fails to link or to load its tests'
+// libraries. So every job with a setup-bazel step must resolve under a fork's
+// owner, whatever values its other inputs take, to the GitHub-hosted label
+// of the workers' release.
+func TestForkBazelJobsRunOnTheWorkersRelease(t *testing.T) {
+	root := repoRoot(t)
+	want := workersReleaseRunner(t, root)
+	var bazelJobs int
+	for _, path := range workflowPaths(t, root) {
+		name := filepath.Base(path)
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Jobs map[string]struct {
+				RunsOn yaml.Node `yaml:"runs-on"`
+				Steps  []struct {
+					Uses string `yaml:"uses"`
+				} `yaml:"steps"`
+			} `yaml:"jobs"`
+		}
+		if err := yaml.Unmarshal(body, &doc); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, id := range slices.Sorted(maps.Keys(doc.Jobs)) {
+			job := doc.Jobs[id]
+			runsBazel := false
+			for _, step := range job.Steps {
+				runsBazel = runsBazel || step.Uses == setupBazelAction
+			}
+			if !runsBazel {
+				continue
+			}
+			bazelJobs++
+			for _, value := range runsOnValues(job.RunsOn) {
+				labels, err := forkRunsOnLabels(value)
+				if err != nil {
+					t.Errorf("%s jobs.%s.runs-on %q: %v", name, id, value, err)
+					continue
+				}
+				for _, label := range labels {
+					if label != want {
+						t.Errorf("%s jobs.%s.runs-on %q resolves to %q in a fork, want %s, the workers' release (%s)", name, id, value, label, want, rbeWorkerEnvManifest)
+					}
+				}
+			}
+		}
+	}
+	if bazelJobs == 0 {
+		t.Fatalf("no job uses %s; the walk is broken", setupBazelAction)
+	}
+}
+
+// workersReleaseRunner returns the GitHub-hosted label of the rbe-west
+// workers' release, ubuntu-<version> for the manifest's line
+// "os ubuntu <version>".
+func workersReleaseRunner(t *testing.T, root string) string {
+	t.Helper()
+	for _, line := range strings.Split(readFile(t, root, rbeWorkerEnvManifest), "\n") {
+		if version, ok := strings.CutPrefix(line, "os ubuntu "); ok {
+			return "ubuntu-" + version
+		}
+	}
+	t.Fatalf("%s has no os ubuntu line", rbeWorkerEnvManifest)
+	return ""
+}
+
+// forkRunsOnLabels returns, sorted, every label a runs-on value resolves to
+// under a fork's owner, over every combination of its other inputs.
+func forkRunsOnLabels(value string) ([]string, error) {
+	contexts, err := runsOnContexts(value)
+	if err != nil {
+		return nil, err
+	}
+	var labels []string
+	for _, ctx := range contexts {
+		ctx[blacksmithOwnerInput] = forkOwnerID
+		label, err := resolveRunsOn(value, ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(labels, label) {
+			labels = append(labels, label)
+		}
+	}
+	slices.Sort(labels)
+	return labels, nil
+}
+
+func TestForkRunsOnLabels(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  []string
+	}{
+		{"ubuntu-24.04", []string{"ubuntu-24.04"}},
+		{"${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}", []string{"ubuntu-24.04"}},
+		{"${{ github.repository_owner_id != '255961667' && 'ubuntu-24.04' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}", []string{"ubuntu-24.04"}},
+		// A label that moves with GitHub is reported as written.
+		{"${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}", []string{"ubuntu-latest"}},
+		// Another input picks between two fork labels: both are reported.
+		{"${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || needs.gate.outputs.mode == 'remote' && 'ubuntu-24.04' || 'ubuntu-latest' }}", []string{"ubuntu-24.04", "ubuntu-latest"}},
+	} {
+		got, err := forkRunsOnLabels(tc.value)
+		if err != nil {
+			t.Errorf("forkRunsOnLabels(%q): %v", tc.value, err)
+			continue
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("forkRunsOnLabels(%q) = %q, want %q", tc.value, got, tc.want)
+		}
+	}
+}
+
+// workflowPaths returns every workflow file under root's .github/workflows.
+func workflowPaths(t *testing.T, root string) []string {
+	t.Helper()
+	var paths []string
+	for _, pattern := range []string{"*.yml", "*.yaml"} {
+		matches, err := filepath.Glob(filepath.Join(root, ".github", "workflows", pattern))
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, matches...)
+	}
+	return paths
+}
+
 // blacksmithRunsOnProblem resolves a runs-on value that names a Blacksmith
 // label under every combination of its inputs, once with blacksmithOwnerInput
 // set to a fork's owner and once to gastownhallOwnerID. It reports a
@@ -87,25 +215,12 @@ func blacksmithRunsOnProblem(value string) error {
 	if !strings.Contains(value, "blacksmith-") {
 		return nil
 	}
-	inputs, literals, err := runsOnInputs(value)
+	contexts, err := runsOnContexts(value)
 	if err != nil {
 		return err
 	}
-	combinations := 1
-	for range inputs {
-		combinations *= len(literals) + 1
-		if combinations > 1<<16 {
-			return fmt.Errorf("reads %d inputs, too many to check every combination", len(inputs))
-		}
-	}
 	reachesBlacksmith := false
-	for n := range combinations {
-		ctx := map[string]string{}
-		for i, rest := 0, n; i < len(inputs); i, rest = i+1, rest/(len(literals)+1) {
-			if choice := rest % (len(literals) + 1); choice > 0 {
-				ctx[inputs[i]] = literals[choice-1]
-			}
-		}
+	for _, ctx := range contexts {
 		ctx[blacksmithOwnerInput] = forkOwnerID
 		label, err := resolveRunsOn(value, ctx)
 		if err != nil {
@@ -310,6 +425,34 @@ func runsOnValues(node yaml.Node) []string {
 		return values
 	}
 	return nil
+}
+
+// runsOnContexts returns a context for every combination of the inputs value
+// reads, each input unset or set to one of the literals value compares with.
+// blacksmithOwnerInput is left for the caller to set.
+func runsOnContexts(value string) ([]map[string]string, error) {
+	inputs, literals, err := runsOnInputs(value)
+	if err != nil {
+		return nil, err
+	}
+	combinations := 1
+	for range inputs {
+		combinations *= len(literals) + 1
+		if combinations > 1<<16 {
+			return nil, fmt.Errorf("reads %d inputs, too many to check every combination", len(inputs))
+		}
+	}
+	contexts := make([]map[string]string, 0, combinations)
+	for n := range combinations {
+		ctx := map[string]string{}
+		for i, rest := 0, n; i < len(inputs); i, rest = i+1, rest/(len(literals)+1) {
+			if choice := rest % (len(literals) + 1); choice > 0 {
+				ctx[inputs[i]] = literals[choice-1]
+			}
+		}
+		contexts = append(contexts, ctx)
+	}
+	return contexts, nil
 }
 
 // runsOnInputs returns the context values every ${{ }} in value reads, other
