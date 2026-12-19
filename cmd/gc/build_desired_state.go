@@ -8275,8 +8275,6 @@ func materializeProviderOverlaysBeforeFingerprint(
 	// prepareTemplateResolution), so it must be the sole writer of those files
 	// ON THE RECONCILE TICK. Staging them too leaves two writers with
 	// disagreeing hook-entry matchers and a permanent codex-hooks-drift hybrid.
-	// The runtime task-worktree staging path keeps staging them — it is their
-	// sole writer.
 	//
 	// Only the files hooks.Install actually writes are skipped. A mergeable file
 	// no installer owns — a codex agent's .codex/hooks.json when install_agent_hooks
@@ -8284,8 +8282,7 @@ func materializeProviderOverlaysBeforeFingerprint(
 	// it left session-start staging as its first writer, AFTER this tick's
 	// fingerprint: the next tick's CopyFiles probe then found a hook file GC had
 	// generated itself, and the reconciler drained the freshly started worker
-	// for config drift. Staged here, the file exists before every fingerprint,
-	// and session start re-merges the same overlay into it idempotently.
+	// for config drift. Staged here, the file exists before every fingerprint.
 	//
 	// "Sole writer" is scoped to the tick on purpose. For a persistent
 	// (non-task) agent the home dir is also the session workDir, and
@@ -8293,9 +8290,8 @@ func materializeProviderOverlaysBeforeFingerprint(
 	// path — internal/runtime/tmux.stageStartFiles and
 	// runtime.StageSessionWorkDir (subprocess/acp) both call
 	// StageProviderOverlayDir with a nil skip. So a hybrid document can
-	// reappear at session start; the next tick converges it. That turns the
-	// permanent drift this fix targets into a transient one, which is the
-	// actual invariant — not that nothing else ever writes these paths.
+	// reappear at session start. For a tmux start's Codex hooks file, see
+	// normalizeStartStagedCodexHooks.
 	//
 	// Versioned hook files are also excluded, via hooks.PreserveManagedFile.
 	// Staging has no version check and writes no backup, so without this it
@@ -8343,6 +8339,37 @@ func normalizeStagedCodexHooks(bp *agentBuildParams, overlayProviders []string, 
 		}
 		return
 	}
+}
+
+// normalizeStartStagedCodexHooks returns the tmux start's FinishStaging for
+// cityPath. A session start stages the overlays into the work dir again after
+// template resolution (internal/runtime/tmux stageStartFiles), and its merge
+// puts the raw overlay's unbound entries back into the Codex hooks file. This
+// rebinds the file as normalizeStagedCodexHooks does after resolution's
+// staging, so the session launches on the file resolution wrote. A start that
+// stages no Codex hook surface is left alone.
+func normalizeStartStagedCodexHooks(cityPath string) func(runtime.Config) error {
+	return func(cfg runtime.Config) error {
+		if !startStagesCodexHooks(cfg) {
+			return nil
+		}
+		return hooks.NormalizeManagedCodexHooks(fsys.OSFS{}, cityPath, cfg.WorkDir)
+	}
+}
+
+// startStagesCodexHooks reports whether a start of cfg stages a Codex hook
+// surface: its launch family is codex, which cfg.ProviderName carries already
+// resolved, or one of the per-provider overlay slots it stages is.
+func startStagesCodexHooks(cfg runtime.Config) bool {
+	if cfg.ProviderName == "codex" {
+		return true
+	}
+	for _, name := range runtime.EffectiveOverlayProviderNames(cfg) {
+		if name == "codex" {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveTemplatePrepared(bp *agentBuildParams, cfgAgent *config.Agent, qualifiedName string, fpExtra map[string]string) (TemplateParams, error) {
