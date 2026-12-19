@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/git"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -173,17 +174,54 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_UnpushedProbeError(t *testing.T) {
 	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
 
-func TestPruneAgentHomeWorktreeIfSafeInfo_RigPathUnresolved(t *testing.T) {
-	fx := newPruneFixture(t)
-	fx.cfg.Rigs = nil
-	fx.setProbe(fx.workerDir, &fakeGitProbe{isRepo: true})
+// TestPruneAgentHomeWorktreeIfSafeInfo_RemovesThroughTheMainWorktree pins
+// where the removal runs: from the main worktree the worker_dir's own worktree
+// list names first, for a city-scoped agent's session with no rig configured.
+// A list that cannot be read, or a worker_dir that is the main worktree, keeps
+// the folder.
+func TestPruneAgentHomeWorktreeIfSafeInfo_RemovesThroughTheMainWorktree(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mainIsWD  bool
+		listErr   error
+		wantPrune bool
+		wantLog   string
+	}{
+		{name: "the main worktree the list names first", wantPrune: true, wantLog: "pruned worker_dir"},
+		{name: "an unreadable worktree list", listErr: errors.New("git worktree list failed"), wantLog: "cannot list its repository's worktrees"},
+		{name: "a worker_dir that is its repository's main worktree", mainIsWD: true, wantLog: "its repository's main worktree"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newPruneFixture(t)
+			fx.cfg.Rigs = nil
+			main := filepath.Join(fx.cityPath, "repos", "main")
+			list := []git.Worktree{{Path: main}, {Path: fx.workerDir}}
+			if tc.mainIsWD {
+				list = []git.Worktree{{Path: fx.workerDir}}
+			}
+			wdProbe := &fakeGitProbe{isRepo: true, worktrees: list, worktreeListErr: tc.listErr}
+			fx.setProbe(fx.workerDir, wdProbe)
+			mainProbe := &fakeGitProbe{isRepo: true}
+			fx.setProbe(main, mainProbe)
+			// A city-scoped agent's session, whose agent asks for the removal.
+			yes := true
+			fx.cfg.Agents = []config.Agent{{Name: "helper", PruneWorkerDir: &yes}}
+			info := fx.sessionInfo()
+			info.Template = "helper"
+			info.SessionNameMetadata = "helper"
 
-	var stderr bytes.Buffer
-	pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, livePruneAllowed(), &stderr)
-	if !strings.Contains(stderr.String(), "rig path unresolved") {
-		t.Errorf("expected rig-unresolved log; got %q", stderr.String())
+			var stderr bytes.Buffer
+			pruneAgentHomeWorktreeIfSafeInfo(info, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr)
+			if mainProbe.removeInvoked != tc.wantPrune || (tc.wantPrune && mainProbe.removedPath != fx.workerDir) || wdProbe.removeInvoked {
+				t.Fatalf("removal: through the main worktree %v on %q, through the worker_dir %v; want %v through the main worktree alone; stderr=%q",
+					mainProbe.removeInvoked, mainProbe.removedPath, wdProbe.removeInvoked, tc.wantPrune, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantLog) {
+				t.Fatalf("stderr = %q, want it to say %q", stderr.String(), tc.wantLog)
+			}
+			assertNoWorktreeStaleMarker(t, fx.workerDir)
+		})
 	}
-	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
 
 func TestPruneAgentHomeWorktreeIfSafeInfo_RemoveFails(t *testing.T) {
@@ -421,12 +459,10 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_OwnRecordedSessionDirDoesNotBlockSelf(
 	rigProbe := &fakeGitProbe{isRepo: true}
 	fx.setProbe(fx.rigRoot, rigProbe)
 
-	// The reconciler gathers the active-session set from the snapshot taken at
-	// tick start, which still lists the session being pruned as open — so its
-	// own worker_dir appears in sessionDirs. That self-reference must not read
-	// as a live signal against its own worktree.
+	// The closing session's own worker_dir appears in sessionDirs. That
+	// self-reference must not read as a live signal against its own worktree.
 	var stderr bytes.Buffer
-	pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, liveViaSession(fx.workerDir), &stderr)
+	pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, liveViaSession(fx.sessionInfo().ID, fx.workerDir), &stderr)
 	if !rigProbe.removeInvoked {
 		t.Errorf("WorktreeRemove not invoked; the retired session's own dir wrongly blocked its own prune; log: %q", stderr.String())
 	}
@@ -446,7 +482,7 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_OtherSessionNestedDirBlocks(t *testing
 		t.Fatalf("mkdir nested: %v", err)
 	}
 	var stderr bytes.Buffer
-	pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, liveViaSession(nested), &stderr)
+	pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, liveViaSession("session-2", nested), &stderr)
 	if rigProbe.removeInvoked {
 		t.Error("WorktreeRemove invoked while a different open session works beneath the worktree")
 	}
@@ -457,12 +493,10 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_OtherSessionNestedDirBlocks(t *testing
 }
 
 // TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot
-// reproduces the reconciler's real pre-close composition rather than a
-// hand-built sessionDirs: the pass builds its liveness inputs from the snapshot
-// captured at tick start (via liveSessionWorktreeDirs), which lists the prunable
-// pool session as open, then closes and prunes that same session with the frozen
-// inputs. The session's own worker_dir is therefore in the carried set and must
-// not block reclaiming its now-retired worktree.
+// builds sessionDirs with openSessionWorkDirs, rather than by hand, from a
+// snapshot that lists the prunable pool session as open. The session's own
+// worker_dir is therefore in the set and must not block reclaiming its
+// worktree.
 func TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot(t *testing.T) {
 	fx := newPruneFixture(t)
 	fx.setProbe(fx.workerDir, &fakeGitProbe{isRepo: true})
@@ -473,11 +507,10 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot(t *
 	snapshot := newSessionBeadSnapshotFromInfos([]sessionpkg.Info{info})
 	pruneLiveness := worktreeLivenessInputs{
 		live:        liveWorktreeState{scanned: true},
-		sessionDirs: liveSessionWorktreeDirs(snapshot),
+		sessionDirs: openSessionWorkDirs(fx.cityPath, snapshot.OpenInfos()),
 	}
-	// Guard the reproduction: the session's worker_dir really is in the set the
-	// pass would carry, so a passing prune proves the self-filter, not an
-	// accidentally-empty set.
+	// Guard the setup: the session's worker_dir really is in the set, so a
+	// passing prune proves the self-filter, not an accidentally-empty set.
 	if len(pruneLiveness.sessionDirs) == 0 {
 		t.Fatal("snapshot produced no session dirs; test would not exercise the self-reference")
 	}
@@ -487,6 +520,37 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot(t *
 	if !rigProbe.removeInvoked {
 		t.Fatalf("retired pool session present in the open snapshot was not pruned; log: %q", stderr.String())
 	}
+}
+
+// TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderAnotherOpenSessionInTheSnapshotRecords
+// is the same composition with a second open session in the
+// snapshot that records the same worker_dir, as the next session in the same
+// pool slot does: the prune drops the closing session's own entries, not the
+// other session's, so the folder stays.
+func TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderAnotherOpenSessionInTheSnapshotRecords(t *testing.T) {
+	fx := newPruneFixture(t)
+	fx.setProbe(fx.workerDir, &fakeGitProbe{isRepo: true})
+	rigProbe := &fakeGitProbe{isRepo: true}
+	fx.setProbe(fx.rigRoot, rigProbe)
+
+	info := fx.sessionInfo()
+	successor := fx.sessionInfo()
+	successor.ID = "session-2"
+	snapshot := newSessionBeadSnapshotFromInfos([]sessionpkg.Info{info, successor})
+	pruneLiveness := worktreeLivenessInputs{
+		live:        liveWorktreeState{scanned: true},
+		sessionDirs: openSessionWorkDirs(fx.cityPath, snapshot.OpenInfos()),
+	}
+
+	var stderr bytes.Buffer
+	pruneAgentHomeWorktreeIfSafeInfo(info, fx.cityPath, fx.cfg, pruneLiveness, &stderr)
+	if rigProbe.removeInvoked {
+		t.Fatalf("WorktreeRemove invoked for a folder another open session records; log: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "active session dir") {
+		t.Errorf("expected active-session reason log; got %q", stderr.String())
+	}
+	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
 
 func TestPruneAgentHomeWorktreeIfSafeInfo_LiveTakesPrecedenceOverGitState(t *testing.T) {
@@ -509,31 +573,136 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_LiveTakesPrecedenceOverGitState(t *tes
 	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
 
-func TestLookupRigRootForSessionInfo(t *testing.T) {
-	cfg := &config.City{
-		Rigs: []config.Rig{
-			{Name: "demo", Path: "/x/demo"},
-			{Name: "other", Path: "/x/other"},
-		},
-	}
-	cases := []struct {
-		name     string
-		template string
-		want     string
+// TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheAgentsSetting pins what
+// decides whether a closing session's folder goes: its agent's
+// prune_worker_dir, whose default removes an unnamed pool seat's folder and
+// keeps a manual one's and a configured named session's, pool marker or not,
+// and auto_prune_worker_dir = false, which keeps every folder.
+func TestPruneAgentHomeWorktreeIfSafeInfo_FollowsTheAgentsSetting(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name      string
+		manual    bool  // a session gc session new starts, not pool-managed
+		named     bool  // a configured named session that still carries a pool marker
+		agent     *bool // the agent's prune_worker_dir
+		cityOff   bool  // [daemon] auto_prune_worker_dir = false
+		wantPrune bool
 	}{
-		{"qualified match", "demo/polecat", "/x/demo"},
-		{"other rig", "other/refinery", "/x/other"},
-		{"unqualified", "polecat", ""},
-		{"unknown rig", "missing/polecat", ""},
-		{"empty", "", ""},
-		{"leading slash", "/polecat", ""},
+		{name: "a pool-managed session of an agent that sets nothing", wantPrune: true},
+		{name: "a configured named session with a pool marker, of an agent that sets nothing", named: true},
+		{name: "a configured named session with a pool marker, of an agent that prunes", named: true, agent: &yes, wantPrune: true},
+		{name: "a manual session of an agent that sets nothing", manual: true},
+		{name: "a manual session of an agent that prunes", manual: true, agent: &yes, wantPrune: true},
+		{name: "a pool-managed session of an agent that keeps", agent: &no},
+		{name: "an agent that prunes in a city that keeps every folder", manual: true, agent: &yes, cityOff: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newPruneFixture(t)
+			fx.cfg.Agents = []config.Agent{{Name: "polecat", Dir: "demo", PruneWorkerDir: tc.agent}}
+			if tc.cityOff {
+				fx.cfg.Daemon.AutoPruneWorkerDir = &no
+			}
+			info := fx.sessionInfo()
+			if tc.manual {
+				info.SessionOrigin = "manual"
+			}
+			if tc.named {
+				info.PoolManaged = true
+				info.ConfiguredNamedSession = true
+			}
+			rigProbe := &fakeGitProbe{isRepo: true}
+			fx.setProbe(fx.rigRoot, rigProbe)
+
+			var stderr bytes.Buffer
+			pruneAgentHomeWorktreeIfSafeInfo(info, fx.cityPath, fx.cfg, livePruneAllowed(), &stderr)
+			if rigProbe.removeInvoked != tc.wantPrune {
+				t.Fatalf("WorktreeRemove invoked = %v, want %v; stderr=%q", rigProbe.removeInvoked, tc.wantPrune, stderr.String())
+			}
+		})
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			info := sessionpkg.Info{Template: c.template}
-			got := lookupRigRootForSessionInfo(info, cfg)
-			if got != c.want {
-				t.Errorf("lookupRigRootForSessionInfo(%q) = %q, want %q", c.template, got, c.want)
+}
+
+// TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderHoldingADirtyWorktree pins
+// the nested-checkout gate, which reads every directory beneath the folder,
+// whichever repository it belongs to: a nested worktree (a .git file) with
+// uncommitted changes keeps the folder and a clean one does not, one whose
+// provenance cannot be read keeps it, a repository stored beneath the folder,
+// a nested clone (a .git directory) or a bare repository (HEAD beside
+// objects/ under another name), always keeps it, and so does a directory the
+// walk cannot read.
+func TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderHoldingADirtyWorktree(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dirty      bool // the nested worktree has uncommitted changes
+		detached   bool // the nested worktree's HEAD holds a commit no ref reaches
+		reachErr   bool // whether its HEAD is reachable cannot be read
+		gitDirErr  bool // the nested worktree's private git directory cannot be read
+		clone      bool // the nested checkout is a clone, not a worktree
+		bare       bool // the nested directory is a bare repository, not a checkout
+		unreadable bool // a directory in the folder cannot be read
+		wantPrune  bool
+		wantLog    string
+	}{
+		{name: "a nested worktree with uncommitted changes", dirty: true, wantLog: "has uncommitted changes"},
+		{name: "a clean nested worktree", wantPrune: true},
+		{name: "a nested worktree whose HEAD holds a commit no ref reaches", detached: true, wantLog: "holds commits no branch, tag or remote-tracking ref reaches"},
+		{name: "a nested worktree whose reachability cannot be read", reachErr: true, wantLog: "cannot read whether checkout"},
+		{name: "a nested worktree whose provenance cannot be read", gitDirErr: true, wantLog: "cannot read its worktree provenance"},
+		{name: "a nested clone", clone: true, wantLog: "would be deleted with every commit in it"},
+		{name: "a bare repository", bare: true, wantLog: "would be deleted with every commit in it"},
+		{name: "a directory the walk cannot read", unreadable: true, wantLog: "cannot read every checkout beneath it"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.unreadable && os.Geteuid() == 0 {
+				t.Skip("root reads a directory whatever its mode")
+			}
+			fx := newPruneFixture(t)
+			nested := filepath.Join(fx.workerDir, "worktrees", "gc-change")
+			if err := os.MkdirAll(nested, 0o755); err != nil {
+				t.Fatalf("mkdir nested checkout: %v", err)
+			}
+			switch {
+			case tc.clone:
+				if err := os.Mkdir(filepath.Join(nested, ".git"), 0o755); err != nil {
+					t.Fatalf("mkdir nested .git: %v", err)
+				}
+			case tc.bare:
+				if err := os.Mkdir(filepath.Join(nested, "objects"), 0o755); err != nil {
+					t.Fatalf("mkdir nested objects: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(nested, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+					t.Fatalf("write nested HEAD: %v", err)
+				}
+			default:
+				if err := os.WriteFile(filepath.Join(nested, ".git"), []byte("gitdir: /other/repo/.git/worktrees/gc-change\n"), 0o644); err != nil {
+					t.Fatalf("write nested .git: %v", err)
+				}
+			}
+			if tc.unreadable {
+				locked := filepath.Join(fx.workerDir, "locked")
+				if err := os.Mkdir(locked, 0o000); err != nil {
+					t.Fatalf("mkdir unreadable dir: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+			}
+			nestedProbe := &fakeGitProbe{isRepo: true, hasUncommitted: tc.dirty, hasUnreachable: tc.detached}
+			if tc.reachErr {
+				nestedProbe.unreachableErr = errors.New("git log failed")
+			}
+			if tc.gitDirErr {
+				nestedProbe.gitDirErr = errors.New("git rev-parse --git-dir failed")
+			}
+			fx.setProbe(nested, nestedProbe)
+			rigProbe := &fakeGitProbe{isRepo: true}
+			fx.setProbe(fx.rigRoot, rigProbe)
+
+			var stderr bytes.Buffer
+			pruneAgentHomeWorktreeIfSafeInfo(fx.sessionInfo(), fx.cityPath, fx.cfg, livePruneAllowed(), &stderr)
+			if rigProbe.removeInvoked != tc.wantPrune {
+				t.Fatalf("WorktreeRemove invoked = %v, want %v; stderr=%q", rigProbe.removeInvoked, tc.wantPrune, stderr.String())
+			}
+			if tc.wantLog != "" && !strings.Contains(stderr.String(), tc.wantLog) {
+				t.Fatalf("stderr = %q, want it to say %q", stderr.String(), tc.wantLog)
 			}
 		})
 	}
