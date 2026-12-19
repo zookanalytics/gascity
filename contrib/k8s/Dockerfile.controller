@@ -17,12 +17,13 @@ FROM ${BASE}
 # Controller installs to /usr/local/bin — need root.
 USER root
 
-# kubectl for agent attach and beads/events exec providers. kubectl is an
-# upstream-signed prebuilt, so its Go and module versions move only with this
-# pin. v1.37.4 ships Go 1.26.11, x/net v0.62.0 and x/text v0.43.0, which clear
-# the x/net findings CVE-2026-39821, CVE-2026-78669 and CVE-2026-78661 and the
-# x/text finding CVE-2026-56851 that earlier releases carry.
-ARG KUBECTL_VERSION=v1.37.4
+# kubectl for agent attach and beads/events exec providers.
+# v1.38.0 is the newest stable release (Go 1.27.5, x/net v0.63.0, x/text v0.44.0).
+# It clears the Go-stdlib findings the 1.37 line carries (v1.37.4 is on Go 1.26.11)
+# and the x/net and x/text findings that need x/net >= 0.62.0 or x/text >= 0.41.0.
+# No stable kubectl release is built with x/net >= 0.64.0 yet, so the two findings
+# that need it keep waivers in .trivyignore.yaml.
+ARG KUBECTL_VERSION=v1.38.0
 RUN curl -fsSL \
     "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
     -o /tmp/kubectl \
