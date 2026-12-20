@@ -1,12 +1,39 @@
 vulnerabilities:
   # No path the images rebuild from source (bd, dolt, gh) is waived: a finding
   # there is cleared by moving the module forward in that build, so a regressed
-  # rebuild fails the scan instead of being absorbed. kubectl is a prebuilt that
-  # contrib/k8s/Dockerfile.controller installs, so a finding in it is cleared by
-  # moving that pin. TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools fails on a
-  # waiver for a rebuilt path, and on a kubectl waiver its reviewedWaivers does
-  # not name.
+  # rebuild fails the scan instead of being absorbed. contrib/k8s/Dockerfile.base
+  # (gh and Dolt) and contrib/k8s/Dockerfile.agent (bd) name the modules each
+  # build forces forward and asserts. TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools
+  # fails on a waiver for a rebuilt path, and on a kubectl waiver its
+  # reviewedWaivers does not name.
   #
+  # kubectl is an upstream-signed prebuilt that contrib/k8s/Dockerfile.controller
+  # installs, so nothing in this repo can move its dependencies: a finding in it
+  # is cleared by moving that pin. A finding that no stable kubectl release
+  # clears yet is waived for the kubectl binary alone. Each such waiver is a
+  # repo-owner decision, not a builder's, because the alternative is a
+  # gc-controller image scan that stays red until a release clears it. kubectl
+  # in this image talks only to the cluster's own API server (Dockerfile.controller
+  # says what it runs for), so the peer that would have to send hostile traffic
+  # is the API server itself. Each entry's statement records what the pinned
+  # release ships and the fix the entry waits for, and
+  # TestTrivyIgnoreKubectlWaiversNameThePinnedRelease keeps it naming the pin, so
+  # a pin bump re-checks every entry.
+  #
+  # The kubectl horizon is one month. Kubernetes cuts patch releases monthly, so
+  # each release forces a re-check rather than letting these entries outlive
+  # their fix. TestTrivyIgnoreKubectlWaiversStayScopedAndTimeBoxed keeps every
+  # kubectl entry scoped to the kubectl binary alone and on one shared expiry.
+  - id: CVE-2026-97044
+    paths:
+      - "usr/local/bin/kubectl"
+    expired_at: 2027-01-18
+    statement: Reached through golang.org/x/net (kubectl v1.38.0 ships v0.63.0; fixed in 0.64.0). Conversion of Unicode hostnames to ASCII (x/net/idna) did not limit the maximum size of the input. Its Go stdlib half is fixed in Go 1.26.12 and 1.27.5, and kubectl v1.38.0 ships Go 1.27.5. kubectl is an upstream-signed prebuilt this repo installs rather than rebuilds, so the fix has to come from a Kubernetes release; as of 2026-12-18 the newest stable release is v1.38.0 (2026-12-16), built with x/net v0.63.0, so none clears it yet. Drop this entry once a stable release built with x/net 0.64.0 or later ships.
+  - id: CVE-2026-97047
+    paths:
+      - "usr/local/bin/kubectl"
+    expired_at: 2027-01-18
+    statement: Reached through golang.org/x/net (kubectl v1.38.0 ships v0.63.0; fixed in 0.64.0). A malicious backend returning a very large number of trailers (the advisory text the scan prints is cut short, so the exact effect is not restated here); the only backend kubectl talks to here is the cluster API server. Its Go stdlib half is fixed in Go 1.26.12 and 1.27.5, and kubectl v1.38.0 ships Go 1.27.5. kubectl is an upstream-signed prebuilt this repo installs rather than rebuilds, so the fix has to come from a Kubernetes release; as of 2026-12-18 the newest stable release is v1.38.0 (2026-12-16), built with x/net v0.63.0, so none clears it yet. Drop this entry once a stable release built with x/net 0.64.0 or later ships.
   # gc-mcp-mail Python packages, added 2026-10-26. The repo owner decided to hold
   # filelock below 4 and GitPython on 3.1.x after the review of #8307
   # (https://github.com/gastownhall/gascity/pull/8307#pullrequestreview-5645840708)
