@@ -437,16 +437,20 @@ func (s *processWriteOutageStore) SetMetadata(id, key, value string) error {
 	return s.MemStore.SetMetadata(id, key, value)
 }
 
-// waitForCommandPID waits up to 10s for path to hold the pid a command writes
-// there.
+// waitForCommandPID waits for path to hold the pid a command writes there. The
+// command runs in a shell its run starts, and the file is the only sign of the
+// shell's progress the test can read, so the wait polls the file within the
+// hang budget. A wait that runs out returns too, and the test then fails in
+// checkCommandStopped.
 func waitForCommandPID(path string) {
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if data, err := os.ReadFile(path); err == nil {
-			if _, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
-				return
-			}
+	pollWithinHangBudget(func() bool {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false
 		}
-	}
+		_, err = strconv.Atoi(strings.TrimSpace(string(data)))
+		return err == nil
+	})
 }
 
 // checkCommandStopped checks that the command that wrote its pid to path no
