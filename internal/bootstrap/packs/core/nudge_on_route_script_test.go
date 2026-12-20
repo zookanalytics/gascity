@@ -511,6 +511,44 @@ func TestNudgeOnRouteSkipsTheHoldersOwnWrite(t *testing.T) {
 	r.wantNudges("only the hand-off its holder did not write", nudge("gascity/refinery", "ga-4"))
 }
 
+// TestNudgeOnRouteCountsOnlyTheHandOffsOwnWrites pins which writes make a
+// hand-off its holder's own: the one that handed the bead over and each
+// later one while the holder keeps it. A write the holder made before
+// someone else handed the bead to it again, such as its own earlier claim
+// or its close of the bead, does not hide that hand-off. A hand-off still
+// pending after a failed nudge is carried into the next read the same way:
+// its holder's own write there ends it, and so does the bead leaving the
+// holder, even when the holder takes it back itself.
+func TestNudgeOnRouteCountsOnlyTheHandOffsOwnWrites(t *testing.T) {
+	r := newNudgeOnRouteRig(t,
+		// A bead its holder took itself, moved away and back by someone else.
+		routeEvent(1, "bead.updated", "mayor", "ga-1", "open", "mayor", ""),
+		routeEvent(2, "bead.updated", "human", "ga-1", "open", "gascity/refinery", ""),
+		routeEvent(3, "bead.updated", "human", "ga-1", "open", "mayor", ""),
+		// A bead its holder closed, reopened by someone else.
+		routeEvent(4, "bead.closed", "gascity/refinery", "ga-2", "closed", "gascity/refinery", ""),
+		routeEvent(5, "bead.updated", "human", "ga-2", "open", "gascity/refinery", ""))
+	r.run()
+	r.wantNudges("the hand-offs someone else wrote",
+		nudge("gascity/refinery", "ga-2"), nudge("mayor", "ga-1"))
+
+	r2 := newNudgeOnRouteRig(t,
+		routeEvent(1, "bead.updated", "human", "ga-1", "open", "mayor", ""),
+		routeEvent(2, "bead.updated", "human", "ga-2", "open", "mayor", ""))
+	r2.failNudgesTo("mayor", true)
+	r2.run()
+	r2.failNudgesTo("mayor", false)
+	r2.setEvents(
+		routeEvent(3, "bead.updated", "mayor", "ga-1", "in_progress", "mayor", ""),
+		routeEvent(4, "bead.updated", "human", "ga-2", "open", "gascity/refinery", ""),
+		routeEvent(5, "bead.updated", "mayor", "ga-2", "open", "mayor", ""))
+	r2.run()
+	r2.wantNudges("only the nudge that failed", nudge("mayor", "ga-1, ga-2"))
+	if p := r2.state().Pending; len(p) != 0 {
+		t.Fatalf("pending = %+v, want none: the holder wrote to both beads itself", p)
+	}
+}
+
 // TestNudgeOnRouteNudgesEachTargetOncePerRun pins one nudge per target per
 // run, naming every bead handed to it in that run.
 func TestNudgeOnRouteNudgesEachTargetOncePerRun(t *testing.T) {

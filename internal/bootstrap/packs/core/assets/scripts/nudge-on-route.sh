@@ -26,8 +26,10 @@
 # itself. A bead assigned to one member nudges that member. A session with
 # no provider (a program such as a control dispatcher, which takes no
 # prompt) is not nudged, nor is a target that is no session at all. A
-# target that wrote one of the bead's events showing it as the holder (its
-# own claim or create) already knows.
+# target that wrote the event handing the bead to it, or a later one while
+# it holds the bead (its own create or claim), already knows. A write it
+# made before that hand-off, such as its claim of the bead before someone
+# moved it away and back, does not count.
 #
 # Each run nudges each target once, naming every bead handed to it since
 # the previous run, with `--delivery queue`, which never waits on a turn.
@@ -174,16 +176,19 @@ fi
 # the state keeps it. The bead payload is read as (.payload.bead //
 # .payload): the API envelope wraps the bead under .payload.bead while the
 # `gc events` local fallback emits the bead fields directly under .payload.
-# A hand-off carries the actors of the batch's events that showed its target
-# as the holder, for the self check below. Pending hand-offs whose bead no
-# longer holds their target are dropped.
+# A hand-off carries, for the self check below, the actors of the event that
+# opened it and of each later event while its holder keeps the bead. A
+# hand-off still pending from an earlier run is carried the same way: it
+# takes the actors of this read's events while its holder keeps the bead,
+# and it ends when the holder leaves the bead, even if the bead comes back.
 REDUCED="$(printf '%s\n' "$EVENTS" | jq -n -R -c \
     --argjson last "$LAST_SEQ" \
     --rawfile st "$STATE_IN" '
     def str: if type == "string" then . else "" end;
     ($st | try fromjson catch null) as $raw
     | (if ($raw | type) == "object" and ($raw.beads | type) == "object" then $raw.beads else {} end) as $beads0
-    | (if ($raw | type) == "object" and ($raw.pending | type) == "array" then $raw.pending else [] end) as $pending0
+    | (if ($raw | type) == "object" and ($raw.pending | type) == "array" then $raw.pending else [] end
+       | map(select(type == "object" and (.bead | type) == "string" and (.target | type) == "string"))) as $pending0
     | ([inputs
         | try fromjson catch empty
         | objects
@@ -202,30 +207,35 @@ REDUCED="$(printf '%s\n' "$EVENTS" | jq -n -R -c \
        | map(. as $evs
              | $evs[-1] as $fin
              | ($beads0[$fin.id] // {}) as $prev
+             | ([$prev.assignee, $prev.routed_to] | map(strings | select(. != "")) | unique) as $held0
              | (reduce $evs[] as $e (
-                  {held: ([$prev.assignee, $prev.routed_to] | map(strings | select(. != "")) | unique), open: {}};
+                  {held: $held0,
+                   open: ([$pending0[]
+                           | select(.bead == $fin.id and (.target as $t | any($held0[]; . == $t)))
+                           | {key: .target, value: (. + {writers: ((.writers | arrays) // [])})}]
+                          | from_entries)};
                   if $e.type == "bead.deleted" or $e.status == "closed" then {held: [], open: {}}
                   else ([$e.assignee, $e.routed_to] | map(select(. != "")) | unique) as $now
                        | .held as $was
                        | {held: $now,
                           open: (.open
                                  | with_entries(select(.key as $t | any($now[]; . == $t)))
-                                 | reduce ($now[] | select(. as $t | any($was[]; . == $t) | not)) as $t (.;
-                                     .[$t] = {bead: $e.id, target: $t, seq: $e.seq}))}
+                                 | reduce $now[] as $t (.;
+                                     if any($was[]; . == $t) then
+                                       (if has($t) then .[$t].writers += [$e.actor] else . end)
+                                     else
+                                       .[$t] = {bead: $e.id, target: $t, seq: $e.seq, writers: [$e.actor]}
+                                     end))}
                   end)) as $end
              | {id: $fin.id,
                 entry: (if $fin.type == "bead.deleted" or $fin.status == "closed"
                            or ($fin.assignee == "" and $fin.routed_to == "") then null
                         else {assignee: $fin.assignee, routed_to: $fin.routed_to} end),
-                handoffs: [$end.open[]
-                           | .target as $t
-                           | . + {writers: ([$evs[] | select(.assignee == $t or .routed_to == $t) | .actor]
-                                            | map(select(. != "")) | unique)}]})) as $reduced
+                handoffs: [$end.open[] | .writers |= (map(strings | select(. != "")) | unique)]})) as $reduced
     | ($reduced | map({key: .id, value: .entry}) | from_entries) as $touched
     | (($beads0 | with_entries(.key as $k | select(($touched | has($k)) | not)))
        + ($touched | with_entries(select(.value != null)))) as $beads1
-    | ([$pending0[], ($reduced[] | .handoffs[])]
-       | map(select(type == "object" and (.bead | type) == "string" and (.target | type) == "string"))
+    | ([($pending0[] | select(.bead as $b | $touched | has($b) | not)), ($reduced[] | .handoffs[])]
        | map(. as $h
              | select(($beads1[$h.bead] // null) as $e
                       | $e != null and ($e.assignee == $h.target or $e.routed_to == $h.target)))
@@ -262,8 +272,8 @@ fi
 
 # Each pending hand-off's verdict: nudge, or why not. A target that is no
 # open session's name (a pool, a person, a session not yet created), a
-# session with no provider, and a target that wrote one of the bead's
-# events as its holder are dropped from the pending list. The sessions go
+# session with no provider, and a target that wrote one of its own
+# hand-off's events are dropped from the pending list. The sessions go
 # in on stdin and the state from its file, so neither is an argument.
 JUDGED="$(printf '%s' "$SESSIONS" | jq -c --slurpfile st "$STATE_FILE" '
     ([.sessions[] | select(.closed != true)]
