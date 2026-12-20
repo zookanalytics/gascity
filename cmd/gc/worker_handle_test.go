@@ -1929,7 +1929,8 @@ ready_delay_ms = 250
 // ga-vtkhi fix: the `gc session attach` resume path must carry the agent's
 // session_live commands (with templates expanded) into Hints.SessionLive so
 // the recreated tmux runtime re-applies the status-bar/keybinding theme the
-// same way reconciler-started sessions do.
+// same way reconciler-started sessions do. The commands expand with the
+// placeholders a start's do, the session's id included.
 func TestResolvedWorkerRuntimeWithConfigPopulatesSessionLiveOnResume(t *testing.T) {
 	cityDir := t.TempDir()
 	rigDir := t.TempDir()
@@ -1946,7 +1947,7 @@ path = %q
 [[agent]]
 name = "worker"
 provider = "stub"
-session_live = ["theme apply {{.Session}}"]
+session_live = ["theme apply {{.Session}} id={{.SessionID}}"]
 
 [[agent]]
 name = "rig-worker"
@@ -1979,13 +1980,14 @@ command = "/bin/echo"
 		want []string
 	}{
 		{
-			name: "session name template",
+			name: "session name and id template",
 			info: session.Info{
+				ID:          "gc-7",
 				Template:    "worker",
 				AgentName:   "worker",
 				SessionName: "test-city__worker",
 			},
-			want: []string{"theme apply test-city__worker"},
+			want: []string{"theme apply test-city__worker id=gc-7"},
 		},
 		{
 			name: "rig template context",

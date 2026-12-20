@@ -800,6 +800,7 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	if agentCfg := findAgentByTemplate(cfg, info.Template); agentCfg != nil && len(agentCfg.SessionLive) > 0 {
 		setupCtx := sessionSetupContextForAgent(cityPath, cfg.EffectiveCityName(), qualifiedName, agentCfg, cfg.Rigs)
 		setupCtx.Session = info.SessionName
+		setupCtx.SessionID = info.ID
 		setupCtx.WorkDir = workDir
 		setupCtx.ConfigDir = resolveConfigDir(cityPath, agentCfg.SourceDir)
 		sessionLive = expandSessionSetup(agentCfg.SessionLive, setupCtx)
