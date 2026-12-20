@@ -36,6 +36,12 @@
 #
 # Each run nudges each target once, naming every bead handed to it since
 # the previous run, with `--delivery queue`, which never waits on a turn.
+# A hand-off a run could not deliver, because its nudge or the session read
+# failed or the run was killed at its timeout, waits for the next run. The
+# order's trigger (orders/nudge-on-route.toml) starts a run only at a later
+# bead event, so in a quiet city the hand-off waits for one. Until then the
+# run that could not deliver it is on record: a failed nudge or session
+# read as a partial outcome, a killed run as a failed one.
 #
 # Runs as an exec order (no LLM, no agent, no wisp).
 set -euo pipefail
@@ -123,6 +129,8 @@ if [ "$LAST_SEQ" -gt 0 ]; then
 fi
 if [ "$FAST_OK" -eq 0 ]; then
     read_events "$MAX_LOOKBACK"
+    # A catch-up read that holds no event ends the run before the state is
+    # read, so a pending hand-off waits for a run whose read holds one.
     [ -n "$HEAD_SEQ" ] || exit 0
     # Event log reset/rebuilt below our mark: start over rather than wedge.
     if [ "$HEAD_SEQ" -lt "$LAST_SEQ" ]; then
