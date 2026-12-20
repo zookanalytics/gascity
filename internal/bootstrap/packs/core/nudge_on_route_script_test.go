@@ -774,3 +774,59 @@ func TestNudgeOnRouteForgetsSilentBeadsPastRetention(t *testing.T) {
 		}
 	}
 }
+
+// TestNudgeOnRouteReadsAnEarlierStateFileAsEmpty pins the upgrade from the
+// earlier dedup file, an object mapping "<bead>|<routed_to>" to the time the
+// pair was last seen (its shape sampled from a live city, names replaced).
+// The run reads it as an empty state: it does not fail, treats each bead its
+// read shows handed over as a new hand-off, and writes the file back in the
+// current shape.
+func TestNudgeOnRouteReadsAnEarlierStateFileAsEmpty(t *testing.T) {
+	r := newNudgeOnRouteRig(t, routeEvent(6, "bead.updated", "cache-reconcile", "ga-2", "open", "mayor", ""))
+	if err := os.MkdirAll(r.stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	for name, body := range map[string]string{
+		"nudge-on-route-state.json": `{"ga-1|gascity/polecat":"2026-12-14T06:16:59Z","ga-2|mayor":"2026-12-14T06:12:17Z"}`,
+		"nudge-on-route-seq":        "5",
+	} {
+		if err := os.WriteFile(filepath.Join(r.stateDir, name), []byte(body+"\n"), 0o644); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
+	}
+	r.run()
+	r.wantNudges("a hand-off the earlier file recorded", nudge("mayor", "ga-2"))
+	data, err := os.ReadFile(filepath.Join(r.stateDir, "nudge-on-route-state.json"))
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		t.Fatalf("parse state: %v\n%s", err, data)
+	}
+	if len(top) != 2 || top["beads"] == nil || top["pending"] == nil {
+		t.Fatalf("state = %s, want only beads and pending", data)
+	}
+	if _, ok := r.state().Beads["ga-2"]; !ok {
+		t.Fatalf("state lost ga-2: %s", data)
+	}
+}
+
+// TestNudgeOnRouteSaysWhyAReduceFailed pins that a run whose reduce fails
+// exits non-zero with jq's own reason in its output and moves no mark. A
+// retention that is not a whole Ns, Nm or Nh duration fails every run that
+// way, and whoever reads the order's failure needs the reason.
+func TestNudgeOnRouteSaysWhyAReduceFailed(t *testing.T) {
+	r := newNudgeOnRouteRig(t, routeEvent(1, "bead.updated", "human", "ga-1", "open", "mayor", ""))
+	out, err := r.tryRun("GC_NUDGE_ON_ROUTE_RETENTION=1d")
+	if err == nil {
+		t.Fatalf("a run with retention 1d succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "jq: ") || !strings.Contains(out, "the mark stays at 0") {
+		t.Fatalf("output does not give jq's reason and the mark it kept:\n%s", out)
+	}
+	r.wantNudges("a run whose reduce failed")
+	if _, err := os.Stat(filepath.Join(r.stateDir, "nudge-on-route-seq")); !os.IsNotExist(err) {
+		t.Fatalf("a failed run wrote a seq mark (stat: %v)", err)
+	}
+}

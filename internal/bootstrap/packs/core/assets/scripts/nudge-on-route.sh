@@ -271,9 +271,9 @@ REDUCED="$(printf '%s\n' "$EVENTS" | jq -n -R -c \
              | select(($beads1[$h.bead] // null) as $e
                       | $e != null and ($e.assignee == $h.target or $e.routed_to == $h.target)))
        | unique_by([.bead, .target])) as $pending1
-    | {beads: $beads1, pending: $pending1}' 2>/dev/null)" || REDUCED=""
+    | {beads: $beads1, pending: $pending1}')" || REDUCED=""
 if [ -z "$REDUCED" ]; then
-    echo "nudge-on-route: could not reduce the event read; the mark stays at $LAST_SEQ" >&2
+    echo "nudge-on-route: could not reduce the event read and the saved state; the mark stays at $LAST_SEQ" >&2
     exit 1
 fi
 
