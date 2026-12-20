@@ -12,7 +12,10 @@
 # target it named neither of before, whoever wrote it: gc's own writes, a
 # write made with bd outside gc, a bead created already handed over. A
 # later event that leaves both as they were is no hand-off, so a refresh, a
-# status change or a close nudges nobody. Nothing about the bead's readiness
+# status change or a close nudges nobody. The events are taken in turn, so a
+# bead moved away from a target and back is handed to it again even when
+# both moves fall between two runs, and a target that loses the bead before
+# its nudge goes out is not nudged. Nothing about the bead's readiness
 # or the target's other work is read: a hand-off draws its one nudge whether
 # or not the bead can be worked yet.
 #
@@ -161,10 +164,14 @@ if [ -r "$STATE_FILE" ]; then
     STATE_IN="$STATE_FILE"
 fi
 
-# Reduce the events above the mark to the next state. Per bead, the last
-# event read is the bead as it stands: closed or deleted drops it; otherwise
-# its assignee and route are kept, and each of them that the state held for
-# neither is a hand-off. The bead payload is read as (.payload.bead //
+# Reduce the events above the mark to the next state. Each bead's events are
+# taken in turn, starting from the assignee and route the state last saw for
+# it: a close or a delete drops the bead, and otherwise an event's assignee
+# and route are its holders. A holder the event before did not have opens a
+# hand-off, which ends when that holder leaves the bead, so a hand-off
+# superseded inside the read reaches no one and a bead moved away from its
+# holder and back is handed to it again. The last event read is the bead as
+# the state keeps it. The bead payload is read as (.payload.bead //
 # .payload): the API envelope wraps the bead under .payload.bead while the
 # `gc events` local fallback emits the bead fields directly under .payload.
 # A hand-off carries the actors of the batch's events that showed its target
@@ -195,20 +202,25 @@ REDUCED="$(printf '%s\n' "$EVENTS" | jq -n -R -c \
        | map(. as $evs
              | $evs[-1] as $fin
              | ($beads0[$fin.id] // {}) as $prev
-             | if $fin.type == "bead.deleted" or $fin.status == "closed" then
-                 {id: $fin.id, entry: null, handoffs: []}
-               else
-                 {id: $fin.id,
-                  entry: (if $fin.assignee == "" and $fin.routed_to == "" then null
-                          else {assignee: $fin.assignee, routed_to: $fin.routed_to} end),
-                  handoffs: ([$fin.assignee, $fin.routed_to]
-                             | map(select(. != "")) | unique
-                             | map(. as $t
-                                   | select(($prev.assignee // "") != $t and ($prev.routed_to // "") != $t)
-                                   | {bead: $fin.id, target: $t, seq: $fin.seq,
-                                      writers: ([$evs[] | select(.assignee == $t or .routed_to == $t) | .actor]
-                                                | map(select(. != "")) | unique)}))}
-               end)) as $reduced
+             | (reduce $evs[] as $e (
+                  {held: ([$prev.assignee, $prev.routed_to] | map(strings | select(. != "")) | unique), open: {}};
+                  if $e.type == "bead.deleted" or $e.status == "closed" then {held: [], open: {}}
+                  else ([$e.assignee, $e.routed_to] | map(select(. != "")) | unique) as $now
+                       | .held as $was
+                       | {held: $now,
+                          open: (.open
+                                 | with_entries(select(.key as $t | any($now[]; . == $t)))
+                                 | reduce ($now[] | select(. as $t | any($was[]; . == $t) | not)) as $t (.;
+                                     .[$t] = {bead: $e.id, target: $t, seq: $e.seq}))}
+                  end)) as $end
+             | {id: $fin.id,
+                entry: (if $fin.type == "bead.deleted" or $fin.status == "closed"
+                           or ($fin.assignee == "" and $fin.routed_to == "") then null
+                        else {assignee: $fin.assignee, routed_to: $fin.routed_to} end),
+                handoffs: [$end.open[]
+                           | .target as $t
+                           | . + {writers: ([$evs[] | select(.assignee == $t or .routed_to == $t) | .actor]
+                                            | map(select(. != "")) | unique)}]})) as $reduced
     | ($reduced | map({key: .id, value: .entry}) | from_entries) as $touched
     | (($beads0 | with_entries(.key as $k | select(($touched | has($k)) | not)))
        + ($touched | with_entries(select(.value != null)))) as $beads1

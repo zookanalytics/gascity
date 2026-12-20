@@ -430,6 +430,27 @@ func TestNudgeOnRouteNudgesEachHandOffAgain(t *testing.T) {
 	r2.wantNudges("a hand-off superseded within the read", nudge("mayor", "ga-2"))
 }
 
+// TestNudgeOnRouteNudgesAReturnWithinOneRead pins that a run takes its read
+// event by event: a bead that someone else moves away from its holder and
+// back before the next run is handed to that holder again and draws its
+// nudge, the target it passed through draws none, and a later run over the
+// unchanged bead sends nothing more.
+func TestNudgeOnRouteNudgesAReturnWithinOneRead(t *testing.T) {
+	r := newNudgeOnRouteRig(t,
+		routeEvent(1, "bead.updated", "human", "ga-1", "open", "gascity/refinery", ""))
+	r.run()
+	r.setEvents(
+		routeEvent(2, "bead.updated", "human", "ga-1", "open", "mayor", ""),
+		routeEvent(3, "bead.updated", "cache-reconcile", "ga-1", "open", "gascity/refinery", ""))
+	r.run()
+	want := []string{nudge("gascity/refinery", "ga-1"), nudge("gascity/refinery", "ga-1")}
+	r.wantNudges("the hand-off, then its return inside the next read", want...)
+
+	r.setEvents(routeEvent(4, "bead.updated", "cache-reconcile", "ga-1", "open", "gascity/refinery", ""))
+	r.run()
+	r.wantNudges("a later run over the unchanged bead", want...)
+}
+
 // TestNudgeOnRouteMakesNoReadinessCheck pins that a hand-off draws its nudge
 // whatever the bead's state: blocked, deferred or already in progress.
 func TestNudgeOnRouteMakesNoReadinessCheck(t *testing.T) {
