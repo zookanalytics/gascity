@@ -378,7 +378,17 @@ edits the reconciler's own state. Each exclusion is dropped when the argv
 already names what it would hide ("--type session", "--label
 order-tracking") or already excludes it. The label exclusion is also
 dropped when "--skip-labels" is set, which bd will not combine with
-"--exclude-label". "heartbeat
+"--exclude-label". A filter that bd reads as one comma-separated value,
+"--status" on "list" (or its alias "--state"), "search" and "human list",
+or "--id" on "list" and "count", also gets one flag that carries all of its
+values when the argv gives it more than once with different values, none
+of them empty: "search crash --status=open --status=in_progress" reaches bd
+with "--status=open,in_progress" added. bd keeps the last value of a
+repeated flag on "search", "human list" and "count", so without the added
+flag the read would match one value and exit 0. "list" reads a repeated
+"--status", "--state" or "--id" as all of its values, so there the added
+flag changes the rows only when "--status" and "--state" are both given:
+bd reads "--state" only when "--status" is empty. "heartbeat
 &lt;issue-id&gt;" forwards to bd's native heartbeat, which refreshes the claim's
 lease and fails loudly when the caller no longer owns it. "show &lt;id&gt;
 --watch" (or "show --current --watch", or the "view" alias) is served by gc
