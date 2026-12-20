@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -117,5 +120,139 @@ func TestLaunchHintsLeaveAClientChatAlone(t *testing.T) {
 	got, err := startupPromptCity{path: city.path, cfg: city.cfg}.launchHints(func(session.Info) (bool, error) { return true, nil })(context.Background(), info, runtime.Config{})
 	if err != nil || got.Nudge != "" {
 		t.Errorf("client chat's launch = %q, %v; want nothing typed", got.Nudge, err)
+	}
+}
+
+// startupDeathOnceProvider reports the first Start after arming as a death at
+// startup, as a resume of a key the provider no longer has does.
+type startupDeathOnceProvider struct {
+	*runtime.Fake
+	armed bool
+}
+
+func (p *startupDeathOnceProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	if p.armed {
+		p.armed = false
+		return fmt.Errorf("%w: session %q", runtime.ErrSessionDiedDuringStartup, name)
+	}
+	return p.Fake.Start(ctx, name, cfg)
+}
+
+// TestLaunchHintsGiveAStaleKeyRelaunchItsOpeningText pins the switch from a
+// resume to a new conversation on the session Manager's starts, with the
+// city's launch hook. A caller's start of a session with no work waiting
+// resumes its conversation with no opening text. When that resume dies at
+// startup on a stale key, the relaunch begins a new conversation, which gets
+// the static text and then the opening text, as any new conversation the
+// Manager begins does: the prompt rendered for the session, then the nudge.
+// That holds on both channels: for a conversation whose prompt rode its system
+// prompt, whose caller's hints type nothing, and for one that replayed it. A
+// message the caller sent follows the relaunch's first turn.
+func TestLaunchHintsGiveAStaleKeyRelaunchItsOpeningText(t *testing.T) {
+	city := newContractCity(t, contractPromptBody)
+	city.cfg.Agents[0].Nudge = "Claim {{.SessionID}} as {{.Session}}."
+	noWork := func(session.Info) (bool, error) { return false, nil }
+	for _, tc := range []struct {
+		name         string
+		systemPrompt bool
+		message      string
+	}{
+		{name: "system-prompt channel, a submit", systemPrompt: true, message: "hello"},
+		{name: "system-prompt channel, an attach", systemPrompt: true},
+		{name: "normal-prompt channel, a submit", message: "hello"},
+		{name: "normal-prompt channel, an attach"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			sp := &startupDeathOnceProvider{Fake: runtime.NewFake()}
+			hook := startupPromptCity{path: city.path, cfg: city.cfg}.launchHints(noWork)
+			mgr := session.NewManagerWithOptions(beadstest.Sessions(store), sp, session.WithCityPath(city.path),
+				session.WithLaunchHints(hook), session.WithStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter))
+			created, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+				Template: "worker",
+				Command:  "claude",
+				WorkDir:  city.path,
+				Provider: "claude",
+				Resume:   session.ProviderResume{ResumeFlag: "--resume", SessionIDFlag: "--session-id"},
+				// A pool worker's conversation is relaunched fresh when its
+				// resume fails; a committed manual one is kept instead.
+				ExtraMeta: map[string]string{"session_origin": "ephemeral"},
+			})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			// The conversation is committed, so the caller's start resumes it,
+			// and on the system-prompt channel it is recorded as begun with the
+			// prompt in its system prompt.
+			if err := store.SetMetadata(created.ID, "started_config_hash", "cfg"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.systemPrompt {
+				if err := store.SetMetadata(created.ID, session.SystemPromptSessionKeyMetadataKey, created.SessionKey); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mgr.Suspend(context.Background(), testOperatorIn(t, city.path), created.ID, false); err != nil {
+				t.Fatalf("Suspend: %v", err)
+			}
+			info, err := mgr.Get(created.ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if info.SessionKey == "" || info.SystemPromptCarriesPrompt() != tc.systemPrompt {
+				t.Fatalf("session key %q, prompt in its system prompt %t; want a key, and %t", info.SessionKey, info.SystemPromptCarriesPrompt(), tc.systemPrompt)
+			}
+			caller, err := city.controllerState().ApplyStartupPrompt(info, city.resolved, "", runtime.Config{WorkDir: city.path})
+			if err != nil {
+				t.Fatalf("ApplyStartupPrompt: %v", err)
+			}
+			if tc.systemPrompt != (caller.Nudge == "") {
+				t.Fatalf("caller's first turn = %q; want nothing typed only where the prompt rides the system prompt", caller.Nudge)
+			}
+			fresh := info
+			fresh.SessionKey, fresh.StartedConfigHash, fresh.SystemPromptSessionKey = "", "", ""
+			replay, err := city.controllerState().ApplyStartupPrompt(fresh, city.resolved, "", runtime.Config{WorkDir: city.path})
+			if err != nil {
+				t.Fatalf("ApplyStartupPrompt for a new conversation: %v", err)
+			}
+			want := replay.Nudge + startupPromptNudgeSeparator + "Claim " + info.ID + " as " + info.SessionName + "."
+
+			sp.Calls = nil
+			sp.armed = true
+			resume := "claude --resume " + info.SessionKey
+			if tc.message != "" {
+				_, err = mgr.Send(context.Background(), testOperatorIn(t, city.path), info.ID, tc.message, resume, caller)
+			} else {
+				err = mgr.Attach(context.Background(), testOperatorIn(t, city.path), info.ID, resume, caller)
+			}
+			if err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			relaunchAt, messageAt := -1, -1
+			for i, call := range sp.Calls {
+				switch {
+				case call.Method == "Start" && call.Name == info.SessionName:
+					relaunchAt = i
+				case tc.message != "" && call.Method == "Nudge" && call.Name == info.SessionName && call.Message == tc.message:
+					messageAt = i
+				}
+			}
+			if relaunchAt < 0 {
+				t.Fatalf("calls = %#v, want the relaunch's Start of %s", sp.Calls, info.SessionName)
+			}
+			relaunch := sp.Calls[relaunchAt].Config
+			if strings.Contains(relaunch.Command, "--resume") {
+				t.Errorf("relaunch command = %q, want a fresh start", relaunch.Command)
+			}
+			if relaunch.Nudge != want {
+				t.Errorf("relaunch's first turn = %q, want the prompt, then the opening text (%q)", relaunch.Nudge, want)
+			}
+			if relaunch.SystemPrompt != caller.SystemPrompt || relaunch.SystemPromptFileFlag != caller.SystemPromptFileFlag {
+				t.Errorf("relaunch's system prompt = %q via %q, want the caller's %q via %q", abbreviate(relaunch.SystemPrompt), relaunch.SystemPromptFileFlag, abbreviate(caller.SystemPrompt), caller.SystemPromptFileFlag)
+			}
+			if tc.message != "" && messageAt < relaunchAt {
+				t.Errorf("calls = %#v, want the message %q after the relaunch's first turn", sp.Calls, tc.message)
+			}
+		})
 	}
 }

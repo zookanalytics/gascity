@@ -1060,9 +1060,13 @@ func WithTransportPolicyResolver(resolver func(template, provider string) (strin
 // has found the runtime down and is about to launch it, with the session as
 // its row reads under that lease and the hints the start's caller built, and
 // launches with what it returns. An error refuses the start before anything
-// launches. A start that finds the runtime up launches nothing and does not
-// call it, and neither does the controller's runtime-only start
-// (StartRuntimeOnly), whose caller settles its own hints.
+// launches. When the start's resume dies at startup and the stale-key
+// recovery relaunches the session as a new conversation, the start calls it
+// again, with the session as that recovery left it and the hints the start's
+// caller built, and launches the new conversation with what it returns. An
+// error then refuses the relaunch. A start that finds the runtime up launches
+// nothing and does not call it, and neither does the controller's
+// runtime-only start (StartRuntimeOnly), whose caller settles its own hints.
 type LaunchHints func(ctx context.Context, info Info, hints runtime.Config) (runtime.Config, error)
 
 // WithLaunchHints installs f as the Manager's LaunchHints. A nil f launches

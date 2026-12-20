@@ -110,6 +110,14 @@ until input arrives. Whether work waits is read when the session starts, so
 a script that assigns work to an agent and then wakes it gets the opening
 text, and the agent takes the work.
 
+A city on the legacy session reconciler (the `session_reconciler` setting)
+has one exception. When it brings a session back for your reasons alone, no
+work waits, and the resume fails because the provider no longer has the
+conversation, the new conversation it starts gets no opening text. Where the
+prompt rides the system prompt, that conversation receives nothing and waits
+for input. Otherwise it receives the static text alone. No log line names
+that restart, so you see it at that moment, as a new conversation.
+
 The instructions hold across all of this. Every launch, a resume included,
 passes them as the system prompt, so they hold after a compaction, after a
 wake that types nothing, and in the fresh conversation `gc handoff` or

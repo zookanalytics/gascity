@@ -109,14 +109,19 @@ func (c startupPromptCity) startupAgent(info session.Info, transport string) (*c
 
 // launchHints is the session Manager's launch hook for the city's CLI and
 // API starts (session.WithLaunchHints). A handle's hints are a caller's
-// (applyTo), so they carry no opening text. At the launch, the hook reads the
-// rule's other reasons for it: the launch begins a new conversation
-// (managerStartContinuesConversation), or work waits for the session, read
-// live through probe (workWaitsFor: a read that fails counts as work). When
-// either holds, the launch sends the agent's opening text after its static
-// text, as the controller's own resume does (resumeNudge), and a message the
-// caller sent waits behind that first turn in the session's queue. A nudge
-// that fails to render refuses the start, naming the agent and the field.
+// (applyTo), so they carry no opening text, and their static text is planned
+// for the conversation as the handle read it. At the launch, the hook reads
+// the rule's other reasons for the opening text from the session's row: the
+// launch begins a new conversation (managerStartContinuesConversation), as a
+// stale-key relaunch does, or work waits for the session, read live through
+// probe (workWaitsFor: a read that fails counts as work). When either holds,
+// the launch sends the agent's static text and then its opening text, both
+// for the conversation the row describes, as the controller's own resume does
+// (resumeNudge): a conversation that began with the prompt in its system
+// prompt gets the opener, and any other gets the prompt rendered for the
+// session, then the nudge. A message the caller sent waits behind that first
+// turn in the session's queue. A nudge that fails to render refuses the
+// start, naming the agent and the field.
 func (c startupPromptCity) launchHints(probe openWorkProbe) session.LaunchHints {
 	return func(_ context.Context, info session.Info, hints runtime.Config) (runtime.Config, error) {
 		agent, _ := c.startupAgent(info, info.Transport)
@@ -131,12 +136,12 @@ func (c startupPromptCity) launchHints(probe openWorkProbe) session.LaunchHints 
 			return runtime.Config{}, fmt.Errorf("agent %q: expand nudge %q: %w", agent.QualifiedName(), agent.Nudge, err)
 		}
 		src := startupPromptSource{
-			// A caller's hints type the prompt the launch replays, or nothing
-			// where the prompt rides the conversation's system prompt.
-			Prompt:                      hints.Nudge,
 			Beacon:                      runtime.FormatBeaconAt(loadedCityName(c.cfg, c.path), primeAgentName(agent, info), false, time.Now()),
 			HintNudge:                   nudge,
 			ConversationHasSystemPrompt: hints.SystemPromptFileFlag != "" && info.SystemPromptCarriesPrompt(),
+		}
+		if !src.ConversationHasSystemPrompt {
+			src.Prompt = c.promptFor(agent, info)
 		}
 		hints.Nudge = src.resumeNudge()
 		return hints, nil

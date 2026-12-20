@@ -358,6 +358,13 @@ func (m *Manager) retainFailedResume(id, sessName string, env map[string]string,
 // turn holds the first turn the start's last successful Start handed back:
 // a relaunch that starts replaces it with its own (takeStartupTurn), and
 // one that does not leaves it, since that launch may still stand.
+//
+// cfg is the config the failed start launched with. launch is a Manager
+// start's own config before its launch hook settled it: the relaunch begins
+// a new conversation, so it settles launch again against the row the clear
+// leaves (settleLaunch) and launches with that, whatever the failed resume's
+// settle decided. A nil launch, the runtime-only start's, relaunches with cfg,
+// whose hints its caller settled.
 func (m *Manager) retryFreshStartAfterStaleKey(
 	ctx context.Context,
 	id string,
@@ -365,6 +372,7 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 	sessName,
 	resumeCommand string,
 	cfg runtime.Config,
+	launch *runtime.Config,
 	startErr error,
 	unroute func(),
 	lease *RuntimeLease,
@@ -468,7 +476,20 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 		}
 		return false, err
 	}
-	cfg.Command = freshCmd
+	if launch != nil {
+		relaunch := *launch
+		relaunch.Command = freshCmd
+		settled, err := m.settleLaunch(ctx, id, *b, relaunch)
+		if err != nil {
+			if unroute != nil {
+				unroute()
+			}
+			return false, fmt.Errorf("fresh start after stale key: %w", err)
+		}
+		cfg = settled
+	} else {
+		cfg.Command = freshCmd
+	}
 	// Refuse the fresh start if a prior escaped process for this session could
 	// not be confirmed dead: a survivor would race this replacement for the
 	// same work bead. This path reuses the existing bead ID, so there is no
@@ -493,7 +514,7 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 			}
 			return false, fmt.Errorf("fresh start after stale key: %w", err)
 		}
-		cfg.Env = mergeEnv(cfg.Env, next.Env())
+		cfg = startConfig(cfg, *b, next)
 	}
 	if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 		switch {
@@ -954,6 +975,9 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = b.Metadata["work_dir"]
 	}
+	// launch is the start's own config before the launch hook settles it, which
+	// a stale-key relaunch settles again for the conversation it begins.
+	launch := cfg
 	started := false
 	converged := upAndAlive
 	// inc is the start's incarnation, minted under the lease right before
@@ -969,11 +993,9 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 		}
 	}()
 	if !converged {
-		if m.launchHints != nil {
-			if cfg, err = m.launchHints(ctx, infoFromPersistedBead(b), cfg); err != nil {
-				releaseRoute(unroute)
-				return fmt.Errorf("settling the launch of session %s: %w", id, err)
-			}
+		if cfg, err = m.settleLaunch(ctx, id, b, launch); err != nil {
+			releaseRoute(unroute)
+			return err
 		}
 		// Refuse to resume if a prior escaped process for this session could
 		// not be confirmed dead: a survivor would race this replacement for
@@ -999,7 +1021,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 			// it falls through to the plain failure below instead of the
 			// stale-key recovery.
 			case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsProviderCapacity(err):
-				retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, err, unroute, lease, inc, &turn)
+				retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, &launch, err, unroute, lease, inc, &turn)
 				if retryErr != nil {
 					return retryErr
 				}
@@ -1063,7 +1085,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 			return upErr
 		}
 		if !up {
-			retried, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, nil, unroute, lease, inc, &turn)
+			retried, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, &launch, nil, unroute, lease, inc, &turn)
 			if err != nil {
 				return err
 			}
@@ -1146,6 +1168,20 @@ func (m *Manager) ensureLive(ctx context.Context, by Actor, id string, b beads.B
 		return m.consumeUserHold(consume, m.now(), nil)
 	}
 	return m.confirmLiveSessionState(id, &b, false, nil, nil)
+}
+
+// settleLaunch is cfg as the Manager's launch hook settles it for a launch of
+// row b (WithLaunchHints), or cfg as it is when no hook is installed. A hook
+// error refuses the launch, naming the session.
+func (m *Manager) settleLaunch(ctx context.Context, id string, b beads.Bead, cfg runtime.Config) (runtime.Config, error) {
+	if m.launchHints == nil {
+		return cfg, nil
+	}
+	settled, err := m.launchHints(ctx, infoFromPersistedBead(b), cfg)
+	if err != nil {
+		return runtime.Config{}, fmt.Errorf("settling the launch of session %s: %w", id, err)
+	}
+	return settled, nil
 }
 
 // startConfig is cfg for row b's start under inc: its identity env inc's,
@@ -1396,7 +1432,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 		// A capacity refusal says nothing about the resume key; it takes the
 		// plain failure path, not the stale-key recovery (see ensureRunning).
 		case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsProviderCapacity(err):
-			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, err, unroute, nil, nil, &turn)
+			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, nil, err, unroute, nil, nil, &turn)
 			if retryErr != nil {
 				return retryErr
 			}
@@ -1430,7 +1466,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 			return upErr
 		}
 		if !up {
-			if _, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, nil, unroute, nil, nil, &turn); err != nil {
+			if _, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, nil, nil, unroute, nil, nil, &turn); err != nil {
 				return err
 			}
 		}
