@@ -9,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -120,6 +121,82 @@ func TestLaunchHintsLeaveAClientChatAlone(t *testing.T) {
 	got, err := startupPromptCity{path: city.path, cfg: city.cfg}.launchHints(func(session.Info) (bool, error) { return true, nil })(context.Background(), info, runtime.Config{})
 	if err != nil || got.Nudge != "" {
 		t.Errorf("client chat's launch = %q, %v; want nothing typed", got.Nudge, err)
+	}
+}
+
+// TestCLILaunchHintsOpenTheirWorkLegsOnlyToReadWork pins the CLI's launch
+// hook (cliLaunchHints), which every CLI worker factory carries. Building it
+// opens no store, and neither does a launch that begins a new conversation,
+// which owes the opening text whatever work waits. A launch that continues a
+// conversation opens the work legs (cliLaunchWorkLegs) and reads the
+// session's work over them: no work sends nothing, and work routed to the
+// session sends the opening text. Legs that do not open count as work.
+func TestCLILaunchHintsOpenTheirWorkLegsOnlyToReadWork(t *testing.T) {
+	city := newContractCity(t, contractPromptBody)
+	city.cfg.Agents[0].Nudge = "Claim {{.SessionID}} as {{.Session}}."
+	const opening = "Claim gc-7 as worker-gc-7."
+	store := beads.NewMemStore()
+	var opens int
+	var openErr error
+	prev := cliLaunchWorkLegs
+	t.Cleanup(func() { cliLaunchWorkLegs = prev })
+	cliLaunchWorkLegs = func(cityPath string, cfg *config.City) (WorkLegs, error) {
+		opens++
+		if openErr != nil {
+			return WorkLegs{}, openErr
+		}
+		return testWorkLegs(cityPath, cfg, store, nil), nil
+	}
+
+	hook := cliLaunchHints(city.path, city.cfg)
+	if opens != 0 {
+		t.Fatalf("building the hook opened the work legs %d times, want none", opens)
+	}
+	// launch returns the first turn the hook settles for a caller's start of
+	// the session in mode, and the caller's own first turn.
+	launch := func(t *testing.T, mode launchMode) (string, string) {
+		t.Helper()
+		info := city.sessionInfo(mode)
+		info.ID, info.SessionName = "gc-7", "worker-gc-7"
+		caller, err := city.controllerState().ApplyStartupPrompt(info, city.resolved, "", runtime.Config{WorkDir: city.path})
+		if err != nil {
+			t.Fatalf("ApplyStartupPrompt: %v", err)
+		}
+		got, err := hook(context.Background(), info, caller)
+		if err != nil {
+			t.Fatalf("hook: %v", err)
+		}
+		return got.Nudge, caller.Nudge
+	}
+	opener := func(t *testing.T, got string) {
+		t.Helper()
+		if !strings.HasPrefix(got, "[test-city] worker") || !strings.HasSuffix(got, "\n\n"+opening) {
+			t.Errorf("first turn = %q, want the beacon, a blank line, then %q", got, opening)
+		}
+	}
+	recorded := launchMode{startedHash: "cfg", sessionKey: "warm", systemPromptKey: "warm"}
+
+	got, caller := launch(t, launchMode{})
+	if want := caller + startupPromptNudgeSeparator + opening; got != want {
+		t.Errorf("a new conversation's first turn = %q, want the prompt, then the opening text (%q)", got, want)
+	}
+	if opens != 0 {
+		t.Fatalf("a new conversation's launch opened the work legs %d times, want none", opens)
+	}
+	if got, _ := launch(t, recorded); got != "" {
+		t.Errorf("first turn with no work = %q, want nothing typed", got)
+	}
+	openErr = errors.New("the city's store did not open")
+	got, _ = launch(t, recorded)
+	opener(t, got)
+	openErr = nil
+	if _, err := store.Create(beads.Bead{Title: "routed task", Type: "task", Assignee: "gc-7"}); err != nil {
+		t.Fatalf("Create(task): %v", err)
+	}
+	got, _ = launch(t, recorded)
+	opener(t, got)
+	if opens != 3 {
+		t.Errorf("three launches that continue a conversation opened the work legs %d times, want once each", opens)
 	}
 }
 

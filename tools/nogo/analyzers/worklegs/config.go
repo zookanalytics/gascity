@@ -21,7 +21,7 @@ var Analyzer = New(Config{
 			"doStartStandalone":                 "oneShotStore, the store the one-shot pass registers as the work leg",
 			"gather":                            "gatherEnv.WorkStore: cr.cityBeadStore (newPlannerHost)",
 			"gatherEnv.externalReadsEnv":        "gatherEnv.WorkStore, as gather mints it",
-			"cliLaunchHints":                    "cliStores(...).Work() over openCityStoreAtWithConfig, the CLI start's one-shot city store",
+			"openCLILaunchWorkLegs":             "cliStores(...).Work() over openCityStoreAtWithConfig, the CLI start's one-shot city store",
 			"controllerState.PlanSessionLaunch": "cs.cityWorkStore(): the API's controller work store",
 		},
 		"workLegsFromCensus": {
@@ -32,7 +32,7 @@ var Analyzer = New(Config{
 			"doStartStandalone":                 "over its cityWorkLegOf",
 			"gather":                            "over its cityWorkLegOf",
 			"gatherEnv.externalReadsEnv":        "over its cityWorkLegOf",
-			"cliLaunchHints":                    "over its cityWorkLegOf",
+			"openCLILaunchWorkLegs":             "over its cityWorkLegOf",
 			"controllerState.PlanSessionLaunch": "over its cityWorkLegOf",
 		},
 	},

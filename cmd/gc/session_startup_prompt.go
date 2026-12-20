@@ -150,22 +150,39 @@ func (c startupPromptCity) launchHints(probe openWorkProbe) session.LaunchHints 
 
 // cliLaunchHints is the launch hook of the session Manager starts a CLI
 // command makes (launchHints). Its work read is the controller's own
-// (liveOpenWorkProbe) over the city's work legs, which it opens at the read
-// as a one-shot command does: the city's work store and its rig stores. A
-// city store that does not open is an error, which counts as work.
+// (liveOpenWorkProbe) over the work legs cliLaunchWorkLegs opens at the read.
+// Legs that do not open are an error, which counts as work.
 func cliLaunchHints(cityPath string, cfg *config.City) session.LaunchHints {
 	if cfg == nil {
 		return nil
 	}
 	probe := func(info session.Info) (bool, error) {
-		city, err := openCityStoreAtWithConfig(cityPath, cfg)
+		legs, err := cliLaunchWorkLegs(cityPath, cfg)
 		if err != nil {
-			return false, fmt.Errorf("opening the city's store: %w", err)
+			return false, err
 		}
-		legs := workLegsFromCensus(cityPath, cfg, cityWorkLegOf(cliStores(cityPath, city).Work()), buildStandaloneRigStoresWithConfig(cfg, cityPath, io.Discard))
 		return liveOpenWorkProbe(newSeatWork(legs))(info)
 	}
 	return startupPromptCity{path: cityPath, cfg: cfg, stderr: os.Stderr}.launchHints(probe)
+}
+
+// cliLaunchWorkLegs opens the work legs a CLI launch reads a session's work
+// over. Every CLI worker factory carries the hook that calls it, and test
+// bodies that the resource census holds to no resource use (TESTING.md,
+// reviewed_hermetic_body) reach such factories through the commands they
+// test. It is a variable so that building a factory refers to no store
+// opener: the stores open only when a launch reads work. A test stands in
+// the stores through it.
+var cliLaunchWorkLegs = openCLILaunchWorkLegs
+
+// openCLILaunchWorkLegs opens the city's work store and its rig stores, as a
+// one-shot command does, and returns the work legs over them.
+func openCLILaunchWorkLegs(cityPath string, cfg *config.City) (WorkLegs, error) {
+	city, err := openCityStoreAtWithConfig(cityPath, cfg)
+	if err != nil {
+		return WorkLegs{}, fmt.Errorf("opening the city's store: %w", err)
+	}
+	return workLegsFromCensus(cityPath, cfg, cityWorkLegOf(cliStores(cityPath, city).Work()), buildStandaloneRigStoresWithConfig(cfg, cityPath, io.Discard)), nil
 }
 
 // managerStartContinuesConversation reports whether a session Manager start
