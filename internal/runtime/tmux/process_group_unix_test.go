@@ -4,10 +4,15 @@ package tmux
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"os/signal"
 	"slices"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // unsignalableProcess stands in for a root-owned sudo wrapper: every signal
@@ -117,5 +122,30 @@ func TestTerminateProcessSetStillSignalsTheRestBesideAnUnsignalableProcess(t *te
 	}
 	if want := []string{"TERM:703", "TERM:704"}; !slices.Equal(signals, want) {
 		t.Fatalf("signals = %v, want %v", signals, want)
+	}
+}
+
+// PaneDeadInfo's own send, with no stand-in, delivers SIGCHLD to the pid that
+// a dead row with no exit facts gives as the server's: here, this test process.
+func TestPaneDeadInfoDeliversSIGCHLDToTheServerPID(t *testing.T) {
+	delivered := make(chan os.Signal, 1)
+	signal.Notify(delivered, syscall.SIGCHLD)
+	defer signal.Stop(delivered)
+
+	pid := os.Getpid()
+	tm := NewTmux()
+	exec := &fakeExecutor{out: fmt.Sprintf("agent\t1|||%d\n", pid)}
+	tm.exec = exec
+	tm.exitFactsSleep = func(time.Duration) {
+		select {
+		case <-delivered:
+			exec.out = fmt.Sprintf("agent\t1|75||%d\n", pid)
+		case <-time.After(testutil.GoroutineRaceTimeout):
+			t.Fatalf("no SIGCHLD reached pid %d", pid)
+		}
+	}
+
+	if status, sig := tm.PaneDeadInfo("mayor"); status != "75" || sig != "" {
+		t.Fatalf("PaneDeadInfo = (%q, %q), want (\"75\", \"\")", status, sig)
 	}
 }
