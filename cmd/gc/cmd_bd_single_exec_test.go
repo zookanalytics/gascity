@@ -217,6 +217,12 @@ func TestResolveBdScopeTargetSkipsProbesThatCannotChangeTheAnswer(t *testing.T) 
 		// probe miss with the store bd will act on.
 		{"city id write with -C rig dir", cityDir, "", []string{"update", "demo-abc", "-C", rigDir, "--set-metadata", "k=v"}, false, 1, "rig"},
 		{"city id read with --directory= rig dir", cityDir, "", []string{"show", "demo-abc", "--directory=" + rigDir}, false, 1, "rig"},
+		{"city id write with attached -C rig dir", cityDir, "", []string{"update", "demo-abc", "-C" + rigDir, "--set-metadata", "k=v"}, false, 1, "rig"},
+		{"city id write with -C= rig dir", cityDir, "", []string{"update", "demo-abc", "-C=" + rigDir, "--set-metadata", "k=v"}, false, 1, "rig"},
+		{"city id write with a shorthand run ending in C", cityDir, "", []string{"update", "demo-abc", "-qC", rigDir, "--set-metadata", "k=v"}, false, 1, "rig"},
+		// A -C that is another flag's value names no directory, so the
+		// subject's prefix routes the read.
+		{"city id read with a -C that is --actor's value, from rig cwd", rigDir, "", []string{"show", "--actor", "-C", "demo-abc"}, false, 0, "city"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -141,6 +141,10 @@ func TestExtractBdScopeFlags(t *testing.T) {
 	}
 }
 
+// TestExtractBdDirectoryFlag pins the -C directory gc reads from a bd argv: the
+// one bd's own parse reads, in every spelling pflag takes and the last one
+// given. A -C that is another flag's value or follows "--" is no directory, and
+// neither is a blank value or a -C in an argv bd rejects.
 func TestExtractBdDirectoryFlag(t *testing.T) {
 	tests := []struct {
 		name string
@@ -152,6 +156,16 @@ func TestExtractBdDirectoryFlag(t *testing.T) {
 		{"long flag equals", []string{"create", "--directory=/tmp/packs"}, "/tmp/packs"},
 		{"absent", []string{"create", "--json"}, ""},
 		{"short flag at end no value", []string{"create", "-C"}, ""},
+		{"short flag attached", []string{"create", "-C/tmp/packs"}, "/tmp/packs"},
+		{"short flag equals", []string{"create", "-C=/tmp/packs"}, "/tmp/packs"},
+		{"shorthand run ending in C", []string{"create", "-qC", "/tmp/packs"}, "/tmp/packs"},
+		{"shorthand run ending in C attached", []string{"create", "-qC/tmp/packs"}, "/tmp/packs"},
+		{"short flag attached before the verb", []string{"-C/tmp/packs", "create"}, "/tmp/packs"},
+		{"the last of two", []string{"create", "-C", "/tmp/other", "--directory=/tmp/packs"}, "/tmp/packs"},
+		{"a blank last value", []string{"create", "-C", "/tmp/packs", "-C", " "}, ""},
+		{"another flag's value", []string{"create", "--actor", "-C", "/tmp/packs"}, ""},
+		{"after the flag terminator", []string{"search", "--", "-C", "/tmp/packs"}, ""},
+		{"an argv bd rejects", []string{"create", "--no-such-flag", "-C", "/tmp/packs"}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -317,6 +331,63 @@ func TestResolveBdScopeTarget(t *testing.T) {
 			name:    "-C outside known rigs falls back to city",
 			rigName: "",
 			args:    []string{"create", "-C", "/tmp/unknown-dir", "--json"},
+			want: execStoreTarget{
+				ScopeRoot: cityDir,
+				ScopeKind: "city",
+				Prefix:    "ga",
+			},
+		},
+		{
+			name:    "attached -C routes to matching rig",
+			rigName: "",
+			args:    []string{"create", "-C" + filepath.Join(cityDir, "rigs", "wren"), "--json"},
+			want: execStoreTarget{
+				ScopeRoot: filepath.Join(cityDir, "rigs", "wren"),
+				ScopeKind: "rig",
+				Prefix:    "projectwrenunity",
+				RigName:   "wren",
+			},
+		},
+		{
+			name:    "-C= routes to matching rig",
+			rigName: "",
+			args:    []string{"create", "-C=" + filepath.Join(cityDir, "rigs", "wren"), "--json"},
+			want: execStoreTarget{
+				ScopeRoot: filepath.Join(cityDir, "rigs", "wren"),
+				ScopeKind: "rig",
+				Prefix:    "projectwrenunity",
+				RigName:   "wren",
+			},
+		},
+		{
+			name:    "shorthand run ending in C routes to matching rig",
+			rigName: "",
+			args:    []string{"create", "-qC", filepath.Join(cityDir, "rigs", "wren"), "--json"},
+			want: execStoreTarget{
+				ScopeRoot: filepath.Join(cityDir, "rigs", "wren"),
+				ScopeKind: "rig",
+				Prefix:    "projectwrenunity",
+				RigName:   "wren",
+			},
+		},
+		{
+			// bd keeps the last -C, as pflag does for any string flag.
+			name:    "the last -C routes",
+			rigName: "",
+			args:    []string{"create", "-C", "/tmp/unknown-dir", "-C", filepath.Join(cityDir, "rigs", "wren"), "--json"},
+			want: execStoreTarget{
+				ScopeRoot: filepath.Join(cityDir, "rigs", "wren"),
+				ScopeKind: "rig",
+				Prefix:    "projectwrenunity",
+				RigName:   "wren",
+			},
+		},
+		{
+			// --actor takes the -C as its value, so bd changes no directory
+			// and the rig path is the title.
+			name:    "-C that is another flag's value falls back to city",
+			rigName: "",
+			args:    []string{"create", "--actor", "-C", filepath.Join(cityDir, "rigs", "wren"), "--json"},
 			want: execStoreTarget{
 				ScopeRoot: cityDir,
 				ScopeKind: "city",
