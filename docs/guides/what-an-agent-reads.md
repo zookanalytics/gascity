@@ -16,8 +16,8 @@ every session of a role are written to the provider's prompt cache once and
 read from it by every later session. A session you wake to look at, with
 nothing to say, costs no model turn.
 
-This holds for Claude Code on the `tmux` and `herdr` runtimes, where Gas City
-passes the rendered prompt as Claude's system prompt. On other providers and
+This holds for Claude Code on the `tmux` runtime, where Gas City passes the
+rendered prompt as Claude's system prompt. On other providers and
 runtimes the rendered prompt is the session's first turn, and the `nudge`
 renders the same way.
 

@@ -59,6 +59,7 @@ go_test(
         "fixture_windows_test.go",
         "interrupt_test.go",
         "lifecycle_lock_open_windows_test.go",
+        "lifecycle_lock_unix_test.go",
         "meta_privacy_test.go",
         "permission_test.go",
         "pipe_error_test.go",
@@ -72,6 +73,7 @@ go_test(
         "seams_test.go",
         "socket_probe_test.go",
         "startup_test.go",
+        "stop_grace_helpers_test.go",
         "stop_grace_test.go",
         "stop_not_confirmed_dead_test.go",
         "testenv_import_test.go",
@@ -112,6 +114,7 @@ go_test(
         "@rules_go//go/platform:android": [
             "//internal/runtime/proctable",
             "//internal/shellquote",
+            "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:darwin": [
             "//internal/shellquote",
@@ -134,6 +137,7 @@ go_test(
         "@rules_go//go/platform:linux": [
             "//internal/runtime/proctable",
             "//internal/shellquote",
+            "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:netbsd": [
             "//internal/shellquote",

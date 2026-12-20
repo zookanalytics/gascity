@@ -30,8 +30,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // Delivery is one line of deliveries.jsonl.
@@ -125,11 +126,12 @@ func (s state) appendLocked(name string, v any, before func(lines int) any) erro
 	if err != nil {
 		return err
 	}
-	defer lock.Close() //nolint:errcheck // lock file
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	held, err := filelock.AcquireFile(lock, filelock.Options{Mode: filelock.Exclusive, Label: lock.Name()})
+	if err != nil {
+		lock.Close() //nolint:errcheck // lock file
 		return err
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) //nolint:errcheck // released on close too
+	defer held.Close() //nolint:errcheck // lock file
 	file := s.path(name, "jsonl")
 	if before != nil {
 		data, err := os.ReadFile(file)

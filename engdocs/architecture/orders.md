@@ -202,39 +202,12 @@ the tick never waits on order gates.
   `orders lane still running; skipping order dispatcher drain` and skips
   the drain rather than block on the pass or race it. Tracking beads left
   open are closed by the orphaned-tracking sweep on the next start.
-- **Dispatch budget.** `[orders] max_dispatches_per_tick` (default 4) caps
-  how many clock-driven orders (cooldown, cron and event triggers) a pass
-  dispatches; due condition orders are outside it. The cap is a rate over
-  the patrol interval. A pass may dispatch the cap once for each patrol
-  interval since the previous pass began, and only the fraction of a
-  dispatch carries to the next pass. A pass's length is store latency, the
-  maintenance arms and the duty cycle, none of which the cap is about, and a
-  cap spent once per pass would let a slow stretch cut the dispatch rate for
-  every order at once. A pass the lane skips for FS pressure or a suspended
-  city keeps the orders waiting just as a slow pass does, so the accrual
-  runs through it. A pass never gets less than the cap, which is what the
-  first pass after a start gets. It never gets more than one rotation,
-  because it cannot dispatch an order twice, so the burst after a long gap
-  is each due order once. When more orders are due than a pass may
-  dispatch, the pass serves them in a rotation that resumes after the last
-  order it dispatched, so each due order waits at most one rotation: the due
-  orders divided by the dispatch rate. A reload or rescan that rebuilds the
-  dispatcher resumes the rotation at the same order, found by name, and
-  keeps the budget accruing.
 - **Visibility.** Each tick that wakes the lane (so not a pressure-skipped
   or canceled tick) records a `wake_orders_lane` operation whose
   `backstop_ran`, `backstop_age_seconds` and `backstop_last_reason` fields
   give the age and trigger of the lane's last pass that reached dispatch.
   Passes the FS gate skips do not count, so an age that keeps growing means
-  the lane is stuck or starved by pressure. Each pass's `dispatch_orders`
-  operation splits the pass into its arms (`rescan_ms`, `install_ms`,
-  `tracking_sweep_ms`, `tracking_retention_ms`, `nudge_mail_sweep_ms`,
-  `dispatch_ms`) and records what the dispatch did: its `budget`, the
-  orders it `dispatched`, the budgeted orders the rotation left `unreached`,
-  and the orders each gate held back (`gated_open_tracking`,
-  `gated_open_work`, `gate_failed_closed`, `gate_backoff`). A pass that
-  keeps leaving orders unreached is short of budget; a pass whose gates
-  hold orders back is waiting on earlier dispatches or on a slow store.
+  the lane is stuck or starved by pressure.
 
 **Trigger evaluation and dispatch (on each lane pass):**
 
@@ -316,21 +289,17 @@ Violations indicate bugs.
   re-firing on the next lane pass while the dispatch goroutine is
   still running.
 
-- **Automated stale sweeps never close a run inside its timeout**: The
-  open tracking bead is the order's single-flight gate. Each lane pass
-  runs a watchdog, at most every 30s, that closes stale open tracking
-  beads for every order, so a bead no dispatch closed cannot jam its
-  order. A launched run's tracking bead records the timeout the run was
-  launched with (`order_run_timeout` metadata): `effectiveTimeout()`
-  under the `max_timeout` of the dispatcher or `gc order run` process
-  that launched it. A run still in flight, with no outcome label yet,
-  keeps its bead until the bead is 2m older than that recorded timeout.
-  By then the run has been killed, even if a reload has since shortened
-  the order's timeout or `max_timeout`. Any other open tracking bead is
-  closed at 2m. `gc order sweep-tracking`, which the core
-  `order-tracking-sweep` maintenance order runs every minute, applies
-  the same rule with its `--stale-after` in place of 2m, unless an
-  operator passes `--ignore-run-timeouts`.
+- **Automated sweeps keep a tracking bead only while its run is going**:
+  The open tracking bead is the order's single-flight gate. A sweep that
+  closes it under a run still going lets the order start a second run
+  beside it, and one that keeps it after its run has ended holds the
+  order shut. A run can end without closing its bead: its controller
+  stops or crashes, or the close fails while the bead store is not
+  answering. The stale watchdog keeps a bead by `orderRunLiveKeep` and
+  the boot sweep by `orderRunOutlivedItsControllerAt`, both of which read
+  the process an exec run's command runs as (`orders.RunProcess`).
+  `gc order sweep-tracking` runs outside the controller, so it keeps its
+  own rule, `orderTrackingRunInsideTimeout`.
 
 - **A dispatched root is created carrying its run evidence**: The
   open-work gate, the cooldown clock's last-run fallback, the stale-wisp
@@ -427,6 +396,7 @@ Violations indicate bugs.
 | `internal/orders/scanner.go` | `Scan()` -- discovers orders across formula layers with priority override |
 | `cmd/gc/orders_lane.go` | The orders lane: duty-cycle wake pacing and backstop timer, `runOrdersLanePass()`, the FS-pressure gate, dispatcher staging and install, the order-set generation guard |
 | `cmd/gc/order_dispatch.go` | `orderDispatcher` interface, `memoryOrderDispatcher`, `buildOrderDispatcher()`, `dispatch()`, `dispatchOne()`, `dispatchExec()`, `dispatchWisp()`, `effectiveTimeout()`, `rigExclusiveLayers()`, `qualifyPool()`, `ExecRunner`, `shellExecRunner` |
+| `cmd/gc/order_run_liveness.go` | What tells a sweep a run is still going: `orderRunLiveKeep()`, the stale watchdog's check of the dispatchers' in-flight sets and the recorded command process, `orderRunOutlivedItsControllerAt()`, the boot sweep's check, and `recordOrderRunProcess()` and `orderRunProcessRunning()`, which record that process and check it against the process table |
 | `cmd/gc/cmd_order.go` | CLI commands: `gc order list`, `show`, `run`, `check`, `history`. Helper functions: `loadOrders()`, `loadAllOrders()`, `cityFormulaLayers()`, `findOrder()`, `orderLastRunFn()`, `bdCursorFunc()` |
 
 ## Configuration
@@ -513,6 +483,7 @@ files in the library and two in the CLI:
 | `internal/orders/triggers_test.go` | CheckTrigger for all five trigger types: cooldown (never run, due, not due), cron (matched, not matched, already run this minute), condition (pass, fail), event (due, with cursor, cursor past all, not due, nil provider), rig-scoped triggers (cooldown, cron, event use ScopedName), MaxSeqFromLabels (various label configurations) |
 | `internal/orders/scanner_test.go` | Scan (basic discovery, empty layers, layer override priority, skip list, disabled filtering, source path recording) |
 | `cmd/gc/order_dispatch_test.go` | Dispatcher nil-guard (no orders, manual-only), cooldown dispatch (due, not due, multiple), exec dispatch (due, failure, cooldown, ORDER_DIR env, timeout), rig-scoped dispatch (rig stamping, independent cooldown, qualified pool), rigExclusiveLayers, qualifyPool, effectiveTimeout (default, custom, capped) |
+| `cmd/gc/order_run_liveness_test.go` | Live-run checks: a recorded process against a later one given its pid, the timeout bound, ids two runs share, the boot sweep keeping a run still going and releasing ended ones in city and rig stores, the watchdog releasing a run whose close failed and keeping one whose command outlived its controller, the dispatcher and `gc order run` recording the command's process |
 | `cmd/gc/cmd_order_test.go` | CLI commands: list (empty, with data, exec type), show (found, not found), check (due, not due), history, findOrder |
 
 All tests use in-memory fakes (`fsys.NewFake()`, `beads.NewMemStore()`,

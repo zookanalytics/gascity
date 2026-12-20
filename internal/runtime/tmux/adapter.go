@@ -136,7 +136,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (
 		p.mu.Unlock()
 	}
 
-	if err := stageStartFiles(cfg, os.Stderr); err != nil {
+	if err := stageStartFiles(cfg, p.cfg.FinishStaging, os.Stderr); err != nil {
 		return err
 	}
 
@@ -162,7 +162,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (
 	return err
 }
 
-func stageStartFiles(cfg runtime.Config, warnings io.Writer) error {
+func stageStartFiles(cfg runtime.Config, finish func(runtime.Config) error, warnings io.Writer) error {
 	// Copy overlays and CopyFiles before creating the tmux session.
 	// Local provider: files are on the same filesystem.
 	// V2 per-provider overlay support: StageProviderOverlayDir copies universal
@@ -194,6 +194,11 @@ func stageStartFiles(cfg runtime.Config, warnings io.Writer) error {
 			}
 		}
 		_ = overlay.CopyFileOrDir(cf.Src, dst, io.Discard)
+	}
+	if finish != nil && cfg.WorkDir != "" {
+		if err := finish(cfg); err != nil && warnings != nil {
+			fmt.Fprintf(warnings, "finishing staged files in %s: %v\n", cfg.WorkDir, err) //nolint:errcheck // best-effort warning emission
+		}
 	}
 	return nil
 }
@@ -297,7 +302,8 @@ func (p *Provider) RunLive(name string, cfg runtime.Config) error {
 // Relaunch re-launches the agent inside an already-provisioned (warm) tmux
 // session without re-creating it: the box, its session environment, and any
 // staged overlay/copy files are left intact; only the agent command is respawned
-// (respawn-pane -k) and the post-launch orchestration re-run. This is the
+// (respawn-pane -k), the MouseOn options applied as Start applies them, and the
+// post-launch orchestration re-run. This is the
 // agent-half of the runtime/transport un-weld (B1) — it lets the reconciler apply
 // a launch-only config change without the full reprovision a Stop+Start forces.
 // Unlike Start it does NOT regenerate the instance token, re-inject env hints, or
@@ -505,6 +511,11 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 // FindRuntimesBySessionID implements [runtime.ProcessTableScanner].
 func (p *Provider) FindRuntimesBySessionID(id string) ([]runtime.LiveRuntime, error) {
 	found, scanErr := proctable.ScanBySessionID(id)
+	if len(found) == 0 {
+		// Nothing to classify: tracking can only mark entries already in found,
+		// so skip the tmux round-trips (a list plus a meta read per session).
+		return found, scanErr
+	}
 	running, listErr := p.ListRunning("")
 	if runtime.IsRuntimeServerAbsent(listErr) {
 		// No tmux server means no session can be gc-tracked, so every scanned
@@ -827,6 +838,13 @@ func (p *Provider) WaitForInterruptBoundary(ctx context.Context, name string, si
 // [runtime.BackgroundWorkStopper]; see [Tmux.StopBackgroundWork].
 func (p *Provider) StopBackgroundWork(ctx context.Context, name string) error {
 	return p.tm.StopBackgroundWork(ctx, name)
+}
+
+// HasBackgroundWork reports whether a Codex or Claude session has background
+// terminals or shells running outside its turn. It implements
+// [runtime.BackgroundWorkObserver]; see [Tmux.HasBackgroundWork].
+func (p *Provider) HasBackgroundWork(name string) (bool, error) {
+	return p.tm.HasBackgroundWork(name)
 }
 
 // ResetInterruptedTurn discards the just-interrupted Gemini user turn without
@@ -1560,6 +1578,9 @@ type startOps interface {
 	// writeSystemPrompt writes text to a new system prompt file of the
 	// session's, owned by this launch attempt alone, and returns its path.
 	writeSystemPrompt(name, text string) (string, error)
+	// createSession creates the session running command, its pane kept once
+	// the command exits (remain-on-exit) so that a start whose agent exits at
+	// once can still read the exit status and output off the dead pane.
 	createSession(name, workDir, command string, env map[string]string) error
 	respawnAgent(name, workDir, command string, env map[string]string) error
 	isSessionRunning(name string) bool
@@ -1575,8 +1596,8 @@ type startOps interface {
 	recordUnconfirmedNudge(name, message string, cause error) string
 	sendKeys(name, text string) error
 	paneBusy(name string) (bool, error)
-	setRemainOnExit(name string) error
 	disableMouseAndActivity(name string) error
+	applyMouseMode(name string, mouseOn bool) error
 	runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error
 }
 
@@ -1659,11 +1680,10 @@ const (
 	setupCancelGrace = 10 * time.Second
 )
 
+// createSession sets remain-on-exit in new-session's own command list, so tmux
+// applies it before it can handle the agent's exit.
 func (o *tmuxStartOps) createSession(name, workDir, command string, env map[string]string) error {
-	if command != "" || len(env) > 0 {
-		return o.tm.newSessionWithCommandAndEnv(name, workDir, command, env, o.programStatus)
-	}
-	return o.tm.NewSession(name, workDir)
+	return o.tm.newSessionWithCommandAndEnv(name, workDir, command, env, o.programStatus, true)
 }
 
 // respawnAgent relaunches the agent command in the session's existing agent
@@ -2015,14 +2035,30 @@ func (o *tmuxStartOps) paneBusy(name string) (bool, error) {
 	return o.tm.paneBusy(target)
 }
 
-func (o *tmuxStartOps) setRemainOnExit(name string) error {
-	return o.tm.SetRemainOnExit(name, true)
-}
-
 func (o *tmuxStartOps) disableMouseAndActivity(name string) error {
 	o.tm.run("set-option", "-t", name, "mouse", "off")             //nolint:errcheck
 	o.tm.run("set-option", "-wt", name, "monitor-activity", "off") //nolint:errcheck
 	return nil
+}
+
+// applyMouseMode leaves the session's mouse option and the agent window's
+// monitor-activity option as doStartSession leaves a session it creates: both
+// "off" when mouseOn is false (disableMouseAndActivity), and neither set when
+// mouseOn is true, so the global settings show through. The agent pane is the
+// target, so a window a human opened and focused is left alone.
+func (o *tmuxStartOps) applyMouseMode(name string, mouseOn bool) error {
+	target, err := o.tm.agentPaneTarget(name)
+	if err != nil {
+		return err
+	}
+	if mouseOn {
+		_, mouseErr := o.tm.run("set-option", "-u", "-t", target, "mouse")
+		_, activityErr := o.tm.run("set-option", "-wu", "-t", target, "monitor-activity")
+		return errors.Join(mouseErr, activityErr)
+	}
+	_, mouseErr := o.tm.run("set-option", "-t", target, "mouse", "off")
+	_, activityErr := o.tm.run("set-option", "-w", "-t", target, "monitor-activity", "off")
+	return errors.Join(mouseErr, activityErr)
 }
 
 func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error {
@@ -2272,8 +2308,6 @@ func doStartSession(ctx context.Context, ops startOps, name string, cfg runtime.
 		return err
 	}
 
-	// Enable remain-on-exit for crash forensics. Best-effort.
-	_ = ops.setRemainOnExit(name)
 	// Headless sessions disable mouse tracking and monitor-activity to avoid
 	// terminal escape sequences leaking into agent stdin during controller polls.
 	if !cfg.MouseOn {
@@ -2315,7 +2349,8 @@ func finishLaunch(ctx context.Context, ops startOps, name string, cfg runtime.Co
 
 // doRelaunchSession relaunches the agent inside an ALREADY-PROVISIONED (warm) box
 // without re-creating it: it respawns the agent pane with the (possibly changed)
-// launch command, then re-runs the post-launch orchestration. This is the in-repo
+// launch command, applies the (possibly changed) MouseOn options, then re-runs
+// the post-launch orchestration. This is the in-repo
 // pragmatic half of the runtime/transport un-weld (B1) — Provision still owns box
 // creation; this owns the agent's launch into a box that already exists. The box
 // MUST exist: a missing session is an error, not a silent re-provision (the
@@ -2359,6 +2394,10 @@ func doRelaunchSession(ctx context.Context, ops startOps, name string, cfg runti
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("relaunch: respawning agent in session %q: %w", name, err)
 	}
+	// MouseOn is launch-half, so a mouse_mode change relaunches the agent in
+	// this box, whose options doStartSession set for the old value. Apply the
+	// new one the same way. Best-effort, as in doStartSession.
+	_ = ops.applyMouseMode(name, cfg.MouseOn)
 
 	return finishLaunch(ctx, ops, name, cfg, setupTimeout)
 }

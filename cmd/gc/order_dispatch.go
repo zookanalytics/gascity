@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,10 +45,22 @@ const (
 	labelOrderTracking    = "order-tracking"
 	labelTriggerEnvFailed = "trigger-env-failed"
 
-	orderTrackingSweepOrder                = "order-tracking-sweep"
-	orderTrackingBeadPolicyName            = "order_tracking"
-	defaultOrderTrackingSweepStaleAfter    = 10 * time.Minute
-	minClosedOrderTrackingRetained         = 10
+	orderTrackingSweepOrder             = "order-tracking-sweep"
+	orderTrackingBeadPolicyName         = "order_tracking"
+	defaultOrderTrackingSweepStaleAfter = 10 * time.Minute
+	minClosedOrderTrackingRetained      = 10
+	// orderTrackingRetentionDeleteChunk is how many expired runs the
+	// retention sweep clears before it deletes them, so a sweep that is cut
+	// off (it runs as an exec order with a timeout) keeps every chunk it
+	// finished.
+	orderTrackingRetentionDeleteChunk = 100
+	// orderTrackingRetentionChunkSpan also bounds a chunk, by wall time: a
+	// chunk-by-count alone stalls once each membership listing (the per-run
+	// stranding check) takes long enough that a full chunk's checks run past
+	// the sweep's own timeout before the first delete. The span is checked
+	// between candidate checks, so it bounds when a chunk's flush starts, not
+	// how long the in-flight check, the flush or any store operation takes.
+	orderTrackingRetentionChunkSpan        = time.Minute
 	legacyOrderTrackingRetentionBucket     = "\x00legacy-unscoped-order-tracking"
 	orderTrackingSweepWatchdogInterval     = 30 * time.Second
 	orderTrackingSweepWatchdogStaleAfter   = 2 * time.Minute
@@ -117,6 +128,13 @@ var defaultOrderTrackingDeleteAfterClose = config.BeadPolicyConfig{
 	DeleteAfterClose: config.DefaultOrderTrackingDeleteAfterClose,
 }.DeleteAfterCloseDuration()
 
+// orderTrackingRetentionNow is the wall clock the retention sweep measures
+// its chunk span and check budget against. It is distinct from the now a
+// caller passes to sweepClosedOrderTrackingRetention, which is the reference
+// time for the retention cutoff itself (a fixed date in tests); overriding
+// this var lets a test fake elapsed wall time without disturbing that.
+var orderTrackingRetentionNow = time.Now
+
 var (
 	// shellExecPostCancelWaitDelay is os/exec's pipe-close wait after
 	// Cancel returns; the TERM and KILL waits each use shellExecSignalGrace.
@@ -177,6 +195,10 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 		return nil, fmt.Errorf("order command refused: %s", reason)
 	}
 
+	// stop ends the command through cmd.Cancel, as the end of ctx does, when
+	// the run's started hook refuses the command (withOrderCommandStarted).
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	cmd, err := runtime.ShellCommandContext(ctx, command)
 	if err != nil {
 		return nil, err
@@ -239,6 +261,10 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	cleanupMu.Lock()
 	startedPGID = pgid
 	cleanupMu.Unlock()
+	startedErr := orderCommandStarted(ctx, cmd.Process.Pid)
+	if startedErr != nil {
+		stop()
+	}
 
 	err = cmd.Wait()
 	cleanupMu.Lock()
@@ -252,6 +278,9 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	wasCanceled = canceled
 	errCleanup := cleanupErr
 	cleanupMu.Unlock()
+	if startedErr != nil {
+		return output.Bytes(), errors.Join(fmt.Errorf("order command stopped: %w", startedErr), errCleanup)
+	}
 	if wasCanceled {
 		if err := ctx.Err(); err != nil {
 			if errCleanup != nil {
@@ -393,52 +422,65 @@ type memoryOrderDispatcher struct {
 	// carryEventFloorsFrom.
 	eventSeeds map[string]uint64
 
-	// budgetInterval is the wall-clock period maxDispatchesPerTick is a rate
-	// over: the patrol interval. Zero spends the cap once per pass
-	// (passDispatchBudget). budgetPassStart is when the previous pass's budget
-	// was computed, zero before the first pass. budgetRemainder is what that
-	// pass accrued short of one more dispatch, in units where one dispatch
-	// costs budgetInterval nanoseconds.
-	budgetInterval  time.Duration
-	budgetPassStart time.Time
-	budgetRemainder int64
-
-	// lastPass is what the most recent dispatch call did with its budget and
-	// why it held orders back. Only dispatch and the gates it runs write it,
-	// and the orders lane reads it for the pass's trace record, all under the
-	// lane's passMu.
-	lastPass orderDispatchPassStats
-
 	dispatchCtx    context.Context
 	dispatchCancel context.CancelFunc
 
 	inflightMu   sync.Mutex
 	inflightN    int
 	inflightDone chan struct{} // closed when inflightN returns to 0; nil when idle
+
+	// runsInFlight holds the tracking-bead ids of the runs whose dispatch
+	// goroutine is still running in this process. Created on first use
+	// (inFlightRuns) and guarded by cacheMu. The set locks itself, so
+	// dispatchers share it: carryRunsInFlightFrom hands it across dispatcher
+	// rebuilds, and a dispatcher a reload retired before its drain finished
+	// keeps releasing its runs into the same set.
+	runsInFlight *orderRunsInFlight
 }
 
-// orderDispatchPassStats is what one dispatch pass did with its budget, and why
-// it held back the orders it did not dispatch, for the pass's trace record.
-type orderDispatchPassStats struct {
-	// budget is the pass's allowance of budgeted dispatches. Every pass of an
-	// unsuspended city computes one, at least 1 when capped, so 0 means the
-	// dispatcher is uncapped, which configuration cannot set: a
-	// max_dispatches_per_tick below 1 keeps the default.
-	budget int
-	// dispatched counts the dispatches the pass launched, budgeted or not,
-	// including the trigger-env failure records that stand in for one.
-	dispatched int
-	// unreached counts the budgeted candidates the rotation did not reach
-	// because the budget ran out. Their due-ness was not evaluated.
-	unreached int
-	// The gate counts are orders held back by an open tracking bead, by open
-	// work under an earlier dispatch, by a gate read that failed closed (a
-	// contention timeout on a non-idempotent order, or a store error), and by
-	// the backoff an earlier timeout left.
-	gatedOpenTracking int
-	gatedOpenWork     int
-	gateFailedClosed  int
-	gateBackoff       int
+// orderRunsInFlight is the set of order runs this process is still running,
+// by tracking-bead id: what the stale watchdog asks before it closes a tracking
+// bead, because an open tracking bead is its order's single-flight gate. It
+// counts rather than marks, because scope-local file stores mint the same ids,
+// so a city run and a rig run can hold one id at once, and the first of them to
+// end must not release the other. An id names no store, so a stale tracking
+// bead of a run that has ended stays open while a run in another store holds
+// its id, at most until that run's timeout, and the watchdog's first pass
+// after that run ends closes it.
+type orderRunsInFlight struct {
+	mu  sync.Mutex
+	ids map[string]int
+}
+
+// add records one more run of trackingID in flight.
+func (s *orderRunsInFlight) add(trackingID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ids == nil {
+		s.ids = make(map[string]int)
+	}
+	s.ids[trackingID]++
+}
+
+// done records that one run of trackingID has ended.
+func (s *orderRunsInFlight) done(trackingID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ids[trackingID] <= 1 {
+		delete(s.ids, trackingID)
+		return
+	}
+	s.ids[trackingID]--
+}
+
+// holds reports whether a run of trackingID is in flight. A nil set holds none.
+func (s *orderRunsInFlight) holds(trackingID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ids[trackingID] > 0
 }
 
 type orderDispatchTrackingIndex struct {
@@ -618,7 +660,6 @@ func newMemoryOrderDispatcher(routes *storageRoutes, aa []orders.Order, cityPath
 		stderr:               lockedStderr(stderr),
 		maxTimeout:           cfg.Orders.MaxTimeoutDuration(),
 		maxDispatchesPerTick: maxDispatchesPerTick,
-		budgetInterval:       cfg.Daemon.PatrolIntervalDuration(),
 		cfg:                  cfg,
 		cityName:             loadedCityName(cfg, cityPath),
 		cityPath:             cityPath,
@@ -724,7 +765,6 @@ func (m *memoryOrderDispatcher) prefetchConditionResults(candidates []*orderDisp
 }
 
 func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, now time.Time) {
-	m.lastPass = orderDispatchPassStats{}
 	// Skip all order dispatch when the city is suspended. Use the
 	// dispatcher's in-scope city path so suspension state resolves
 	// against the controlled city rather than the process cwd.
@@ -757,11 +797,22 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 		}()
 	}()
 	trackingIndex := newOrderDispatchTrackingIndex(m.stderr)
+	budgetSpent := 0
 
 	total := len(m.aa)
+	if total == 0 {
+		return
+	}
 	start := 0
-	if m.maxDispatchesPerTick > 0 && total > 0 {
+	if m.maxDispatchesPerTick > 0 {
 		start = m.nextDispatchStart % total
+	}
+	spendDispatchBudget := func(idx int) bool {
+		budgetSpent++
+		if m.maxDispatchesPerTick > 0 {
+			m.nextDispatchStart = (idx + 1) % total
+		}
+		return m.maxDispatchesPerTick > 0 && budgetSpent >= m.maxDispatchesPerTick
 	}
 
 	// Phase 1: resolve and open-tracking-gate every order, in rotation order.
@@ -831,7 +882,6 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 		// interval plus the synchronous tracking bead created below.
 		if !a.NoWorkGate {
 			if m.gateBackoffActive(scoped, now) {
-				m.lastPass.gateBackoff++
 				continue
 			}
 			hasOpenTracking, err := gateOpenWorkBounded(ctx, orderGateTimeout, scoped, func() (bool, error) {
@@ -848,12 +898,10 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 						// contended Dolt every tick (#3688 #3770).
 						m.setGateBackoff(scoped, time.Now().Add(orderGateBackoffDuration))
 					}
-					m.lastPass.gateFailedClosed++
 					continue
 				}
 			}
 			if hasOpenTracking {
-				m.lastPass.gatedOpenTracking++
 				continue
 			}
 		}
@@ -899,87 +947,18 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			budgeted = append(budgeted, cand)
 		}
 	}
-	budget := m.passDispatchBudget(now, len(budgeted))
-	m.lastPass.budget = budget
-	budgetSpent := 0
-	spendDispatchBudget := func(idx int) bool {
-		budgetSpent++
-		if budget > 0 {
-			m.nextDispatchStart = (idx + 1) % total
-		}
-		return budget > 0 && budgetSpent >= budget
-	}
 	for _, cand := range unbudgeted {
-		if m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now) {
-			m.lastPass.dispatched++
-		}
+		m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now)
 	}
 	for i, cand := range budgeted {
 		if !m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now) {
 			continue
 		}
-		m.lastPass.dispatched++
 		if spendDispatchBudget(cand.idx) {
-			m.lastPass.unreached = len(budgeted[i+1:])
-			m.logUnreachedCandidates(budget, budgeted[i+1:])
+			m.logUnreachedCandidates(budgeted[i+1:])
 			return
 		}
 	}
-}
-
-// passDispatchBudget returns how many budgeted dispatches the pass beginning at
-// now may launch, and 0 when dispatch is uncapped. rotation is the number of
-// budgeted candidates the pass has, each of which it dispatches at most once.
-//
-// maxDispatchesPerTick is a rate: that many dispatches for each budgetInterval
-// of wall time. A pass accrues it for the time since the previous pass began,
-// so the rate holds when passes slow down or the lane skips them. A pass's
-// length is store latency, maintenance arms and the lane's duty cycle, none of
-// which the cap limits. A cap spent once per pass would let a slow stretch cut
-// the dispatch rate for every order at once: with more due orders than one
-// pass's budget, each order waits a whole rotation between dispatches, and the
-// rotation grows with the pass. Accrual keeps three bounds:
-//
-//   - A pass never gets less than maxDispatchesPerTick, which is also what the
-//     first pass gets.
-//   - A pass never gets more than its rotation. One rotation is the most a
-//     pass can dispatch, so it bounds the burst after a long gap: each due
-//     order once.
-//   - Only the fraction of a dispatch carries to the next pass. Budget a pass
-//     leaves unspent because fewer orders were due is dropped, so a quiet
-//     stretch builds no burst.
-func (m *memoryOrderDispatcher) passDispatchBudget(now time.Time, rotation int) int {
-	if m.maxDispatchesPerTick <= 0 {
-		return 0
-	}
-	floor := m.maxDispatchesPerTick
-	ceiling := max(floor, rotation)
-	prev := m.budgetPassStart
-	m.budgetPassStart = now
-	if prev.IsZero() || m.budgetInterval <= 0 || !now.After(prev) {
-		m.budgetRemainder = 0
-		return floor
-	}
-	elapsed := now.Sub(prev)
-	// A gap whose whole intervals alone accrue the ceiling, or one long enough
-	// to overflow the product below, gets the ceiling.
-	if elapsed/m.budgetInterval >= time.Duration(ceiling) || int64(floor) > (math.MaxInt64-m.budgetRemainder)/int64(elapsed) {
-		m.budgetRemainder = 0
-		return ceiling
-	}
-	// Integer accrual, so fractional dispatches add up exactly across passes.
-	accrued := int64(floor)*int64(elapsed) + m.budgetRemainder
-	budget := accrued / int64(m.budgetInterval)
-	m.budgetRemainder = accrued % int64(m.budgetInterval)
-	switch {
-	case budget < int64(floor):
-		m.budgetRemainder = 0
-		return floor
-	case budget >= int64(ceiling):
-		m.budgetRemainder = 0
-		return ceiling
-	}
-	return int(budget)
 }
 
 // dueConditionCandidate reports whether a candidate is a condition-triggered
@@ -1020,10 +999,7 @@ const maxUnreachedOrderNames = 8
 // claims only what the tick already knows for free — that these orders were not
 // reached — and leaves the operator to judge whether the ones they expected to
 // fire are among them before reaching for orders.max_dispatches_per_tick.
-// budget is the pass's own allowance (passDispatchBudget), which a pass that
-// accrued more than one patrol interval's worth reports above the configured
-// cap.
-func (m *memoryOrderDispatcher) logUnreachedCandidates(budget int, unreached []*orderDispatchCandidate) {
+func (m *memoryOrderDispatcher) logUnreachedCandidates(unreached []*orderDispatchCandidate) {
 	if len(unreached) == 0 {
 		return
 	}
@@ -1036,7 +1012,7 @@ func (m *memoryOrderDispatcher) logUnreachedCandidates(budget int, unreached []*
 		names = append(names, cand.scoped)
 	}
 	logDispatchError(m.stderr, "gc: order dispatch: per-tick budget %d spent; the rotation did not reach %d more order(s) this tick (due-ness not evaluated): %s",
-		budget, len(unreached), strings.Join(names, ", "))
+		m.maxDispatchesPerTick, len(unreached), strings.Join(names, ", "))
 }
 
 // openWorkGateShut reports whether the wisp-aware open-work gate (#2921) is
@@ -1062,12 +1038,10 @@ func (m *memoryOrderDispatcher) openWorkGateShut(ctx context.Context, cand *orde
 				// using the tick-start 'now' would set a deadline that has already passed.
 				m.setGateBackoff(scoped, time.Now().Add(orderGateBackoffDuration))
 			}
-			m.lastPass.gateFailedClosed++
 			return true
 		}
 	}
 	if hasOpenWork {
-		m.lastPass.gatedOpenWork++
 		// This skip is the one that can last forever: a wisp subtree
 		// stalled in a store the recovery sweep does not search holds the
 		// gate shut on every tick with nothing emitted (see
@@ -1131,7 +1105,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	cursorFn := orders.CursorAcross(orderFrontDoorsForStores(storesForGate))
 	var eventHead uint64
 	if a.Trigger == "event" {
-		cursor, err := bdCursorAcrossStores(a.ScopedName(), storesForGate...)
+		cursor, _, err := bdCursorAcrossStores(a.ScopedName(), nil, storesForGate...)
 		if err != nil {
 			logDispatchError(m.stderr, "gc: order dispatch: reading event cursor for %s: %v", a.ScopedName(), err)
 			return false
@@ -1318,7 +1292,7 @@ func (m *memoryOrderDispatcher) launchResolvedDispatch(ctx context.Context, stor
 	if err != nil {
 		return orders.OrderRun{}, err
 	}
-	m.addInflight()
+	m.addInflight(trackingRun.ID)
 	m.launchDispatchOne(ctx, store, target, a, cityPath, trackingRun.ID, vars, execEnv, onDone)
 	return trackingRun, nil
 }
@@ -1333,9 +1307,11 @@ func (m *memoryOrderDispatcher) cancel() {
 	}
 }
 
-// addInflight increments the in-flight count and lazily creates the done
-// signal. Called synchronously from dispatch, under the orders lane's passMu.
-func (m *memoryOrderDispatcher) addInflight() {
+// addInflight increments the in-flight count, lazily creates the done
+// signal, and records trackingID's run in flight. Called synchronously from
+// dispatch, under the orders lane's passMu.
+func (m *memoryOrderDispatcher) addInflight(trackingID string) {
+	m.inFlightRuns().add(trackingID)
 	m.inflightMu.Lock()
 	m.inflightN++
 	if m.inflightN == 1 {
@@ -1344,9 +1320,11 @@ func (m *memoryOrderDispatcher) addInflight() {
 	m.inflightMu.Unlock()
 }
 
-// doneInflight decrements the count and signals completion when the last
-// goroutine finishes. Called from dispatchOne's deferred cleanup.
-func (m *memoryOrderDispatcher) doneInflight() {
+// doneInflight records trackingID's run ended, decrements the count and
+// signals completion when the last goroutine finishes. Called from
+// dispatchOne's deferred cleanup, after the run's tracking-bead close.
+func (m *memoryOrderDispatcher) doneInflight(trackingID string) {
+	m.inFlightRuns().done(trackingID)
 	m.inflightMu.Lock()
 	m.inflightN--
 	if m.inflightN == 0 && m.inflightDone != nil {
@@ -1354,6 +1332,31 @@ func (m *memoryOrderDispatcher) doneInflight() {
 		m.inflightDone = nil
 	}
 	m.inflightMu.Unlock()
+}
+
+// inFlightRuns returns the dispatcher's in-flight run set, creating it on
+// first use.
+func (m *memoryOrderDispatcher) inFlightRuns() *orderRunsInFlight {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.runsInFlight == nil {
+		m.runsInFlight = &orderRunsInFlight{}
+	}
+	return m.runsInFlight
+}
+
+// carryRunsInFlightFrom hands this dispatcher the in-flight run set of the one
+// it replaces, so the runs prev still has going stay visible to the stale
+// watchdog after a reload or rescan. Call before this dispatcher launches
+// anything; a set it already holds is replaced.
+func (m *memoryOrderDispatcher) carryRunsInFlightFrom(prev *memoryOrderDispatcher) {
+	if m == nil || prev == nil {
+		return
+	}
+	runs := prev.inFlightRuns()
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	m.runsInFlight = runs
 }
 
 // drain blocks until all in-flight dispatchOne goroutines complete or ctx
@@ -1960,41 +1963,6 @@ func (m *memoryOrderDispatcher) carryInapplicableReportsFrom(prev *memoryOrderDi
 	m.inapplicableReported = reports
 }
 
-// carryDispatchRotationFrom carries the budget rotation from the dispatcher a
-// reload or rescan replaces. The cursor resumes at the order prev would have
-// served next, found by scoped name because the rebuilt order set can differ
-// from prev's. The budget keeps accruing from prev's last pass; the carried
-// fraction of a dispatch is dropped when the patrol interval it was measured in
-// changed. A rebuild that started the rotation over at the head of the order
-// list would make every order the cursor had not reached yet wait another full
-// rotation. Callers invoke this after draining prev, under the orders lane's
-// passMu, so no dispatch moves prev's cursor meanwhile.
-func (m *memoryOrderDispatcher) carryDispatchRotationFrom(prev *memoryOrderDispatcher) {
-	if m == nil || prev == nil {
-		return
-	}
-	m.budgetPassStart = prev.budgetPassStart
-	if m.budgetInterval == prev.budgetInterval {
-		m.budgetRemainder = prev.budgetRemainder
-	}
-	if len(prev.aa) == 0 || len(m.aa) == 0 {
-		return
-	}
-	position := make(map[string]int, len(m.aa))
-	for i, a := range m.aa {
-		if _, seen := position[a.ScopedName()]; !seen {
-			position[a.ScopedName()] = i
-		}
-	}
-	for offset := 0; offset < len(prev.aa); offset++ {
-		next := prev.aa[(prev.nextDispatchStart+offset)%len(prev.aa)]
-		if i, ok := position[next.ScopedName()]; ok {
-			m.nextDispatchStart = i
-			return
-		}
-	}
-}
-
 // gateBackoffActive reports whether the named order is in a gate-timeout
 // backoff window. Call before either open-work gate to suppress re-entry after
 // a prior timeout; the backoff expires naturally so the order resumes once the
@@ -2176,7 +2144,7 @@ func orderTriggerUsesLastRun(a orders.Order) bool {
 func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Store, target execStoreTarget, a orders.Order, cityPath, trackingID string, vars, execEnv map[string]string) {
 	// Defer order matters: doneInflight runs last, after Close makes the
 	// tracking bead outcome observable to a waiting drain.
-	defer m.doneInflight()
+	defer m.doneInflight(trackingID)
 	defer func() {
 		// The tracking bead was born in the orders store, so its close has to
 		// address that store: closing through the target scope on a split city
@@ -2409,7 +2377,10 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 				}
 			}()
 		}
-		output, err = m.execRun(ctx, a.Exec, target.ScopeRoot, env)
+		runCtx := withOrderCommandStarted(ctx, func(pid int) error {
+			return recordOrderRunProcess(front, trackingID, pid)
+		})
+		output, err = m.execRun(runCtx, a.Exec, target.ScopeRoot, env)
 		if err == nil {
 			declared = outcomeFile
 		}
@@ -3619,10 +3590,13 @@ func (m *memoryOrderDispatcher) gateFailClosed(ctx context.Context, a orders.Ord
 // behind by a previous controller instance. Returns the count of beads
 // closed. This is non-fatal: dispatch proceeds even if the sweep fails.
 func sweepOrphanedOrderTracking(store beads.Store) (int, error) {
-	return sweepOrphanedOrderTrackingLimit(store, 0)
+	return sweepOrphanedOrderTrackingLimit(store, 0, nil)
 }
 
-func sweepOrphanedOrderTrackingLimit(store beads.Store, limit int) (int, error) {
+// sweepOrphanedOrderTrackingLimit closes at most limit (0: every) not-closed
+// tracking beads, leaving open those of the runs keep reports still going; a
+// nil keep leaves none.
+func sweepOrphanedOrderTrackingLimit(store beads.Store, limit int, keep func(orders.OrderRun) bool) (int, error) {
 	// OrphanedOpenRuns lists the OPEN tracking beads across both tiers (new wisp
 	// + legacy issues) and excludes the trigger-env-failure markers the open-work
 	// gate intentionally keeps open.
@@ -3636,6 +3610,9 @@ func sweepOrphanedOrderTrackingLimit(store beads.Store, limit int) (int, error) 
 	}
 	ids := make([]string, 0, len(runs))
 	for _, run := range runs {
+		if keep != nil && keep(run) {
+			continue
+		}
 		ids = append(ids, run.ID)
 		if limit > 0 && len(ids) >= limit {
 			break
@@ -3669,13 +3646,32 @@ type orderTrackingSweepResult struct {
 }
 
 type orderTrackingRetentionSweepResult struct {
-	deleted     int
+	deleted int
+	// storesSwept counts the stores whose expired runs were all checked
+	// without an error.
 	storesSwept int
+	// cutShort labels each store the check budget ran out on before all of
+	// its expired runs were checked, a store the sweep never reached
+	// included. Their remaining runs wait for the next sweep.
+	cutShort []string
 }
 
 type orderTrackingRetentionPolicy struct {
 	deleteAfterClose time.Duration
 	retainLast       int
+	// checkUntil bounds how long sweepClosedOrderTrackingRetention keeps
+	// checking candidates; zero means no limit. It is set by the caller
+	// (orderTrackingRetentionPolicyForSweep), never derived from a clock
+	// inside the sweep itself.
+	checkUntil time.Time
+}
+
+// budgetSpent reports whether the policy's check budget, if it has one, has
+// run out on the retention sweep's wall clock (orderTrackingRetentionNow).
+// The sweep asks between candidate checks, so the budget bounds when checking
+// stops, not how long an in-flight check, store read or chunk delete takes.
+func (p orderTrackingRetentionPolicy) budgetSpent() bool {
+	return !p.checkUntil.IsZero() && !orderTrackingRetentionNow().Before(p.checkUntil)
 }
 
 func orderTrackingRetentionPolicyForConfig(cfg *config.City) orderTrackingRetentionPolicy {
@@ -3690,6 +3686,21 @@ func orderTrackingRetentionPolicyForConfig(cfg *config.City) orderTrackingRetent
 		if duration := configured.DeleteAfterCloseDuration(); duration > 0 {
 			policy.deleteAfterClose = duration
 		}
+	}
+	return policy
+}
+
+// orderTrackingRetentionPolicyForSweep is orderTrackingRetentionPolicyForConfig
+// plus the command's check budget (--check-budget): a positive budget sets
+// checkUntil to start plus budget, so the retention sweep stops checking
+// candidates by then; zero leaves the sweep to run to completion. start is the
+// command's own start on the sweep's wall clock (orderTrackingRetentionNow),
+// not a clock read inside the sweep, so every store the sweep visits shares
+// the one budget.
+func orderTrackingRetentionPolicyForSweep(cfg *config.City, start time.Time, budget time.Duration) orderTrackingRetentionPolicy {
+	policy := orderTrackingRetentionPolicyForConfig(cfg)
+	if budget > 0 {
+		policy.checkUntil = start.Add(budget)
 	}
 	return policy
 }
@@ -3733,24 +3744,32 @@ func (r staleTrackingRead) runs(front *orders.Store, cutoff time.Time) ([]orders
 	return front.StaleNotClosedRuns(cutoff)
 }
 
-func sweepStaleOrderTrackingAcrossStores(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, includeWispSubtrees bool, honorRunTimeouts bool) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingAcrossStoresLimit(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, staleTrackingReadNotClosed, honorRunTimeouts)
+// orderRunKeep reports whether a stale sweep with the given cutoff must leave
+// run's tracking bead open although the bead is older than the cutoff. A nil
+// orderRunKeep keeps none.
+type orderRunKeep func(run orders.OrderRun, cutoff time.Time) bool
+
+// sweepStaleOrderTrackingAcrossStores is the on-demand sweep (gc order
+// sweep-tracking). It keeps the tracking bead of a run that may still be in
+// flight until the bead is staleAfter older than the timeout the run was
+// launched with (orderTrackingRunInsideTimeout): the sweep runs in its own
+// process, so it cannot see which runs the controller still holds, and the
+// controller's watchdog, which can, releases a dead run's gate first.
+func sweepStaleOrderTrackingAcrossStores(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, includeWispSubtrees bool) (orderTrackingSweepResult, error) {
+	return sweepStaleOrderTrackingAcrossStoresLimit(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, staleTrackingReadNotClosed, orderTrackingRunInsideTimeout)
 }
 
 // sweepStaleOrderTrackingAcrossStoresLimit applies limit only to
 // order-tracking bead closes. Wisp subtree recovery is operator-scoped by
 // order name and closes complete stale subtrees when explicitly requested.
-//
-// honorRunTimeouts keeps the tracking bead of a run that may still be in
-// flight until the bead is staleAfter older than the timeout the run was
-// launched with (orderTrackingRunInsideTimeout). False applies staleAfter
-// alone.
-func sweepStaleOrderTrackingAcrossStoresLimit(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, read staleTrackingRead, honorRunTimeouts bool) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, read, honorRunTimeouts)
+// keep leaves open the stale tracking beads of the runs it reports; nil
+// applies staleAfter alone.
+func sweepStaleOrderTrackingAcrossStoresLimit(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, read staleTrackingRead, keep orderRunKeep) (orderTrackingSweepResult, error) {
+	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, read, keep)
 }
 
-func sweepStaleOrderTrackingAcrossStoresDryRun(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, includeWispSubtrees bool, honorRunTimeouts bool) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, true, staleTrackingReadNotClosed, honorRunTimeouts)
+func sweepStaleOrderTrackingAcrossStoresDryRun(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, includeWispSubtrees bool) (orderTrackingSweepResult, error) {
+	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, true, staleTrackingReadNotClosed, orderTrackingRunInsideTimeout)
 }
 
 // sweepStaleOrderTrackingAcrossStoresLimitMode sweeps two coordination classes,
@@ -3782,7 +3801,7 @@ func sweepStaleOrderTrackingAcrossStoresDryRun(stores []beads.Store, wispStore b
 // and multiply the reported count. When it is itself one of the swept stores the
 // loop has already covered it, and the hoisted pass is skipped for the same
 // count-once reason.
-func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead, honorRunTimeouts bool) (orderTrackingSweepResult, error) {
+func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead, keep orderRunKeep) (orderTrackingSweepResult, error) {
 	if staleAfter <= 0 {
 		return orderTrackingSweepResult{}, fmt.Errorf("stale-after must be positive")
 	}
@@ -3803,7 +3822,7 @@ func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStor
 				break
 			}
 		}
-		partial, err := sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, perStoreWisps, remainingLimit, dryRun, read, honorRunTimeouts)
+		partial, err := sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, perStoreWisps, remainingLimit, dryRun, read, keep)
 		result.trackingClosed += partial.trackingClosed
 		result.wispClosed += partial.wispClosed
 		if err != nil {
@@ -3854,14 +3873,19 @@ func orderTrackingSweepStoreLabel(store beads.Store, index int) string {
 // order-tracking bead closes. Wisp subtree recovery is order-scoped and closes
 // complete stale subtrees when includeWispSubtrees is set.
 func sweepStaleOrderTrackingWithOptionsLimit(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, staleTrackingReadNotClosed, false)
+	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, staleTrackingReadNotClosed, nil)
 }
 
 func sweepStaleOrderTrackingWithOptionsLimitDryRun(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, true, staleTrackingReadNotClosed, false)
+	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, true, staleTrackingReadNotClosed, nil)
 }
 
-func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead, honorRunTimeouts bool) (orderTrackingSweepResult, error) {
+// sweepStaleOrderTrackingWithOptionsLimitMode closes one store's stale open
+// tracking beads, leaving open those of the runs keep reports; nil applies
+// staleAfter alone. The across-stores sweeps pass the keep of their caller:
+// the watchdog's orderRunLiveKeep, and gc order sweep-tracking's
+// orderTrackingRunInsideTimeout.
+func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead, keep orderRunKeep) (orderTrackingSweepResult, error) {
 	if staleAfter <= 0 {
 		return orderTrackingSweepResult{}, fmt.Errorf("stale-after must be positive")
 	}
@@ -3898,7 +3922,7 @@ func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Tim
 				continue
 			}
 		}
-		if honorRunTimeouts && orderTrackingRunInsideTimeout(run, cutoff) {
+		if keep != nil && keep(run, cutoff) {
 			continue
 		}
 		ids = append(ids, run.ID)
@@ -3954,20 +3978,36 @@ func orderTrackingRunInsideTimeout(run orders.OrderRun, cutoff time.Time) bool {
 	return run.CreatedAt.After(cutoff.Add(-run.Timeout))
 }
 
-func sweepClosedOrderTrackingRetentionAcrossStores(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}) (orderTrackingRetentionSweepResult, error) {
+// sweepClosedOrderTrackingRetentionAcrossStores prunes expired closed
+// order-tracking beads in every store. limit is a deletion budget shared
+// across the stores; limit <= 0 means no budget. A store whose sweep stops on
+// the budget still counts as swept: the run made progress, and the next run
+// resumes from what is left because each run re-reads the eligible set.
+func sweepClosedOrderTrackingRetentionAcrossStores(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (orderTrackingRetentionSweepResult, error) {
 	result := orderTrackingRetentionSweepResult{}
 	var errs []error
 	for i, store := range stores {
 		if store == nil {
 			continue
 		}
-		n, err := sweepClosedOrderTrackingRetention(store, now, policy, onlyOrders)
-		result.deleted += n
-		if err != nil {
-			errs = append(errs, fmt.Errorf("pruning closed order-tracking %s: %w", orderTrackingSweepStoreLabel(store, i), err))
-			continue
+		remaining := 0
+		if limit > 0 {
+			remaining = limit - result.deleted
+			if remaining <= 0 {
+				break
+			}
 		}
-		result.storesSwept++
+		n, cutShort, err := sweepClosedOrderTrackingRetention(store, now, policy, onlyOrders, remaining)
+		result.deleted += n
+		if cutShort {
+			result.cutShort = append(result.cutShort, orderTrackingSweepStoreLabel(store, i))
+		}
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("pruning closed order-tracking %s: %w", orderTrackingSweepStoreLabel(store, i), err))
+		case !cutShort:
+			result.storesSwept++
+		}
 	}
 	return result, errors.Join(errs...)
 }
@@ -4002,12 +4042,27 @@ func sweepClosedOrderTrackingRetentionAcrossStoresBounded(stores []beads.Store, 
 	return deleted, errors.Join(errs...)
 }
 
-func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}) (int, error) {
+// sweepClosedOrderTrackingRetention deletes one store's expired closed
+// order-tracking runs past the recent-history floor, a chunk at a time as
+// their stranding checks clear. It returns how many runs it deleted (also
+// alongside an error) and whether policy's check budget cut the sweep short:
+// ran out before every expired run was checked, leaving the rest for the
+// next sweep. A budget stop is not an error. limit caps how many of this
+// store's deletions this call may count toward; limit <= 0 means no cap.
+// Reaching the cap stops the sweep like a budget spend, but it is not
+// reported as cutShort: the caller (--max-delete) already knows it is
+// bounded and does not declare a partial exec outcome for it.
+func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, bool, error) {
 	if store == nil {
-		return 0, fmt.Errorf("bead store unavailable")
+		return 0, false, fmt.Errorf("bead store unavailable")
 	}
 	if policy.deleteAfterClose <= 0 {
-		return 0, nil
+		return 0, false, nil
+	}
+	// A budget already spent leaves every candidate for the next sweep, with
+	// no point paying for the list below.
+	if policy.budgetSpent() {
+		return 0, true, nil
 	}
 	// retainLast is intentionally package-internal and hardcoded; config can
 	// shorten the TTL but cannot remove the recent-history floor.
@@ -4023,15 +4078,58 @@ func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy 
 		return listErr
 	})
 	if err != nil {
-		return 0, fmt.Errorf("listing closed order-tracking beads: %w", err)
+		return 0, false, fmt.Errorf("listing closed order-tracking beads: %w", err)
 	}
 
-	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
-
-	cutoff := now.Add(-policy.deleteAfterClose)
-	var cleared []string
+	candidates := expiredOrderTrackingRetentionCandidates(bucketClosedRetentionRuns(runs, onlyOrders), now.Add(-policy.deleteAfterClose), policy.retainLast)
+	// Every chunk goes through deleteWorkflowBeadsBatch, whose set-level
+	// recheck catches a run that picked up an open step since its own check.
+	chunk := orderTrackingRetentionChunk{
+		deleteBatch: func(ids []string) error { return deleteWorkflowBeadsBatch(store, ids) },
+		start:       orderTrackingRetentionNow(),
+	}
 	var retained []string
 	var deleteErr error
+	cutShort := false
+	for _, id := range candidates {
+		if err := chunk.flushIfDue(); err != nil {
+			logRetainedForLiveDescendants(retained)
+			return chunk.deleted, false, errors.Join(deleteErr, err)
+		}
+		if policy.budgetSpent() {
+			cutShort = true
+			break
+		}
+		if limit > 0 && chunk.deleted+len(chunk.ids) >= limit {
+			break
+		}
+		if err := assertWorkflowDeleteLeavesNothingStranded(store, id, nil); err != nil {
+			if errors.Is(err, errWorkflowDeleteLiveDescendants) {
+				retained = append(retained, id)
+				continue
+			}
+			if errors.Is(err, beads.ErrNotFound) {
+				// Already gone (an orphaned row, or another sweeper got
+				// there first): nothing is left to prune.
+				continue
+			}
+			deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", id, err))
+			continue
+		}
+		chunk.ids = append(chunk.ids, id)
+	}
+	logRetainedForLiveDescendants(retained)
+	if err := chunk.flush(); err != nil {
+		return chunk.deleted, cutShort, errors.Join(deleteErr, err)
+	}
+	return chunk.deleted, cutShort, deleteErr
+}
+
+// expiredOrderTrackingRetentionCandidates lists, in the order the retention
+// sweep checks them, the closed runs it may delete: each order's runs newest
+// first, past its latest retainLast, closed before cutoff.
+func expiredOrderTrackingRetentionCandidates(byOrder map[string][]orders.OrderRun, cutoff time.Time, retainLast int) []string {
+	var ids []string
 	for _, runs := range byOrder {
 		sort.Slice(runs, func(i, j int) bool {
 			left := orderTrackingClosedReferenceTime(runs[i])
@@ -4041,29 +4139,61 @@ func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy 
 			}
 			return left.After(right)
 		})
-		if len(runs) <= policy.retainLast {
+		if len(runs) <= retainLast {
 			continue
 		}
-		for _, run := range runs[policy.retainLast:] {
-			if !orderTrackingClosedReferenceTime(run).Before(cutoff) {
-				continue
+		for _, run := range runs[retainLast:] {
+			if orderTrackingClosedReferenceTime(run).Before(cutoff) {
+				ids = append(ids, run.ID)
 			}
-			if err := assertWorkflowDeleteLeavesNothingStranded(store, run.ID, nil); err != nil {
-				if errors.Is(err, errWorkflowDeleteLiveDescendants) {
-					retained = append(retained, run.ID)
-					continue
-				}
-				deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", run.ID, err))
-				continue
-			}
-			cleared = append(cleared, run.ID)
 		}
 	}
-	logRetainedForLiveDescendants(retained)
-	if err := deleteWorkflowBeadsBatch(store, cleared); err != nil {
-		return 0, errors.Join(deleteErr, fmt.Errorf("deleting %d closed order-tracking beads: %w", len(cleared), err))
+	return ids
+}
+
+// orderTrackingRetentionChunk holds the expired runs a retention sweep has
+// cleared but not yet deleted. The sweep deletes them a chunk at a time as
+// their checks clear: checking every run first would leave a sweep that is cut
+// off (the order's timeout) with nothing deleted however far it got, so a
+// backlog too large to check in one run would never shrink.
+type orderTrackingRetentionChunk struct {
+	// deleteBatch deletes one chunk of cleared runs.
+	deleteBatch func(ids []string) error
+	ids         []string
+	// start is when the chunk opened, on orderTrackingRetentionNow.
+	start   time.Time
+	deleted int
+}
+
+// flushIfDue deletes the chunk once it holds orderTrackingRetentionDeleteChunk
+// runs or has been open for orderTrackingRetentionChunkSpan, whichever comes
+// first, and opens the next one. The span bound matters on a large ledger: a
+// membership listing slow enough would otherwise let one chunk's checks run
+// past the sweep's own timeout before its first delete. It is called between
+// candidate checks, so the span bounds when a flush starts; the flush itself
+// (the set-level re-check and delete) runs with no deadline.
+func (c *orderTrackingRetentionChunk) flushIfDue() error {
+	if len(c.ids) == 0 {
+		return nil
 	}
-	return len(cleared), deleteErr
+	if len(c.ids) < orderTrackingRetentionDeleteChunk && orderTrackingRetentionNow().Sub(c.start) < orderTrackingRetentionChunkSpan {
+		return nil
+	}
+	if err := c.flush(); err != nil {
+		return err
+	}
+	c.start = orderTrackingRetentionNow()
+	return nil
+}
+
+// flush deletes the runs in the chunk and empties it.
+func (c *orderTrackingRetentionChunk) flush() error {
+	if err := c.deleteBatch(c.ids); err != nil {
+		return fmt.Errorf("deleting %d closed order-tracking beads: %w", len(c.ids), err)
+	}
+	c.deleted += len(c.ids)
+	c.ids = c.ids[:0]
+	return nil
 }
 
 // logRetainedForLiveDescendants reports the candidates the retention prune
@@ -4135,6 +4265,11 @@ func sweepClosedOrderTrackingRetentionBounded(store beads.Store, now time.Time, 
 			if err := assertWorkflowDeleteLeavesNothingStranded(store, run.ID, nil); err != nil {
 				if errors.Is(err, errWorkflowDeleteLiveDescendants) {
 					retained = append(retained, run.ID)
+					continue
+				}
+				if errors.Is(err, beads.ErrNotFound) {
+					// Already gone (an orphaned row, or another sweeper got
+					// there first): nothing is left to prune.
 					continue
 				}
 				deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", run.ID, err))
@@ -4631,10 +4766,10 @@ func openSubtreeOlderThan(subtree []beads.Bead, cutoff time.Time) bool {
 // internal/beads/beads.go). The wrapper sleeps for up to attempts*backoff in
 // the worst case.
 func sweepOrphanedOrderTrackingRetry(store beads.Store, attempts int, backoff time.Duration) (int, error) { //nolint:unparam // attempts is configurable for testability
-	return sweepOrphanedOrderTrackingRetryLimit(store, attempts, backoff, 0)
+	return sweepOrphanedOrderTrackingRetryLimit(store, attempts, backoff, 0, nil)
 }
 
-func sweepOrphanedOrderTrackingRetryLimit(store beads.Store, attempts int, backoff time.Duration, limit int) (int, error) { //nolint:unparam // attempts is configurable for testability
+func sweepOrphanedOrderTrackingRetryLimit(store beads.Store, attempts int, backoff time.Duration, limit int, keep func(orders.OrderRun) bool) (int, error) { //nolint:unparam // attempts is configurable for testability
 	if attempts <= 0 {
 		attempts = 1
 	}
@@ -4652,7 +4787,7 @@ func sweepOrphanedOrderTrackingRetryLimit(store beads.Store, attempts int, backo
 			}
 		}
 		var n int
-		n, err = sweepOrphanedOrderTrackingLimit(store, remainingLimit)
+		n, err = sweepOrphanedOrderTrackingLimit(store, remainingLimit, keep)
 		total += n
 		if err == nil {
 			return total, nil

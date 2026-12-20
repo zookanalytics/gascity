@@ -244,7 +244,7 @@ func (p *ladderPass) standDownSeat(row beads.Bead, off workladder.Gate) {
 // outstanding is each seat's work (§6.2), by session ID, from today's three
 // predicates: its own trigger, open and unclaimed; exactly one ready
 // continuation pinned to it; and the in_progress claims it holds under a
-// current identity. Work on an active hold (beadmeta.HasActiveHold) is
+// current identity. Work on a dispatch hold (hold:mayor, hold:external) is
 // not the ladder's (owner ruling 2026-10-18): it stays with its agent,
 // unnudged, until the hold lifts, and then the ladder takes it up afresh. A
 // claim whose seat asked a person and waits on their decision
@@ -259,7 +259,7 @@ func (p *ladderPass) outstanding(s *allocSummary, raw []beads.Bead) map[string][
 	out := make(map[string][]ladderTarget)
 	held := make(map[string]bool)
 	for _, b := range slices.Concat(s.AssignedWork, s.ReadyRouted) {
-		if beadmeta.HasActiveHold(b.Labels) {
+		if beadmeta.HasDispatchHold(b.Labels) {
 			held[b.ID] = true
 		}
 	}
@@ -339,7 +339,7 @@ func (p *ladderPass) trigger(snap idleClaimWorkSnapshot, row beads.Bead) (workla
 		return workladder.ClaimKey{}, false
 	}
 	w, ok := snap.byScope[key]
-	if !ok || !isUnclaimedTrigger(p.cfg, w) || beadmeta.HasActiveHold(w.Labels) {
+	if !ok || !isUnclaimedTrigger(p.cfg, w) || beadmeta.HasDispatchHold(w.Labels) {
 		return workladder.ClaimKey{}, false
 	}
 	return workladder.ClaimKey{Store: claimStoreRef(key.StoreRef), Bead: id}, true
@@ -354,7 +354,7 @@ func (p *ladderPass) triggerRecheck(id string) func() backstopResolution {
 		switch {
 		case err != nil:
 			return backstopResolutionHold
-		case !found || !isUnclaimedTrigger(p.cfg, b) || beadmeta.HasActiveHold(b.Labels):
+		case !found || !isUnclaimedTrigger(p.cfg, b) || beadmeta.HasDispatchHold(b.Labels):
 			return backstopResolutionClear
 		}
 		return backstopResolutionOutstanding
@@ -365,7 +365,7 @@ func (p *ladderPass) triggerRecheck(id string) func() backstopResolution {
 // hold parks (b, the bead that read found) is clear: not the ladder's while
 // the hold stands.
 func unlessHeld(res backstopResolution, b beads.Bead) backstopResolution {
-	if res == backstopResolutionOutstanding && beadmeta.HasActiveHold(b.Labels) {
+	if res == backstopResolutionOutstanding && beadmeta.HasDispatchHold(b.Labels) {
 		return backstopResolutionClear
 	}
 	return res
@@ -406,7 +406,7 @@ func (p *ladderPass) carriedRecheck(row beads.Bead, w workladder.Work) func() ba
 		switch {
 		case err != nil:
 			return backstopResolutionHold
-		case !found || !slices.Contains(currentSessionAssigneeIdentities(row), strings.TrimSpace(b.Assignee)) || beadmeta.HasActiveHold(b.Labels):
+		case !found || !slices.Contains(currentSessionAssigneeIdentities(row), strings.TrimSpace(b.Assignee)) || beadmeta.HasDispatchHold(b.Labels):
 			return backstopResolutionClear
 		}
 		status := "in_progress"
@@ -956,7 +956,7 @@ func recycleReason(r workladder.Recycle) string {
 // as the conversation lane acks it: a provider that refuses the turn at once
 // is one cause, and that refusal answers this nudge.
 func (p *ladderPass) nudge(row beads.Bead, n workladder.Nudge, gen int64) {
-	text := p.nudgeText(row, n)
+	text := ladderNudgeText(n)
 	fields := workLadderEventFields{Kind: n.Kind.String(), Rung: n.Rung.String(), Attempt: n.Attempt, Paused: n.Paused}
 	// The delivery's time is its attempt's start, read before the call: a
 	// delivery returns only once the runtime confirms the submit (a tmux
@@ -1000,16 +1000,16 @@ func ladderDeliver(sp runtime.Provider, name, text string) error {
 	return sp.Nudge(name, runtime.TextContent(text))
 }
 
-// nudgeText is n's text (§6.6): a trigger's is the agent's configured nudge
-// or the pool default; a continuation's and an unstarted claim's the
-// configured nudge or the claim line; a started claim's is built in.
-func (p *ladderPass) nudgeText(row beads.Bead, n workladder.Nudge) string {
-	configured := strings.TrimSpace(claimNudgeFor(p.env.CityPath, p.cfg, row))
+// ladderNudgeText is n's text (§6.6), built in and chosen by its kind and
+// rung alone: a started claim's names the claim, a trigger's is the pool
+// claim line, and a continuation's and an unstarted claim's is the claim
+// line. The agent's configured nudge is its startup text, which can be a work
+// procedure rather than a claim instruction, so it is never sent here
+// (issue #9196).
+func ladderNudgeText(n workladder.Nudge) string {
 	switch {
 	case n.Kind == workladder.KindClaim && n.Rung >= workladder.RungStarted:
 		return fmt.Sprintf(ladderStartedNudge, n.Key.Bead)
-	case configured != "":
-		return configured
 	case n.Kind == workladder.KindTrigger:
 		return defaultPoolClaimNudge
 	default:
@@ -1105,7 +1105,7 @@ func (p *ladderPass) release(row beads.Bead, key workladder.ClaimKey, gen int64)
 		outcome = ladderReleaseGone // finished or moved since the snapshot: nothing to release, nothing to report
 	case len(hits) != 1:
 		outcome, why = ladderReleaseKept, fmt.Sprintf("%d live hits", len(hits))
-	case beadmeta.HasActiveHold(hits[0].bead.Labels):
+	case beadmeta.HasDispatchHold(hits[0].bead.Labels):
 		outcome = ladderReleaseGone // parked on a hold since the snapshot: not the ladder's
 	case awaitsHuman(hits[0].bead, row.ID):
 		outcome = ladderReleaseGone // its seat asked a person since the snapshot: never released

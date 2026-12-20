@@ -393,6 +393,19 @@ func scopeIsBdOwnedDirectExternal(cityPath, scopeRoot string) (bool, error) {
 //
 // Fact 2 alone is not enough either: a city that gc managed and an operator
 // has since re-pointed at a hosted server still has its old database on disk.
+//
+// Known limitation (low): fact 1 is existence-only and never expires, because a
+// clean `gc stop` leaves the provider state file behind with running:false. So
+// a previously gc-managed city re-pointed at a hosted server in place still
+// satisfies both facts and is classified gc-managed. A rig has the same twin: a
+// rig whose stale database directory remains in the city's data dir satisfies
+// both facts and is misclassified the same way. For the city, either fix
+// closes the gap: require running:true with a live PID, as
+// currentManagedDoltPort already does, or have the stop path remove the
+// provider state file. Neither closes the rig twin while the city's Dolt is
+// running: the publication is then live, and a stale database directory
+// still satisfies fact 2. That case needs per-scope evidence of which
+// upstream the rig's own metadata names.
 func scopeStoreLivesInTheCitysManagedDolt(cityPath, scopeRoot string) bool {
 	if !cityCarriesGCDoltRuntimePublication(cityPath) {
 		return false
@@ -1396,32 +1409,30 @@ func withProviderScopeOwnershipLock(cityPath string, fn func() error) error {
 	if err != nil {
 		return fmt.Errorf("open scope ownership lock: %w", err)
 	}
-	heldLock, err := flockWithBoundedWait(lock, providerScopeOwnershipLockWait)
+	held, err := flockWithBoundedWait(lock, providerScopeOwnershipLockWait)
 	if err != nil {
 		_ = lock.Close()
 		return err
 	}
-	defer func() {
-		_ = heldLock.Release()
-		_ = lock.Close()
-	}()
+	defer func() { _ = held.Close() }()
 	return fn()
 }
 
 // flockWithBoundedWait takes an exclusive advisory lock, polling rather than
 // blocking in the kernel so the wait has a deadline the caller chose. A blocking
 // LOCK_EX would be simpler, but it cannot be interrupted, and a wedged holder
-// would hang every later writer with no message.
-func flockWithBoundedWait(lock *os.File, wait time.Duration) (*filelock.Lock, error) {
+// would hang every later writer with no message. On an error, lock is left open
+// for the caller to close.
+func flockWithBoundedWait(lock *os.File, wait time.Duration) (*filelock.File, error) {
 	deadline := time.Now().Add(wait)
 	for {
-		heldLock, err := filelock.Acquire(lock, filelock.Options{
+		held, err := filelock.AcquireFile(lock, filelock.Options{
 			Mode:        filelock.Exclusive,
 			NonBlocking: true,
 			Label:       lock.Name(),
 		})
 		if err == nil {
-			return heldLock, nil
+			return held, nil
 		}
 		if !errors.Is(err, filelock.ErrBusy) {
 			return nil, fmt.Errorf("lock scope ownership journal: %w", err)

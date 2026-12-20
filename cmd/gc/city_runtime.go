@@ -43,40 +43,38 @@ import (
 // managed dolt.
 var newCityRuntimeOpenSweepStore = openStoreAtForCity
 
-// sweepOrphanedOrderTrackingAtBoot closes order-tracking beads a previous
-// controller instance left open (goroutines killed on restart, or silent Close
-// failures). It runs on startup only, never on config reload, and is
-// best-effort: a store it cannot open is reported and skipped, and the retry
-// with backoff is defense-in-depth against transient store errors immediately
-// after ensureBeadsProvider returns (#753).
+// sweepOrphanedOrderTrackingAtBoot closes the order-tracking beads a previous
+// controller instance left open (goroutines killed on restart, or a close that
+// failed while the store was not answering), except those whose runs are still
+// going: an exec run whose command outlived a crashed controller, or one
+// `gc order run` runs in another process (orderRunOutlivedItsControllerAt).
+// Nothing of this controller runs yet, so every other open tracking bead
+// belongs to a run that has ended. It runs on startup only, never on config
+// reload, and is best-effort: a store it cannot open is reported and skipped,
+// and the retry with backoff is defense-in-depth against transient store
+// errors immediately after ensureBeadsProvider returns (#753).
 //
-// It sweeps the city work store AND, on a split city, the orders binding those
-// tracking beads are now born in. Both, not one. A converged city holds
-// pre-cutover orphans in the work store and every new one in the binding, and an
-// orphan left open is an order that never fires again — the open bead IS the
-// single-flight marker, so a controller that cannot see it never clears it. A
-// boot sweep that reads only the work store on a split city is therefore not a
-// degraded sweep, it is no sweep at all.
-//
-// The binding handle belongs to routes and is closed with them at runtime
-// shutdown; only the work store opened here is closed here.
-func sweepOrphanedOrderTrackingAtBoot(routes *storageRoutes, cityPath string, cfg *config.City, rec events.Recorder, stderr io.Writer) {
-	workStore, err := newCityRuntimeOpenSweepStore(cityPath, cityPath)
+// It sweeps the stores the stale watchdog sweeps (orderTrackingSweepStores):
+// the city work store, each rig's store, which holds that rig's orders'
+// tracking beads, and, on a split city, the orders binding those tracking
+// beads are now born in. An orphan left open is an order that never fires
+// again until a later sweep reaches it — the open bead IS the single-flight
+// marker, so a sweep that cannot see it never clears it. A converged split
+// city holds pre-cutover orphans in the scope stores and every new one in the
+// binding, so a boot sweep that reads only the work store on a split city is
+// not a degraded sweep, it is no sweep at all.
+func (cr *CityRuntime) sweepOrphanedOrderTrackingAtBoot(cfg *config.City) {
+	stores, _, closeOpened, err := cr.orderTrackingSweepStores(cfg)
+	defer closeOpened()
 	if err != nil {
-		fmt.Fprintf(stderr, "gc start: order tracking sweep: %v\n", err) //nolint:errcheck // best-effort stderr
-		return
+		fmt.Fprintf(cr.stderr, "gc start: order tracking sweep: %v\n", err) //nolint:errcheck // best-effort stderr
 	}
-	defer closeBeadStoreHandle(workStore) //nolint:errcheck
-
-	stores := []beads.Store{workStore}
-	if ordersStore := resolveOrderStore(routes, nil, cfg, cityPath, rec); ordersStore != nil && ordersStore != workStore {
-		stores = append(stores, ordersStore)
-	}
+	keep := orderRunOutlivedItsControllerAt(time.Now())
 	for _, store := range stores {
-		if n, err := sweepOrphanedOrderTrackingRetryLimit(store, 3, time.Second, orderTrackingSweepCloseBudget); err != nil {
-			fmt.Fprintf(stderr, "gc start: order tracking sweep (closed %d): %v\n", n, err) //nolint:errcheck // best-effort stderr
+		if n, err := sweepOrphanedOrderTrackingRetryLimit(store, 3, time.Second, orderTrackingSweepCloseBudget, keep); err != nil {
+			fmt.Fprintf(cr.stderr, "gc start: order tracking sweep (closed %d): %v\n", n, err) //nolint:errcheck // best-effort stderr
 		} else if n > 0 {
-			fmt.Fprintf(stderr, "gc start: closed %d orphaned order-tracking beads\n", n) //nolint:errcheck // best-effort stderr
+			fmt.Fprintf(cr.stderr, "gc start: closed %d orphaned order-tracking beads\n", n) //nolint:errcheck // best-effort stderr
 		}
 	}
 	// The advisory is about the city's backlog, so it counts the stores together.
@@ -84,7 +82,7 @@ func sweepOrphanedOrderTrackingAtBoot(routes *storageRoutes, cityPath string, cf
 	// the sweep was extended for: a converged city holds half its closed tracking
 	// beads in the work ledger and half in the binding, and neither half alone
 	// reaches the threshold the pair clears.
-	warnIfClosedOrderTrackingBacklogLarge(stores, stderr)
+	warnIfClosedOrderTrackingBacklogLarge(stores, cr.stderr)
 }
 
 // reloadOrderDrainTimeout bounds how long config reload will wait for
@@ -585,8 +583,6 @@ func newCityRuntime(p CityRuntimeParams) (*CityRuntime, error) {
 	// live city's release sweeps at a binding it is about to close. The lock
 	// holder registers — see registerResidencyRoutes.
 
-	sweepOrphanedOrderTrackingAtBoot(routes, p.CityPath, p.Cfg, p.Rec, p.Stderr)
-
 	od, orderSnapshot := buildOrderDispatcherWithSnapshot(routes, p.CityPath, p.Cfg, p.Rec, p.Stderr, "gc start: order scan")
 
 	suspendedNames := computeSuspendedNames(p.Cfg, p.CityName, p.CityPath)
@@ -658,6 +654,7 @@ func newCityRuntime(p CityRuntimeParams) (*CityRuntime, error) {
 		stdout:            p.Stdout,
 		stderr:            p.Stderr,
 	}
+	cr.sweepOrphanedOrderTrackingAtBoot(p.Cfg)
 	if p.ReconcilerMode == reconcilerV2 {
 		cr.installPlanner(p.V2)
 	}
@@ -1766,14 +1763,24 @@ func (cr *CityRuntime) tickLoadSessionSnapshot(p *tickPass) bool {
 // session is dead before loading demand so stale names cannot block
 // desired-state computation (#742).
 //
+// A cleanup that closed or reaped anything reloads the snapshot, as the stale
+// bead reap does: the demand build reads it, and a row closed here that is
+// still inside its post-create protection window would otherwise count as a
+// fresh session and mint a successor for a pool that has no demand.
+//
 // Session bead sync runs BEFORE reconciliation (one-tick state lag; see
 // run()). Post-reconcile sync was intentionally removed: the daemon's next
 // tick corrects bead state, and the pre-reconcile sync is sufficient for the
 // reconciler to read/write hashes during reconciliation.
 func (cr *CityRuntime) phaseCleanupDeadRuntimeSessionCorpses(p *tickPass) bool {
 	phaseStart := time.Now()
-	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, p.seatWork, p.sessionBeads, cr.sessionDrains, cr.sp, p.inv, clock.Real{}, cr.stderr)
+	cleaned := cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, p.seatWork, p.sessionBeads, cr.sessionDrains, cr.sp, p.inv, clock.Real{}, cr.stderr)
 	p.recordPhase(TraceSiteControllerTickPhase, "cleanup_dead_runtime_session_corpses", phaseStart, p.inv.corpsePhaseFields())
+	if cleaned > 0 {
+		phaseStart = time.Now()
+		p.sessionBeads = cr.loadSessionBeadSnapshot()
+		p.recordPhase(TraceSiteSessionSnapshot, "load_session_snapshot.after_corpse_cleanup", phaseStart, traceSessionSnapshotFields(p.sessionBeads))
+	}
 	return false
 }
 
@@ -2186,8 +2193,8 @@ func (cr *CityRuntime) rescanOrderDispatcherIfDue(cityRoot string, cfg *config.C
 // replaceOrderDispatcher installs next as the active order dispatcher, carrying
 // warm last-run data, active gate-backoff state, open-work suppression
 // streaks, event floors and starts, already-reported inapplicable orders and
-// the budget rotation from the outgoing dispatcher so a rebuild (reload or
-// rescan) reuses them instead of cold-starting (#3201).
+// the runs still in flight from the outgoing dispatcher so a rebuild (reload
+// or rescan) reuses them instead of cold-starting (#3201).
 // Call after draining the outgoing dispatcher.
 func (cr *CityRuntime) replaceOrderDispatcher(next orderDispatcher) {
 	if prev, ok := cr.od.(*memoryOrderDispatcher); ok {
@@ -2197,7 +2204,7 @@ func (cr *CityRuntime) replaceOrderDispatcher(next orderDispatcher) {
 			nextMem.carryOpenWorkSuppressionFrom(prev)
 			nextMem.carryEventFloorsFrom(prev)
 			nextMem.carryInapplicableReportsFrom(prev)
-			nextMem.carryDispatchRotationFrom(prev)
+			nextMem.carryRunsInFlightFrom(prev)
 		}
 	}
 	cr.od = next
@@ -2305,12 +2312,9 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	// The staleAfter cutoff still protects in-flight dispatches regardless of
 	// which order they belong to, so a direct all-orders sweep is safe and
 	// recovers the jam without depending on any single order being scheduled.
-	// The tracking bead is each order's single-flight gate, so a run still in
-	// flight keeps it until the bead is orderTrackingSweepWatchdogStaleAfter
-	// past the timeout the run was launched with, which the bead records. By
-	// then the run has been killed, whatever timeout a later reload gave the
-	// order. Every other stale tracking bead is closed at
-	// orderTrackingSweepWatchdogStaleAfter.
+	// The tracking bead is each order's single-flight gate, so it stays open
+	// while orderRunLiveKeep reports its run still going, and every other
+	// stale tracking bead is closed at orderTrackingSweepWatchdogStaleAfter.
 	// Closed-history retention is intentionally left to the maintenance exec
 	// order or the gc order sweep-tracking CLI; the watchdog only recovers
 	// stale tracking beads that are not closed.
@@ -2326,7 +2330,7 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	// failure above. The on-demand sweep (gc order sweep-tracking) runs only
 	// when the core order-tracking-sweep order fires, and a parked tracking
 	// bead of that order's own holds its gate. The boot orphan sweep runs once
-	// per start and reads only the city work store and the orders binding.
+	// per start.
 	//
 	// The next not-closed read is therefore scheduled after this one runs, and
 	// a pass that does not complete does not use up the interval: a parked
@@ -2343,7 +2347,7 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	if !now.Before(cr.orderSweepWatchdogNotClosedDue) {
 		read = staleTrackingReadNotClosed
 	}
-	result, sweepErr := sweepStaleOrderTrackingAcrossStoresLimit(stores, nil, now, orderTrackingSweepWatchdogStaleAfter, nil, orderTrackingWatchdogMetadataInitiator, false, orderTrackingSweepCloseBudget, read, true)
+	result, sweepErr := sweepStaleOrderTrackingAcrossStoresLimit(stores, nil, now, orderTrackingSweepWatchdogStaleAfter, nil, orderTrackingWatchdogMetadataInitiator, false, orderTrackingSweepCloseBudget, read, cr.orderRunLiveKeep())
 	if read == staleTrackingReadNotClosed {
 		complete := storeErr == nil && sweepErr == nil && result.trackingClosed < orderTrackingSweepCloseBudget
 		cr.scheduleOrderSweepWatchdogNotClosed(now, complete)
@@ -2948,7 +2952,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		newProviderName = sessionProviderRuntimeDefault
 	}
 	compositionChanged := sessionTransportCompositionChanged(cr.cfg, nextCfg, newProviderName)
-	if newProviderName != *lastProviderName || packRuntimeDeclarationChanged(cr.cfg, nextCfg, newProviderName) || compositionChanged {
+	if sessionProviderRebuildNeeded(cr.cfg, nextCfg, *lastProviderName, newProviderName) || compositionChanged {
 		// Build through the transport resolver, not the bare registry, so a city
 		// that routes some sessions to ACP keeps its auto composition. Legs the
 		// swap leaves unchanged carry over, so their runtimes stay reachable
@@ -3091,13 +3095,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		if rErr != nil {
 			return swapFailed(fmt.Errorf("provider swap: %w", rErr))
 		}
-		providerSwapSummary = fmt.Sprintf("%s → %s", displayProviderName(*lastProviderName), displayProviderName(pendingProviderName))
-		if pendingProviderName == *lastProviderName {
-			providerSwapSummary = fmt.Sprintf("%s runtime declaration changed", displayProviderName(pendingProviderName))
-			if compositionChanged {
-				providerSwapSummary = fmt.Sprintf("%s ACP composition changed", displayProviderName(pendingProviderName))
-			}
-		}
+		providerSwapSummary = providerSwapSummaryFor(cr.cfg, nextCfg, *lastProviderName, pendingProviderName, compositionChanged)
 		// Stop only what the new provider cannot reach, and write no row
 		// (CONTRACT P7, F2): the next pass reads those rows' runtimes gone and
 		// restarts or frees them as after any other death. A failed stop
@@ -3768,11 +3766,10 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		claimWorkStoreRefs := make([]string, len(claimWork))
 		copy(claimWorkStoreRefs, assignedWorkStoreRefs)
 		copy(claimWorkStoreRefs[len(assignedWorkBeads):], result.ReadyUnassignedRoutedWorkStoreRefs)
-		nudgeStalledPoolClaims(cr.sp, cr.cfg, cr.cityPath, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain), cr.stdout)
+		nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain), cr.stdout)
 		nudgeStalledPoolContinuations(
 			cr.sp,
 			cr.cfg,
-			cr.cityPath,
 			sessStore,
 			stalledPoolBeads,
 			result.ContinuationClaimCandidates,
@@ -3794,7 +3791,6 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		nudgeStalledPoolExecution(
 			cr.sp,
 			cr.cfg,
-			cr.cityPath,
 			sessStore,
 			stalledPoolBeads,
 			result.AssignedWorkBeads,

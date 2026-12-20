@@ -484,13 +484,13 @@ func TestRequireNoLeakedDoltAfterReportsStillAlivePIDAsCleanupFailure(t *testing
 func TestIsStaleCmdGCTestConfigPathSkipsActiveRoot(t *testing.T) {
 	activeRoot := filepath.Join("/tmp", "gctest-active")
 	activeConfig := filepath.Join(activeRoot, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
-	if isStaleCmdGCTestConfigPath(activeConfig, []string{activeRoot}, "/tmp") {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), activeConfig, []string{activeRoot}, "/tmp") {
 		t.Fatalf("active config path %q classified as stale", activeConfig)
 	}
 
 	staleRoot := filepath.Join("/tmp", fmt.Sprintf("%s%d-stale", testCmdGCTempRootPrefix, nonLivePID(t)))
 	staleConfig := filepath.Join(staleRoot, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
-	if !isStaleCmdGCTestConfigPath(staleConfig, []string{activeRoot}, "/tmp") {
+	if !isStaleCmdGCTestConfigPath(os.Getpid(), staleConfig, []string{activeRoot}, "/tmp") {
 		t.Fatalf("stale config path %q not classified as stale", staleConfig)
 	}
 }
@@ -499,7 +499,7 @@ func TestIsStaleCmdGCTestConfigPathSkipsActiveSiblingRoot(t *testing.T) {
 	activeRoot := filepath.Join("/tmp", "gctest-sibling")
 	activeConfig := filepath.Join(activeRoot, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPath(activeConfig, []string{activeRoot}, "/tmp") {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), activeConfig, []string{activeRoot}, "/tmp") {
 		t.Fatalf("active sibling config path %q classified as stale", activeConfig)
 	}
 }
@@ -508,7 +508,7 @@ func TestIsStaleCmdGCTestConfigPathSkipsLivePeerOwnerPIDRoot(t *testing.T) {
 	peerRoot := filepath.Join("/tmp", fmt.Sprintf("%s%d-peer", testCmdGCTempRootPrefix, os.Getpid()))
 	peerConfig := filepath.Join(peerRoot, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPath(peerConfig, nil, "/tmp") {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), peerConfig, nil, "/tmp") {
 		t.Fatalf("live peer config path %q classified as stale", peerConfig)
 	}
 }
@@ -518,7 +518,7 @@ func TestIsStaleCmdGCTestConfigPathUsesCurrentGCTOwnerPID(t *testing.T) {
 	root := filepath.Join("/tmp", fmt.Sprintf("%s%d-current", testCmdGCTempRootPrefix, ownerPID))
 	configPath := filepath.Join(root, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPathWithPIDCheck(configPath, nil, "/tmp", func(pid int) bool {
+	if isStaleCmdGCTestConfigPathWithPIDCheck(os.Getpid(), configPath, nil, "/tmp", func(pid int) bool {
 		if pid != ownerPID {
 			t.Fatalf("pidAlive called with pid %d, want %d", pid, ownerPID)
 		}
@@ -526,7 +526,7 @@ func TestIsStaleCmdGCTestConfigPathUsesCurrentGCTOwnerPID(t *testing.T) {
 	}) {
 		t.Fatalf("live current gct owner config path %q classified as stale", configPath)
 	}
-	if !isStaleCmdGCTestConfigPathWithPIDCheck(configPath, nil, "/tmp", func(pid int) bool {
+	if !isStaleCmdGCTestConfigPathWithPIDCheck(os.Getpid(), configPath, nil, "/tmp", func(pid int) bool {
 		if pid != ownerPID {
 			t.Fatalf("pidAlive called with pid %d, want %d", pid, ownerPID)
 		}
@@ -541,7 +541,7 @@ func TestIsStaleCmdGCTestConfigPathUsesShardOwnerPID(t *testing.T) {
 	root := filepath.Join("/tmp", fmt.Sprintf("%s%d-current", testCmdGCShardTempRootPrefix, ownerPID))
 	configPath := filepath.Join(root, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPathWithPIDCheck(configPath, nil, "/tmp", func(pid int) bool {
+	if isStaleCmdGCTestConfigPathWithPIDCheck(os.Getpid(), configPath, nil, "/tmp", func(pid int) bool {
 		if pid != ownerPID {
 			t.Fatalf("pidAlive called with pid %d, want %d", pid, ownerPID)
 		}
@@ -549,7 +549,7 @@ func TestIsStaleCmdGCTestConfigPathUsesShardOwnerPID(t *testing.T) {
 	}) {
 		t.Fatalf("live shard cmd/gc owner config path %q classified as stale", configPath)
 	}
-	if !isStaleCmdGCTestConfigPathWithPIDCheck(configPath, nil, "/tmp", func(pid int) bool {
+	if !isStaleCmdGCTestConfigPathWithPIDCheck(os.Getpid(), configPath, nil, "/tmp", func(pid int) bool {
 		if pid != ownerPID {
 			t.Fatalf("pidAlive called with pid %d, want %d", pid, ownerPID)
 		}
@@ -574,7 +574,7 @@ func TestIsTestConfigPathRetainsLegacyGCTestAllowlistOnly(t *testing.T) {
 func TestIsStaleCmdGCTestConfigPathSkipsLegacyUnownedRoot(t *testing.T) {
 	legacyConfig := filepath.Join("/tmp", "gctest-legacy", "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPath(legacyConfig, nil, "/tmp") {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), legacyConfig, nil, "/tmp") {
 		t.Fatalf("legacy unowned config path %q classified as stale", legacyConfig)
 	}
 }
@@ -590,7 +590,7 @@ func TestIsStaleCmdGCTestConfigPathReapsAbandonedGoTempDirRoot(t *testing.T) {
 	tempParent := t.TempDir()
 
 	goneConfig := filepath.Join(tempParent, "TestAbandoned1234", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
-	if !isStaleCmdGCTestConfigPath(goneConfig, nil, tempParent) {
+	if !isStaleCmdGCTestConfigPath(os.Getpid(), goneConfig, nil, tempParent) {
 		t.Fatalf("abandoned go tempdir config path %q (file gone) not classified as stale", goneConfig)
 	}
 
@@ -601,7 +601,7 @@ func TestIsStaleCmdGCTestConfigPathReapsAbandonedGoTempDirRoot(t *testing.T) {
 	if err := os.WriteFile(liveConfig, []byte("listener:\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if isStaleCmdGCTestConfigPath(liveConfig, nil, tempParent) {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), liveConfig, nil, tempParent) {
 		t.Fatalf("live go tempdir config path %q (file on disk) classified as stale", liveConfig)
 	}
 }
@@ -619,7 +619,7 @@ func TestIsStaleCmdGCTestConfigPathReapsAbandonedGoTempDirRootUnderGOTMPDIR(t *t
 	}
 
 	goneConfig := doltConfig(filepath.Join(gotmpdir, "TestAbandoned1234"))
-	if !isStaleCmdGCTestConfigPath(goneConfig, nil, tempParent) {
+	if !isStaleCmdGCTestConfigPath(os.Getpid(), goneConfig, nil, tempParent) {
 		t.Fatalf("abandoned go tempdir config path %q under a GOTMPDIR (file gone) not classified as stale", goneConfig)
 	}
 
@@ -630,7 +630,7 @@ func TestIsStaleCmdGCTestConfigPathReapsAbandonedGoTempDirRootUnderGOTMPDIR(t *t
 	if err := os.WriteFile(liveConfig, []byte("listener:\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if isStaleCmdGCTestConfigPath(liveConfig, nil, tempParent) {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), liveConfig, nil, tempParent) {
 		t.Fatalf("live go tempdir config path %q under a GOTMPDIR (file on disk) classified as stale", liveConfig)
 	}
 
@@ -638,7 +638,7 @@ func TestIsStaleCmdGCTestConfigPathReapsAbandonedGoTempDirRootUnderGOTMPDIR(t *t
 		doltConfig(filepath.Join(gotmpdir, "nested", "TestAbandoned1234")),
 		doltConfig(filepath.Join(gotmpdir, "city")),
 	} {
-		if isStaleCmdGCTestConfigPath(configPath, nil, tempParent) {
+		if isStaleCmdGCTestConfigPath(os.Getpid(), configPath, nil, tempParent) {
 			t.Fatalf("config path %q is not under a Go temp root one level below %q but was classified as stale", configPath, tempParent)
 		}
 	}
@@ -997,13 +997,70 @@ func TestDoltLeakGuardedTestingMLeakRootsIncludeCheckoutRoot(t *testing.T) {
 	}
 }
 
+// Every layout below sits under ancestor, which holds a go.mod the way the root
+// of a shared temp dir can. An unexpected layout returns empty and never
+// resolves to that ancestor.
 func TestCheckoutRootForTestSourceRejectsUnexpectedLayout(t *testing.T) {
-	sourceRoot := filepath.Join(t.TempDir(), "cmd", "gc")
-	if err := os.MkdirAll(sourceRoot, 0o755); err != nil {
+	ancestor := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ancestor, "go.mod"), []byte("module example.com/stray\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := checkoutRootForTestSource(sourceRoot); got != "" {
-		t.Fatalf("checkoutRootForTestSource() = %q, want empty without go.mod", got)
+	writeCheckoutGoMod := func(t *testing.T, checkout string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module example.com/gascity\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// source is the source root's path below the case's own checkout.
+		source []string
+		setup  func(t *testing.T, checkout string)
+	}{
+		{
+			name:   "no go.mod at the checkout root",
+			source: []string{"cmd", "gc"},
+		},
+		{
+			name:   "go.mod at the checkout root is a directory",
+			source: []string{"cmd", "gc"},
+			setup: func(t *testing.T, checkout string) {
+				t.Helper()
+				if err := os.Mkdir(filepath.Join(checkout, "go.mod"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:   "package directory is not gc",
+			source: []string{"cmd", "other"},
+			setup:  writeCheckoutGoMod,
+		},
+		{
+			name:   "parent directory is not cmd",
+			source: []string{"internal", "gc"},
+			setup:  writeCheckoutGoMod,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkout, err := os.MkdirTemp(ancestor, "checkout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sourceRoot := filepath.Join(append([]string{checkout}, tc.source...)...)
+			if err := os.MkdirAll(sourceRoot, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.setup != nil {
+				tc.setup(t, checkout)
+			}
+			if got := checkoutRootForTestSource(sourceRoot); got != "" {
+				t.Fatalf("checkoutRootForTestSource(%q) = %q, want empty", sourceRoot, got)
+			}
+		})
+	}
+	if got := checkoutRootForTestSource(""); got != "" {
+		t.Fatalf(`checkoutRootForTestSource("") = %q, want empty`, got)
 	}
 }
 

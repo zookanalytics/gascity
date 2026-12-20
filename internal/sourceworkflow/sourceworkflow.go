@@ -33,11 +33,31 @@ import (
 
 // ConflictError is returned when a graph workflow launch is blocked by one
 // or more already-live workflow roots for the same source bead. The CLI
-// maps this to exit code 3 and renders a `gc workflow delete-source`
-// cleanup hint; the API maps it to HTTP 409.
+// maps this to exit code 3 and renders a cleanup hint (`gc workflow
+// delete-source`, or `gc workflow delete <root> --force` for a convoy-tracked
+// root); the API maps it to HTTP 409.
 type ConflictError struct {
 	SourceBeadID string
 	WorkflowIDs  []string
+	// ConvoyTrackedWorkflowIDs is the subset of WorkflowIDs reachable only
+	// through the source bead's input-convoy tracking edge. Those roots carry
+	// no gc.source_bead_id, so `gc workflow delete-source` cannot clear them.
+	ConvoyTrackedWorkflowIDs []string
+}
+
+// HasSourceBeadRoots reports whether `gc workflow delete-source` can clear at
+// least part of the conflict: some root in WorkflowIDs is not convoy-tracked,
+// or WorkflowIDs names none (nothing to rule delete-source out).
+func (e *ConflictError) HasSourceBeadRoots() bool {
+	if len(e.WorkflowIDs) == 0 {
+		return true
+	}
+	for _, id := range e.WorkflowIDs {
+		if !slices.Contains(e.ConvoyTrackedWorkflowIDs, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // SourceStoreRefMetadataKey is the bead metadata key recording which store
@@ -387,12 +407,12 @@ func WithLock(ctx context.Context, cityPath, scopeRef, sourceBeadID string, fn f
 	if err != nil {
 		return fmt.Errorf("open source workflow lock: %w", err)
 	}
-	defer f.Close() //nolint:errcheck // best-effort cleanup
-	lock, err := lockFile(ctx, f, sourceBeadID)
+	held, err := lockFile(ctx, f, sourceBeadID)
 	if err != nil {
+		f.Close() //nolint:errcheck // best-effort cleanup
 		return err
 	}
-	defer lock.Release() //nolint:errcheck // best-effort unlock
+	defer held.Close() //nolint:errcheck // best-effort unlock
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -445,15 +465,17 @@ func (l *localLock) Unlock() {
 	l.token <- struct{}{}
 }
 
-func lockFile(ctx context.Context, f *os.File, sourceBeadID string) (*filelock.Lock, error) {
+// lockFile takes f's exclusive lock, trying again until ctx ends. On an
+// error, f is left open for the caller to close.
+func lockFile(ctx context.Context, f *os.File, sourceBeadID string) (*filelock.File, error) {
 	for {
-		lock, err := filelock.Acquire(f, filelock.Options{
+		held, err := filelock.AcquireFile(f, filelock.Options{
 			Mode:        filelock.Exclusive,
 			NonBlocking: true,
 			Label:       f.Name(),
 		})
 		if err == nil {
-			return lock, nil
+			return held, nil
 		}
 		if !errors.Is(err, filelock.ErrBusy) {
 			return nil, fmt.Errorf("lock source workflow %q: %w", sourceBeadID, err)

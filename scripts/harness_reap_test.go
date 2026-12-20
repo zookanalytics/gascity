@@ -877,7 +877,7 @@ echo launched
 	if err != nil {
 		t.Fatalf("launch before any background job under %s: %v\n%s", bashPath, err, out)
 	}
-	if want := "published run=[] watchdog=[] window=[]\nlaunched\n"; string(out) != want {
+	if want := "published run=[] watchdog=[] window=[]\nlaunched\n"; withoutChildSetpgidRace(string(out), lib) != want {
 		t.Fatalf("launch before any background job under %s printed:\n%s\nwant:\n%s", bashPath, out, want)
 	}
 }
@@ -903,5 +903,62 @@ func assertNoDefaultedLastJobPID(t *testing.T, paths ...string) {
 				t.Errorf("%s:%d expands $! through an operator, which aborts bash 3.2 under set -u until a background job exists; read it behind (( ${#!} == 0 )) instead:\n%s", path, index+1, line)
 			}
 		}
+	}
+}
+
+// withoutChildSetpgidRace returns out without each line in which bash, forking
+// a job from a function in source under job control, reports that the job
+// could not move itself into its own new process group:
+//
+//	<source>: child setpgid (<pid> to <pid>): Operation not permitted
+//
+// Job control makes that move from both sides of the fork: the parent calls
+// setpgid on the child, and the child calls it on itself. Darwin sometimes
+// fails one of the two calls with EPERM, and bash prints the child's failure
+// and ignores the parent's. The other call has made the group, so the job runs
+// in it as harness-reap.sh expects. The race is Darwin's and the report is
+// bash's, so neither can be fixed in this repository. Every other line stays,
+// including the same report for a job moved into another group, for another
+// error, or from another file.
+func withoutChildSetpgidRace(out, source string) string {
+	report := regexp.MustCompile(`^(.+): child setpgid \(([0-9]+) to ([0-9]+)\): Operation not permitted\n$`)
+	var kept strings.Builder
+	for _, line := range strings.SplitAfter(out, "\n") {
+		if match := report.FindStringSubmatch(line); match != nil && match[1] == source && match[2] == match[3] {
+			continue
+		}
+		kept.WriteString(line)
+	}
+	return kept.String()
+}
+
+// TestWithoutChildSetpgidRaceDropsOnlyTheRaceReport pins what the launch test
+// tolerates. The race report is one that a run of that test's script printed
+// on Darwin, with its path shortened, and each other case changes one part of
+// it.
+func TestWithoutChildSetpgidRaceDropsOnlyTheRaceReport(t *testing.T) {
+	const source = "/repo/scripts/lib/harness-reap.sh"
+	const published = "published run=[] watchdog=[] window=[]\n"
+	const launched = "launched\n"
+	for _, tc := range []struct {
+		name    string
+		line    string
+		dropped bool
+	}{
+		{name: "race report", line: source + ": child setpgid (37140 to 37140): Operation not permitted\n", dropped: true},
+		{name: "another file", line: "/repo/scripts/test-go-test-shard: child setpgid (37140 to 37140): Operation not permitted\n"},
+		{name: "another group", line: source + ": child setpgid (37141 to 37140): Operation not permitted\n"},
+		{name: "another error", line: source + ": child setpgid (37140 to 37140): No such process\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := published + tc.line + launched
+			want := out
+			if tc.dropped {
+				want = published + launched
+			}
+			if got := withoutChildSetpgidRace(out, source); got != want {
+				t.Errorf("withoutChildSetpgidRace(%q) = %q, want %q", out, got, want)
+			}
+		})
 	}
 }

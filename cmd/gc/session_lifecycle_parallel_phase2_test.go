@@ -521,8 +521,8 @@ func TestCallerWakeReadsAssignedWorkLiveAtTheStart(t *testing.T) {
 // session provider is built: GC_SESSION over city.toml's [session] provider,
 // with the claude profile's tmux override reading as that runtime. On a runtime
 // that passes no file to the agent's CLI, a fresh start puts the prompt in its
-// first turn, a wake replays it, and both clear the session's record. tmux and
-// herdr pass the file whichever of the two chose them.
+// first turn, a wake replays it, and both clear the session's record. tmux
+// passes the file whichever of the two chose it.
 func TestReconcilerSystemPromptFollowsTheSessionRuntime(t *testing.T) {
 	prevProbe := staleResumeKeyProbe
 	staleResumeKeyProbe = func([]string, string, string, string) (present, probeable bool) { return true, true }
@@ -541,7 +541,6 @@ func TestReconcilerSystemPromptFollowsTheSessionRuntime(t *testing.T) {
 		{name: "wake on a runtime city.toml names", city: "k8s", wake: true},
 		{name: "fresh start on tmux GC_SESSION names over city.toml's runtime", city: "k8s", gcSession: "tmux", wantFile: true},
 		{name: "wake on tmux GC_SESSION names over city.toml's runtime", city: "k8s", gcSession: "tmux", wake: true, wantFile: true},
-		{name: "fresh start on herdr GC_SESSION names over city.toml's runtime", city: "subprocess", gcSession: "herdr", wantFile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("GC_SESSION", tc.gcSession)

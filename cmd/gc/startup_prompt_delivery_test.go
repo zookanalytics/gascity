@@ -254,13 +254,6 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			wantMarked: true,
 		},
 		{
-			name:       "fresh on herdr",
-			src:        src(func(s *startupPromptSource) { s.RuntimeName = "herdr" }),
-			wantSuffix: shellquote.Quote(defaultOpener),
-			wantSystem: role,
-			wantMarked: true,
-		},
-		{
 			name:       "fresh none mode types the opener",
 			src:        src(func(s *startupPromptSource) { s.ResolvedProvider = claudeNone; s.HintNudge = claim }),
 			wantNudge:  opener(claim),

@@ -3521,13 +3521,13 @@ func TestRecoverManagedDoltProcessReturnsWhenConcurrentStarterBecomesReady(t *te
 	if err != nil {
 		t.Fatalf("openManagedDoltLifecycleLock: %v", err)
 	}
-	locked, err := tryManagedDoltLifecycleLock(probeLock)
+	held, err := tryManagedDoltLifecycleLock(probeLock)
 	if err != nil {
 		_ = probeLock.Close()
 		t.Fatalf("tryManagedDoltLifecycleLock: %v", err)
 	}
-	if locked {
-		releaseManagedDoltLifecycleLock(probeLock)
+	if held != nil {
+		releaseManagedDoltLifecycleLock(held)
 		t.Fatal("recoverManagedDoltProcess() returned after concurrent starter released the lifecycle lock, want success while the concurrent starter still owns it")
 	}
 	_ = probeLock.Close()

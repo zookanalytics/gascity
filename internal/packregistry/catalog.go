@@ -318,7 +318,6 @@ func WithCatalogCacheLock(home, registryName string, fn func() error) error {
 	if err != nil {
 		return fmt.Errorf("opening registry cache lock: %w", err)
 	}
-	defer lockFile.Close() //nolint:errcheck
 	return withExclusiveFileLock(lockFile, "registry cache lock", fn)
 }
 

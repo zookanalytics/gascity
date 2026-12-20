@@ -2,9 +2,12 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 const repoCacheLockName = ".packman-cache.lock"
@@ -16,15 +19,52 @@ var ErrRepoCacheBusy = errors.New("repo cache is busy")
 // repoCacheLockOptions selects which repo-cache lock an acquisition takes and
 // how it behaves under contention.
 type repoCacheLockOptions struct {
-	mode        int
+	mode        filelock.Mode
 	createRoot  bool
 	nonBlocking bool
+}
+
+// withRepoCacheLock runs fn while holding the repo-cache lock opts selects on
+// root's lock file. A root that does not exist runs fn unlocked, unless
+// opts.createRoot creates it first.
+func withRepoCacheLock(root string, opts repoCacheLockOptions, fn func() error) error {
+	if opts.createRoot {
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			return fmt.Errorf("creating repo cache root: %w", err)
+		}
+	} else if _, err := os.Stat(root); err != nil {
+		if os.IsNotExist(err) {
+			return fn()
+		}
+		return fmt.Errorf("checking repo cache root: %w", err)
+	}
+	lockPath := filepath.Join(root, repoCacheLockName)
+	lockFile, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return fmt.Errorf("opening repo cache lock file: %w", err)
+	}
+	held, err := filelock.AcquireFile(lockFile, filelock.Options{
+		Mode:        opts.mode,
+		NonBlocking: opts.nonBlocking,
+		Label:       lockPath,
+	})
+	if err != nil {
+		_ = lockFile.Close()
+		// Contention on a nonblocking acquire is a busy cache. Everything
+		// else is a real failure and must not be mistaken for one.
+		if errors.Is(err, filelock.ErrBusy) {
+			return ErrRepoCacheBusy
+		}
+		return fmt.Errorf("locking repo cache: %w", err)
+	}
+	defer held.Close() //nolint:errcheck
+	return fn()
 }
 
 // WithRepoCacheReadLock runs fn while holding the shared repo-cache lock if
 // the cache root exists. It does not create cache files or directories.
 func WithRepoCacheReadLock(root string, fn func() error) error {
-	return withRepoCacheLock(root, repoCacheLockOptions{mode: repoCacheLockShared}, fn)
+	return withRepoCacheLock(root, repoCacheLockOptions{mode: filelock.Shared}, fn)
 }
 
 // TryWithRepoCacheReadLock runs fn while holding the shared repo-cache lock,
@@ -38,7 +78,7 @@ func WithRepoCacheReadLock(root string, fn func() error) error {
 // correct — installers, prune, bootstrap, skills materialization — keep using
 // WithRepoCacheReadLock and wait.
 func TryWithRepoCacheReadLock(root string, fn func() error) error {
-	return withRepoCacheLock(root, repoCacheLockOptions{mode: repoCacheLockShared, nonBlocking: true}, fn)
+	return withRepoCacheLock(root, repoCacheLockOptions{mode: filelock.Shared, nonBlocking: true}, fn)
 }
 
 // WithRepoCacheWriteLock runs fn while holding the exclusive repo-cache lock,
@@ -56,7 +96,7 @@ func WithRepoCacheWriteLock(root string, fn func() (string, error)) (string, err
 func withRepoCacheWriteLock(root string, nonBlocking bool, fn func() (string, error)) (string, error) {
 	var result string
 	err := withRepoCacheLock(root, repoCacheLockOptions{
-		mode:        repoCacheLockExclusive,
+		mode:        filelock.Exclusive,
 		createRoot:  true,
 		nonBlocking: nonBlocking,
 	}, func() error {

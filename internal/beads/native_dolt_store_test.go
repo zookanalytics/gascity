@@ -326,11 +326,9 @@ func TestNativeDoltStoreListStatusOpenMatchesOpenNormalizedUpstreamStatuses(t *t
 		t.Fatalf("List: %v", err)
 	}
 
-	// gc-review holds a custom status, which the pushed status set does not
-	// name (nativeListOpenStatuses), so the listing does not return it.
 	wantIDs := map[string]bool{
 		"gc-open": true, "gc-blocked": true, "gc-deferred": true,
-		"gc-pinned": true, "gc-hooked": true,
+		"gc-pinned": true, "gc-hooked": true, "gc-review": true,
 	}
 	if len(got) != len(wantIDs) {
 		t.Fatalf("List(Status: open) len = %d, want %d; got %+v", len(got), len(wantIDs), got)
@@ -854,11 +852,10 @@ func TestNativeDoltStorePreservesNonStringMetadataAsJSONText(t *testing.T) {
 // A default listing converts the upstream row and returns no closed bead.
 //
 // The closed exclusion used to be asserted on the backing FILTER, and after the
-// read re-point there is no filter here to assert on: issueops.ListRequest has
-// no ExcludeStatus member and the request deliberately drops every status
-// exclusion (nativeListReadRequest), so gc's own three-value status projection
-// is the whole of it. The protection is therefore re-pinned where it is now
-// decided — on the ANSWER, with a closed row in the backing's reply.
+// read re-point the request carries the exclusion only as a narrowing
+// (ExcludeStatus, nativeListExcludedStatuses); gc's own three-value status
+// projection still decides the answer. The protection is therefore pinned
+// where it is decided — on the ANSWER, with a closed row in the backing's reply.
 func TestNativeDoltStoreListDelegatesAndConvertsIssues(t *testing.T) {
 	createdAt := time.Date(2026, 5, 17, 11, 0, 0, 0, time.UTC)
 	storage := &nativeDoltStorageSpy{
@@ -3415,11 +3412,17 @@ func TestNativeOpenWindowsKeepTheSlotsOfKeysTheProcessHas(t *testing.T) {
 			ambient[key] = "ambient"
 		}
 	}
+	// bd's migrate-consent keys are the exception: a window removes them
+	// outright (unsetOpenEnv), so a process that sets one spends a slot per
+	// open. This process sets none.
+	for _, key := range BDMigrateConsentEnvKeys {
+		delete(ambient, key)
+		unsetForTest(t, key)
+	}
 	for key, value := range ambient {
 		t.Setenv(key, value)
 	}
 	direct := nativeOpenTestEndpoint()
-	direct[BDAllowRemoteMigrateEnvKey] = "1"
 	proxied := nativeOpenTestEndpoint()
 	proxied["GIT_AUTHOR_NAME"] = "gc"
 	proxied["GIT_AUTHOR_EMAIL"] = "gc@demo-city"
@@ -3510,16 +3513,21 @@ printf '%s|%s\n' "$BEADS_DOLT_SERVER_DATABASE" "$BEADS_DOLT_SERVER_TLS"
 // TestUnsetOpenEnvEmptiesOnlyTheBeadsAndBdNamespaces pins how a window clears
 // a key the process has. A BEADS_ or BD_ key keeps its slot and takes the
 // empty value, which configures nothing there. Any other key is removed,
-// because git refuses to commit under an empty GIT_AUTHOR_NAME. A key the
-// process lacks is left absent.
+// because git refuses to commit under an empty GIT_AUTHOR_NAME, and so are
+// bd's migrate-consent keys, which a direct open must not see present. A key
+// the process lacks is left absent.
 func TestUnsetOpenEnvEmptiesOnlyTheBeadsAndBdNamespaces(t *testing.T) {
 	t.Setenv("BEADS_DOLT_SERVER_HOST", "ambient.example")
 	t.Setenv("BD_ALLOW_REMOTE_MIGRATE", "1")
+	t.Setenv("BD_ALLOW_MIGRATE", "1")
+	t.Setenv("BD_EVENTS_JOURNAL", "1")
 	t.Setenv("GIT_AUTHOR_NAME", "op")
 	unsetForTest(t, "BEADS_DOLT_SERVER_SOCKET")
 	for key, wantPresent := range map[string]bool{
 		"BEADS_DOLT_SERVER_HOST":   true,
-		"BD_ALLOW_REMOTE_MIGRATE":  true,
+		"BD_EVENTS_JOURNAL":        true,
+		"BD_ALLOW_REMOTE_MIGRATE":  false,
+		"BD_ALLOW_MIGRATE":         false,
 		"GIT_AUTHOR_NAME":          false,
 		"BEADS_DOLT_SERVER_SOCKET": false,
 	} {

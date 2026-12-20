@@ -52,6 +52,23 @@ func currentSID(t *testing.T) string {
 	return sid
 }
 
+// ownerTrustee returns how a DACL read back as SDDL names sid: by its alias
+// when it has one, such as LA for the built-in Administrator, and by its
+// S-1-... form otherwise.
+func ownerTrustee(t *testing.T, sid string) string {
+	t.Helper()
+	dacl, err := ownerOnlyDACLString(sid, false)
+	if err != nil {
+		t.Fatalf("writing the owner-only DACL for %s as SDDL: %v", sid, err)
+	}
+	inner, prefixed := strings.CutPrefix(dacl, "D:P(A;;FA;;;")
+	trustee, closed := strings.CutSuffix(inner, ")")
+	if !prefixed || !closed || trustee == "" {
+		t.Fatalf("the owner-only DACL for %s is written %q, which does not end in a single entry for it", sid, dacl)
+	}
+	return trustee
+}
+
 // assertOwnerOnly holds a DACL to every part of the contract at once: it is
 // protected (so nothing is inherited from the parent), it carries exactly one
 // access-allowed ACE, that ACE grants full access to the owner and to nobody
@@ -67,12 +84,13 @@ func assertOwnerOnly(t *testing.T, label, dacl, sid string, directory bool) {
 	if strings.Contains(dacl, "(D;") {
 		t.Fatalf("%s DACL %q contains a deny ACE", label, dacl)
 	}
-	if !strings.Contains(dacl, sid) {
-		t.Fatalf("%s DACL %q does not name the owner SID %s", label, dacl, sid)
+	owner := ownerTrustee(t, sid)
+	if !strings.Contains(dacl, ";"+owner+")") {
+		t.Fatalf("%s DACL %q does not name the owner SID %s, which it writes as %s", label, dacl, sid, owner)
 	}
 	// Anything other than the owner's SID in an ACE is another trustee.
 	for _, wellKnown := range []string{"WD", "BA", "SY", "BU", "AU", "IU", "WR"} {
-		if strings.Contains(dacl, ";"+wellKnown+")") {
+		if wellKnown != owner && strings.Contains(dacl, ";"+wellKnown+")") {
 			t.Fatalf("%s DACL %q grants access to %s; private state must be owner-only", label, dacl, wellKnown)
 		}
 	}
@@ -118,11 +136,12 @@ func assertInheritedOwnerOnly(t *testing.T, label, dacl, sid string) {
 	if strings.Contains(dacl, "(D;") {
 		t.Fatalf("%s DACL %q contains a deny ACE", label, dacl)
 	}
-	if !strings.Contains(dacl, sid) {
-		t.Fatalf("%s DACL %q does not name the owner SID %s", label, dacl, sid)
+	owner := ownerTrustee(t, sid)
+	if !strings.Contains(dacl, ";"+owner+")") {
+		t.Fatalf("%s DACL %q does not name the owner SID %s, which it writes as %s", label, dacl, sid, owner)
 	}
 	for _, wellKnown := range []string{"WD", "BA", "SY", "BU", "AU", "IU", "WR"} {
-		if strings.Contains(dacl, ";"+wellKnown+")") {
+		if wellKnown != owner && strings.Contains(dacl, ";"+wellKnown+")") {
 			t.Fatalf("%s DACL %q grants access to %s; a child of a private directory must be owner-only too", label, dacl, wellKnown)
 		}
 	}
@@ -198,6 +217,48 @@ func TestEnsurePrivateDirTightensAPreExistingWideDirectory(t *testing.T) {
 		t.Fatalf("EnsurePrivateDir on an existing wide dir must tighten, not fail: %v", err)
 	}
 	assertOwnerOnly(t, "tightened directory", dirDACL(t, dir), sid, true)
+}
+
+// TestEnsurePrivateDirLeavesAnOwnerOnlyDirectoryAlone covers the repeat call.
+// Setting a DACL on a directory makes Windows re-propagate inheritance to the
+// entries beneath it, which on a root holding thousands of session directories
+// took a large fraction of a second per call. A directory already owner-only
+// must be confirmed without being rewritten; a widened one must still be
+// narrowed.
+func TestEnsurePrivateDirLeavesAnOwnerOnlyDirectoryAlone(t *testing.T) {
+	sid := currentSID(t)
+	root := filepath.Join(t.TempDir(), "root")
+	var applied []string
+	testHookPrivateDirDACLApplied = func(path string) { applied = append(applied, path) }
+	t.Cleanup(func() { testHookPrivateDirDACLApplied = nil })
+
+	if err := EnsurePrivateDir(root); err != nil {
+		t.Fatalf("EnsurePrivateDir: %v", err)
+	}
+	if len(applied) != 1 || applied[0] != root {
+		t.Fatalf("DACL applied to %v on creation, want exactly the new %q", applied, root)
+	}
+	if err := EnsurePrivateDir(filepath.Join(root, "session")); err != nil {
+		t.Fatalf("EnsurePrivateDir(child): %v", err)
+	}
+	applied = nil
+
+	if err := EnsurePrivateDir(root); err != nil {
+		t.Fatalf("EnsurePrivateDir on an owner-only directory: %v", err)
+	}
+	if len(applied) != 0 {
+		t.Fatalf("EnsurePrivateDir rewrote the DACL of %v, which was already owner-only", applied)
+	}
+	assertOwnerOnly(t, "unchanged directory", dirDACL(t, root), sid, true)
+
+	grantEveryone(t, root, "(OI)(CI)F")
+	if err := EnsurePrivateDir(root); err != nil {
+		t.Fatalf("EnsurePrivateDir on a widened directory: %v", err)
+	}
+	if len(applied) != 1 || applied[0] != root {
+		t.Fatalf("DACL applied to %v, want exactly the widened %q", applied, root)
+	}
+	assertOwnerOnly(t, "re-tightened directory", dirDACL(t, root), sid, true)
 }
 
 // TestEnsurePrivateDirNeverReportsAWideDirectoryAtThePathSecured is the leaf
@@ -739,6 +800,59 @@ func TestOwnerOnlySDDLShapes(t *testing.T) {
 	}
 	if got, want := ownerOnlySDDL(sid, true), "O:"+sid+"D:P(A;OICI;FA;;;"+sid+")"; got != want {
 		t.Fatalf("directory SDDL = %q, want %q", got, want)
+	}
+}
+
+// TestOwnerOnlyDACLChecksAcceptAnOwnerWrittenByAlias holds the DACL checks to
+// a user whose SID has an SDDL alias. Windows writes such a SID as its alias
+// when it turns a descriptor into text, the built-in Administrator (RID 500) as
+// LA and LocalSystem as SY. Every private directory and file goes through
+// these checks, so a check that looks for the S-1-... form refuses all of them
+// for that user. The checks take the SID they hold a DACL to, and LocalSystem
+// has an alias on every machine, so it stands in for that user whatever
+// account runs the test.
+func TestOwnerOnlyDACLChecksAcceptAnOwnerWrittenByAlias(t *testing.T) {
+	const localSystem = "S-1-5-18"
+	sid := currentSID(t)
+	for _, tc := range []struct {
+		name      string
+		directory bool
+	}{{"directory", true}, {"file", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "private")
+			if tc.directory {
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatalf("Mkdir: %v", err)
+				}
+			} else if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			handle, err := openPrivatePath(path, tc.directory, readControl|writeDAC|fileReadAttributes)
+			if err != nil {
+				t.Fatalf("opening %q: %v", path, err)
+			}
+			// The handle keeps the access it was opened with once the DACL
+			// grants this user nothing, so it reads the DACL below and gives
+			// this user its access back before the temp directory is removed.
+			t.Cleanup(func() {
+				if err := applyOwnerOnlyDACL(handle, sid, tc.directory); err != nil {
+					t.Errorf("giving this user access to %q again: %v", path, err)
+				}
+				_ = syscall.CloseHandle(handle)
+			})
+			if err := applyOwnerOnlyDACL(handle, localSystem, tc.directory); err != nil {
+				t.Fatalf("applying the owner-only DACL for LocalSystem: %v", err)
+			}
+			if got, err := handleDACLString(handle); err != nil || !strings.HasSuffix(got, ";SY)") {
+				t.Fatalf("precondition: the DACL reads back as %q (%v), want LocalSystem written as its alias SY", got, err)
+			}
+			if err := verifyHandleDACL(handle, localSystem, tc.directory); err != nil {
+				t.Fatalf("verifyHandleDACL refused the owner-only DACL applied for LocalSystem: %v", err)
+			}
+			if tc.directory && !hasAppliedOwnerOnlyDACL(handle, localSystem) {
+				t.Fatal("hasAppliedOwnerOnlyDACL did not recognize the owner-only DACL applied for LocalSystem, so EnsurePrivateDir would rewrite it on every call")
+			}
+		})
 	}
 }
 

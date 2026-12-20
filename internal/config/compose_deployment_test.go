@@ -240,6 +240,11 @@ func TestLoadDeploymentChecksWhatTheFullLoadChecks(t *testing.T) {
 			wantErr: "storage.classes.graph references undefined binding \"infra\"",
 		},
 		{
+			name:    "session secret taking a controller variable",
+			files:   map[string]string{"city.toml": "[session.k8s]\nsecret_env = [{ name = \"GC_CITY\", secret = \"s\", key = \"k\" }]\n"},
+			wantErr: "secret_env[0].name \"GC_CITY\" is reserved",
+		},
+		{
 			name:    "negative dolt limit",
 			files:   map[string]string{"city.toml": "[dolt]\nmax_connections = -1\n"},
 			wantErr: "max_connections must not be negative",

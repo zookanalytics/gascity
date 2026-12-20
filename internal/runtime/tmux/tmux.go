@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/processenv"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
@@ -232,6 +233,13 @@ type Config struct {
 	// work starts and returns the call that ends it, so an exiting process
 	// can wait for the comparisons still being judged.
 	ComparisonWork func() (done func())
+	// FinishStaging, when set, runs once a start has staged its overlays and
+	// copy files into cfg.WorkDir, before pre_start runs and before the
+	// session is created. It completes a staged file whose final form only
+	// the caller knows, such as a managed hook document bound to its city,
+	// without this package importing the code that knows that form. An error
+	// it returns goes to the start's warnings and does not fail the start.
+	FinishStaging func(cfg runtime.Config) error
 }
 
 // DefaultConfig returns a Config with the original hardcoded values.
@@ -346,6 +354,17 @@ var (
 	// wraps ErrNudgeSubmitUnconfirmed, so callers that retry an unconfirmed
 	// submit retry this one too, and none reports it delivered.
 	ErrNudgeSubmitLost = fmt.Errorf("%w: the provider ended the turn before it recorded the message", ErrNudgeSubmitUnconfirmed)
+	// ErrNudgeSubmitAuthFailed indicates the submit reached the pane, but the
+	// pane shows a provider auth banner. Unlike ErrNudgeSubmitUnconfirmed this
+	// is NOT retryable -- every resend dies on the same banner, and requeueing
+	// burns bounded attempts against an account that cannot recover
+	// in-process. It deliberately wraps neither ErrNudgeSubmitUnconfirmed nor
+	// a runtime delivery sentinel, so no startup retry ladder picks it up and
+	// the startup nudge fails the start instead of warning. The queued-nudge
+	// drain in cmd/gc is not a startup ladder: it requeues this error like any
+	// other failed delivery, charging one bounded attempt each time. The
+	// session needs re-auth and a restart.
+	ErrNudgeSubmitAuthFailed = errors.New("nudge: submit Enter delivered to tmux but pane shows a provider auth failure")
 	// ErrServerDegraded indicates the tmux server bound to SocketName is
 	// reachable on the filesystem but unresponsive. Creating a new session
 	// in this state would let tmux's own (very short) liveness probe time
@@ -462,9 +481,14 @@ type realExecutor struct{}
 const tmuxWaitDelay = 2 * time.Second
 
 // newTmuxCommand builds a tmux subprocess capturing stdout and stderr, with
-// tmuxWaitDelay set.
+// tmuxWaitDelay set. Its environment comes from execenv.Environ, so it never
+// carries the projection of a native beads store open in flight. A tmux server
+// keeps the environment of the command that started it as its global
+// environment, and a session on the server inherits each key of that
+// environment its own environment does not set.
 func newTmuxCommand(ctx context.Context, args []string, stdout, stderr *bytes.Buffer) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "tmux", args...)
+	cmd.Env = execenv.Environ()
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = tmuxWaitDelay
@@ -981,18 +1005,22 @@ func (t *Tmux) markSessionEnvRemoved(session string, keys []string) error {
 // private file instead — see [Tmux.runNewSession]. The session environment tmux
 // ends up holding is identical either way.
 func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env map[string]string) error {
-	return t.newSessionWithCommandAndEnv(name, workDir, command, env, runtime.ProgramStatusArm{})
+	return t.newSessionWithCommandAndEnv(name, workDir, command, env, runtime.ProgramStatusArm{}, false)
 }
 
 // newSessionWithCommandAndEnv is NewSessionWithCommandAndEnv arming the
-// session's program-status capture as arm declares (see program_capture.go).
-// The zero arm, and an arm the capability gate refuses, create exactly as
-// NewSessionWithCommandAndEnv always has. An armed create runs one command
-// list: new-session, then the pane's nonce and tap. When a later command of
-// that list fails the session still exists (its pane id was printed): it is
-// marked, fenced and has its credentials withheld as any other, the arm
-// failure is logged, and create succeeds; heal re-arms the pane.
-func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env map[string]string, arm runtime.ProgramStatusArm) error {
+// session's program-status capture as arm declares (see program_capture.go),
+// and keeping the session's pane after its command exits when remainOnExit is
+// set. With remainOnExit unset, the zero arm and an arm the capability gate
+// refuses create exactly as NewSessionWithCommandAndEnv always has.
+// Otherwise create runs one command list: new-session, then remain-on-exit,
+// then the pane's nonce and tap. tmux handles the pane's exit only once the
+// list has run, so a command that exits at once still leaves its pane, dead
+// and holding its exit status. When a later command of that list fails the
+// session still exists (its pane id was printed): it is marked, fenced and has
+// its credentials withheld as any other, the failure is logged, and create
+// succeeds; heal re-arms the capture.
+func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env map[string]string, arm runtime.ProgramStatusArm, remainOnExit bool) error {
 	if err := validateSessionName(name); err != nil {
 		return err
 	}
@@ -1035,6 +1063,9 @@ func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env ma
 	// Add the command as the last argument
 	args = append(args, t.wrapPaneCommand(command))
 	cmds := [][]string{args}
+	if remainOnExit {
+		cmds = append(cmds, []string{"set-option", "-t", paneTarget(name), "remain-on-exit", "on"})
+	}
 	if plan != nil {
 		cmds = append(cmds, plan.armCommands(paneTarget(name), false)...)
 	}
@@ -1042,10 +1073,10 @@ func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env ma
 	t.programArms.noteArmed(plan)
 	if err != nil {
 		created := firstLine(outputBeforeError(err))
-		if plan == nil || !wellFormedTmuxID(created, '%') {
+		if len(cmds) == 1 || !wellFormedTmuxID(created, '%') {
 			return err
 		}
-		_, _ = fmt.Fprintf(captureWarningOut, "warning: session %q: arming program-status capture: %v\n", name, err)
+		_, _ = fmt.Fprintf(captureWarningOut, "warning: session %q: configuring the new pane: %v\n", name, err)
 		pane = created
 	}
 	t.markAgentPane(name, pane)
@@ -3875,6 +3906,20 @@ func (t *Tmux) nudgeSession(
 		}
 		delivered = true
 		if !confirmed {
+			// An auth-dead pane never goes busy and answers every prompt with
+			// a banner in 0s, so it drains its composer and would read as
+			// delivered-but-unobserved below, or as a lost submit that a
+			// resend might fix. Neither is true: no retry clears it. Look for
+			// the banner first, on this already-failed path only, so the
+			// confirmed hot path pays nothing. Only the reply region of this
+			// submit is searched (authBannerRegion): an older banner, the
+			// composer, and the nudge's own echoed text are not evidence.
+			// Known limit of the no-echo fallback: with no echo visible, a
+			// banner from an earlier turn within authBannerTailLines rows of
+			// the composer still counts, even when the draft is staged.
+			if lines, capErr := t.CapturePaneLines(target, promptObservationLines); capErr == nil && paneContainsAuthFailure(authBannerRegion(lines, message)) {
+				return fmt.Errorf("%w: session %q", ErrNudgeSubmitAuthFailed, session)
+			}
 			// The window may have expired inside a large paste's ingest with
 			// every submit swallowed, leaving the draft staged in the
 			// composer. Where the family's staged-draft marker is known,
@@ -6046,10 +6091,12 @@ func (t *Tmux) WaitForInterruptBoundary(ctx context.Context, session string, sin
 // waitForInterruptBoundary is WaitForInterruptBoundary's rollout wait.
 func (t *Tmux) waitForInterruptBoundary(ctx context.Context, session string, since time.Time, timeout time.Duration) error {
 	provider, _ := t.GetEnvironment(session, "GC_PROVIDER")
-	switch strings.TrimSpace(provider) {
+	switch sessionlog.ProviderFamily(strings.TrimSpace(provider)) {
 	case "", "codex":
-		// Continue below. Empty provider env can happen in tests or with
-		// older sessions; fall back to process-tree detection.
+		// Continue below. GC_PROVIDER carries the configured provider name,
+		// so a wrapped Codex seat (for example "codex-strip") belongs to the
+		// codex family. Empty provider env can happen in tests or with older
+		// sessions; fall back to process-tree detection.
 	default:
 		return runtime.ErrInteractionUnsupported
 	}
@@ -6249,6 +6296,107 @@ func paneContainsBusyIndicator(lines []string) bool {
 		}
 	}
 	return false
+}
+
+// paneContainsAuthFailure reports whether the pane shows a provider
+// authentication banner that no retry can clear.
+func paneContainsAuthFailure(lines []string) bool {
+	for _, line := range lines {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "login expired") ||
+			strings.Contains(lower, "please run /login") ||
+			strings.Contains(lower, "oauth token has expired") ||
+			strings.Contains(lower, "authentication_error") {
+			return true
+		}
+	}
+	return false
+}
+
+// authBannerTailLines bounds authBannerRegion when no echo of the sent message
+// is visible above the composer.
+const authBannerTailLines = 15
+
+// authBannerRegion returns the captured lines that can only hold the
+// provider's reply to message: the transcript between the last echo of
+// message and the live composer. The composer box (located as
+// paneShowsDrainedComposer locates it) is dropped, so a staged draft is never
+// read as a banner, and so are the echo and its wrapped rows, so a nudge that
+// quotes a banner does not match itself. Without a visible echo, only the
+// authBannerTailLines rows above the composer are kept, so a banner from an
+// earlier turn far up the scrollback does not count.
+func authBannerRegion(lines []string, message string) []string {
+	cut := len(lines)
+	live := -1
+	for i, line := range lines {
+		for _, marker := range stagedDraftMarkers {
+			if matchesPromptPrefix(line, marker.promptPrefix) {
+				live = i
+			}
+		}
+	}
+	if live >= 0 {
+		cut = live
+		frameStart := live
+		for frameStart > 0 && !isDialogRule(lines[frameStart-1]) {
+			frameStart--
+		}
+		if frameStart > 0 {
+			if _, ok := readClaudeInput(lines[frameStart-1:]); ok {
+				cut = frameStart - 1
+			}
+		}
+	}
+	above := lines[:cut]
+
+	sent := strings.Join(strings.Fields(message), " ")
+	echo := -1
+	consumed := ""
+	if sent != "" {
+	search:
+		for i := len(above) - 1; i >= 0; i-- {
+			for _, marker := range stagedDraftMarkers {
+				rest, ok := promptLineRest(above[i], marker.promptPrefix)
+				if !ok {
+					continue
+				}
+				rest = strings.Join(strings.Fields(rest), " ")
+				if rest != "" && strings.HasPrefix(sent, rest) {
+					echo = i
+					consumed = rest
+					break search
+				}
+			}
+		}
+	}
+	if echo < 0 {
+		if len(above) > authBannerTailLines {
+			return above[len(above)-authBannerTailLines:]
+		}
+		return above
+	}
+	// Skip the rest of the echo: its wrapped rows and, for a multi-paragraph
+	// message, the blank rows between paragraphs. Rows are consumed in order
+	// against the collapsed message, so the skip ends exactly where the echo
+	// does and blank rows after the full echo stay in the region.
+	start := echo + 1
+	for start < len(above) && consumed != sent {
+		row := strings.Join(strings.Fields(above[start]), " ")
+		if row == "" {
+			if len(consumed) >= len(sent) {
+				break
+			}
+			start++
+			continue
+		}
+		candidate := consumed + " " + row
+		if !strings.HasPrefix(sent, candidate) {
+			break
+		}
+		consumed = candidate
+		start++
+	}
+	return above[start:]
 }
 
 // paneShowsDrainedComposer reports whether the last visible composer is bare.

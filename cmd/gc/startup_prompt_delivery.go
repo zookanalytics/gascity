@@ -81,12 +81,12 @@ func startupOpener(beacon, nudge string) string {
 
 // runtimePassesSystemPromptFile reports whether a runtime writes
 // runtime.Config.SystemPrompt to a file and passes it to the agent's CLI: tmux
-// ("" is the default session provider, which constructs tmux) and herdr. Every
+// only ("" is the default session provider, which constructs tmux). Every
 // other runtime ignores the field, so its launches keep the prompt in their
 // first turn.
 func runtimePassesSystemPromptFile(runtimeName string) bool {
 	switch strings.TrimSpace(runtimeName) {
-	case "", "tmux", "herdr":
+	case "", "tmux":
 		return true
 	}
 	return false
