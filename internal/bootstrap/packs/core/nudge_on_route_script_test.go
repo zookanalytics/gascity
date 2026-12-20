@@ -27,7 +27,6 @@ var nudgeOnRouteEnvKeys = map[string]struct{}{
 	"GC_NUDGE_ON_ROUTE_WINDOW":        {},
 	"GC_NUDGE_ON_ROUTE_LOOKBACK":      {},
 	"GC_NUDGE_ON_ROUTE_MAX_LOOKBACK":  {},
-	"GC_NUDGE_ON_ROUTE_RETENTION":     {},
 	"GC_NUDGE_ON_ROUTE_MESSAGE":       {},
 	"FAKE_SESSION_LIST_FAILS":         {},
 	"FAKE_NUDGE_REQUIRES_QUEUE":       {},
@@ -288,7 +287,6 @@ type nudgeOnRouteState struct {
 	Beads map[string]struct {
 		Assignee string `json:"assignee"`
 		RoutedTo string `json:"routed_to"`
-		Seen     string `json:"seen"`
 	} `json:"beads"`
 	Pending []struct {
 		Bead   string `json:"bead"`
@@ -750,28 +748,29 @@ func TestNudgeOnRouteCatchesUpPastTheFastWindow(t *testing.T) {
 	})
 }
 
-// TestNudgeOnRouteForgetsSilentBeadsPastRetention pins the state's bound: a
-// bead the state holds with no event for longer than
-// GC_NUDGE_ON_ROUTE_RETENTION is dropped, and one seen within it is kept.
-func TestNudgeOnRouteForgetsSilentBeadsPastRetention(t *testing.T) {
-	r := newNudgeOnRouteRig(t, routeEvent(1, "bead.updated", "human", "ga-new", "open", "mayor", ""))
+// TestNudgeOnRouteKeepsAHandedOverBeadUntilItCloses pins that the state
+// keeps a handed-over bead for as long as it stays open and handed over,
+// however many runs pass it by: a later change to it, after any silence, is
+// no hand-off.
+func TestNudgeOnRouteKeepsAHandedOverBeadUntilItCloses(t *testing.T) {
+	r := newNudgeOnRouteRig(t, routeEvent(6, "bead.updated", "human", "ga-other", "open", "", ""))
 	if err := os.MkdirAll(r.stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
-	old := `{"beads":{"ga-old":{"assignee":"mayor","routed_to":"","seen":"2000-01-01T00:00:00Z"},` +
-		`"ga-kept":{"assignee":"mayor","routed_to":"","seen":"2999-01-01T00:00:00Z"}},"pending":[]}`
-	if err := os.WriteFile(filepath.Join(r.stateDir, "nudge-on-route-state.json"), []byte(old), 0o644); err != nil {
-		t.Fatalf("seed state: %v", err)
+	for name, body := range map[string]string{
+		"nudge-on-route-state.json": `{"beads":{"ga-1":{"assignee":"","routed_to":"mayor"}},"pending":[]}`,
+		"nudge-on-route-seq":        "5",
+	} {
+		if err := os.WriteFile(filepath.Join(r.stateDir, name), []byte(body+"\n"), 0o644); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
 	}
 	r.run()
-	beads := r.state().Beads
-	if _, ok := beads["ga-old"]; ok {
-		t.Fatalf("state keeps ga-old past retention: %+v", beads)
-	}
-	for _, id := range []string{"ga-kept", "ga-new"} {
-		if _, ok := beads[id]; !ok {
-			t.Fatalf("state lost %s: %+v", id, beads)
-		}
+	r.setEvents(routeEvent(7, "bead.updated", "cache-reconcile", "ga-1", "open", "", "mayor"))
+	r.run()
+	r.wantNudges("a later change to a bead that runs over other beads passed by")
+	if _, ok := r.state().Beads["ga-1"]; !ok {
+		t.Fatalf("state lost ga-1 while it is still handed over: %+v", r.state().Beads)
 	}
 }
 
@@ -814,13 +813,16 @@ func TestNudgeOnRouteReadsAnEarlierStateFileAsEmpty(t *testing.T) {
 
 // TestNudgeOnRouteSaysWhyAReduceFailed pins that a run whose reduce fails
 // exits non-zero with jq's own reason in its output and moves no mark. A
-// retention that is not a whole Ns, Nm or Nh duration fails every run that
-// way, and whoever reads the order's failure needs the reason.
+// state path the run cannot read as a file fails every run that way, and
+// whoever reads the order's failure needs the reason.
 func TestNudgeOnRouteSaysWhyAReduceFailed(t *testing.T) {
 	r := newNudgeOnRouteRig(t, routeEvent(1, "bead.updated", "human", "ga-1", "open", "mayor", ""))
-	out, err := r.tryRun("GC_NUDGE_ON_ROUTE_RETENTION=1d")
+	if err := os.MkdirAll(filepath.Join(r.stateDir, "nudge-on-route-state.json"), 0o755); err != nil {
+		t.Fatalf("make the state path a directory: %v", err)
+	}
+	out, err := r.tryRun()
 	if err == nil {
-		t.Fatalf("a run with retention 1d succeeded:\n%s", out)
+		t.Fatalf("a run whose state path is a directory succeeded:\n%s", out)
 	}
 	if !strings.Contains(out, "jq: ") || !strings.Contains(out, "the mark stays at 0") {
 		t.Fatalf("output does not give jq's reason and the mark it kept:\n%s", out)

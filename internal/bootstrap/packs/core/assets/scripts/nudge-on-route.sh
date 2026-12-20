@@ -56,44 +56,20 @@ LOOKBACK="${GC_NUDGE_ON_ROUTE_LOOKBACK:-2m}"
 # read. GC_NUDGE_ON_ROUTE_WINDOW is the earlier name of this setting and is
 # still honored.
 MAX_LOOKBACK="${GC_NUDGE_ON_ROUTE_MAX_LOOKBACK:-${GC_NUDGE_ON_ROUTE_WINDOW:-1h}}"
-# How long the state keeps a handed-over bead that shows no event at all. A
-# bead leaves the state when it closes, is deleted or holds no target, so
-# this only bounds the state against a close the order never read (one in a
-# span it skipped). A bead still handed over and silent for longer than this
-# draws one more nudge at its next change. Accepts a simple Ns / Nm / Nh
-# duration.
-RETENTION="${GC_NUDGE_ON_ROUTE_RETENTION:-720h}"
 # The nudge's instruction, after the list of beads handed over.
 NUDGE_MESSAGE="${GC_NUDGE_ON_ROUTE_MESSAGE:-check for assigned work}"
 
 PACK_STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY/.gc/runtime}/packs/core}"
 # "beads": the assignee and route each open handed-over bead last showed.
+# A bead stays there, however long it shows no event, until an event shows
+# it closed, deleted or holding no target. One whose close fell in a span a
+# run could not read, which that run records as partial, stays: it draws
+# no nudge and costs only its entry.
 # "pending": the hand-offs whose nudge has not been delivered yet.
 STATE_FILE="$PACK_STATE_DIR/nudge-on-route-state.json"
 # Highest event seq processed by the previous run (a bare integer).
 SEQ_FILE="$PACK_STATE_DIR/nudge-on-route-seq"
 mkdir -p "$PACK_STATE_DIR"
-
-# Convert a simple Go-style duration (Ns/Nm/Nh) to whole seconds.
-duration_to_seconds() {
-    case "$1" in
-        *h) echo $(( ${1%h} * 3600 )) ;;
-        *m) echo $(( ${1%m} * 60 )) ;;
-        *s) echo "${1%s}" ;;
-        *)  echo "$1" ;;
-    esac
-}
-
-RETENTION_S="$(duration_to_seconds "$RETENTION")"
-# A retention shorter than the catch-up window lets a catch-up read see a
-# bead the state has already forgotten, which costs a duplicate nudge, so
-# warn and run. The catch-up window itself only goes to `gc events --since`,
-# which takes any Go duration (1h30m, 1.5h), so the check is skipped, never
-# fatal, when it is not a single Ns / Nm / Nh term.
-if [[ "$MAX_LOOKBACK" =~ ^[0-9]+[smh]?$ ]] \
-    && [ "$RETENTION_S" -lt "$(duration_to_seconds "$MAX_LOOKBACK")" ]; then
-    echo "nudge-on-route: GC_NUDGE_ON_ROUTE_RETENTION ($RETENTION) is shorter than GC_NUDGE_ON_ROUTE_MAX_LOOKBACK ($MAX_LOOKBACK); a catch-up read can nudge a forgotten bead again" >&2
-fi
 
 # read_events reads `gc events --since <window>` into EVENTS and sets
 # LOW_SEQ/HEAD_SEQ to its lowest and highest parseable seq (empty when it
@@ -184,7 +160,6 @@ STATE_IN=/dev/null
 if [ -r "$STATE_FILE" ]; then
     STATE_IN="$STATE_FILE"
 fi
-NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # Reduce the events above the mark to the next state. Per bead, the last
 # event read is the bead as it stands: closed or deleted drops it; otherwise
@@ -194,13 +169,10 @@ NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # `gc events` local fallback emits the bead fields directly under .payload.
 # A hand-off carries the actors of the batch's events that showed its target
 # as the holder, for the self check below. Pending hand-offs whose bead no
-# longer holds their target are dropped, and so are beads the state kept
-# past RETENTION without an event.
+# longer holds their target are dropped.
 REDUCED="$(printf '%s\n' "$EVENTS" | jq -n -R -c \
     --argjson last "$LAST_SEQ" \
-    --rawfile st "$STATE_IN" \
-    --arg now "$NOW" \
-    --argjson keep "$RETENTION_S" '
+    --rawfile st "$STATE_IN" '
     def str: if type == "string" then . else "" end;
     ($st | try fromjson catch null) as $raw
     | (if ($raw | type) == "object" and ($raw.beads | type) == "object" then $raw.beads else {} end) as $beads0
@@ -228,7 +200,7 @@ REDUCED="$(printf '%s\n' "$EVENTS" | jq -n -R -c \
                else
                  {id: $fin.id,
                   entry: (if $fin.assignee == "" and $fin.routed_to == "" then null
-                          else {assignee: $fin.assignee, routed_to: $fin.routed_to, seen: $now} end),
+                          else {assignee: $fin.assignee, routed_to: $fin.routed_to} end),
                   handoffs: ([$fin.assignee, $fin.routed_to]
                              | map(select(. != "")) | unique
                              | map(. as $t
@@ -238,10 +210,7 @@ REDUCED="$(printf '%s\n' "$EVENTS" | jq -n -R -c \
                                                 | map(select(. != "")) | unique)}))}
                end)) as $reduced
     | ($reduced | map({key: .id, value: .entry}) | from_entries) as $touched
-    | (($beads0
-        | with_entries(.key as $k | select(($touched | has($k)) | not))
-        | with_entries(select(((.value.seen // "") | try fromdateiso8601 catch 0) as $t
-                              | (now - $t) <= $keep)))
+    | (($beads0 | with_entries(.key as $k | select(($touched | has($k)) | not)))
        + ($touched | with_entries(select(.value != null)))) as $beads1
     | ([$pending0[], ($reduced[] | .handoffs[])]
        | map(select(type == "object" and (.bead | type) == "string" and (.target | type) == "string"))
