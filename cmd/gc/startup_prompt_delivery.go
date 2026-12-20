@@ -54,7 +54,8 @@ type startupPromptSource struct {
 	// CallerWake reports that a resume continues the conversation for a
 	// caller's reasons alone (wakeRestsOnCaller), or is the session Manager's
 	// own start for a caller, with no reason of Gas City's own: no work waits
-	// for the session, and the launch heals nothing.
+	// for the session, and the launch heals nothing. Such a resume sends no
+	// opening text (resumeNudge).
 	CallerWake bool
 }
 
@@ -250,11 +251,13 @@ func (s startupPromptSource) systemPromptResumePlan(flag string) startupPromptPl
 	}
 }
 
-// resumeNudge is what a resume of s's conversation types. A conversation that
-// began with the prompt in its system prompt has it there already, so it is
-// typed the opener (startupOpener), or nothing for a resume that rests on a
-// caller alone (CallerWake). Any other conversation's recorded system prompt
-// lacks the prompt, so its resume replays it (replayNudge).
+// resumeNudge is what a resume of s's conversation types, by one rule: the
+// opening text goes after the static text unless the resume rests on a
+// caller alone (CallerWake). A conversation that began with the prompt in its
+// system prompt has its static text there already, so it is typed the opener
+// (startupOpener), or nothing for a caller. Any other conversation's recorded
+// system prompt lacks the prompt, so its resume replays the prompt as the
+// static text (replayNudge).
 func (s startupPromptSource) resumeNudge() string {
 	if !s.ConversationHasSystemPrompt {
 		return s.replayNudge()
@@ -266,9 +269,15 @@ func (s startupPromptSource) resumeNudge() string {
 }
 
 // replayNudge is what a resume that replays s's prompt types: the prompt,
-// then the agent's nudge.
+// then the agent's nudge, its opening text there, unless the resume rests on a
+// caller alone (CallerWake). The prompt's own first line is the beacon where
+// it carries one.
 func (s startupPromptSource) replayNudge() string {
-	return restartPromptNudge(s.Prompt, s.HintNudge)
+	nudge := s.HintNudge
+	if s.CallerWake {
+		nudge = ""
+	}
+	return restartPromptNudge(s.Prompt, nudge)
 }
 
 // resumePlan is the plan for a launch that continues s's conversation,

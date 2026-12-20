@@ -14,7 +14,7 @@ Every agent session reads three things, each through its own channel:
 Keeping them apart pays twice. Instructions that are byte for byte the same for
 every session of a role are written to the provider's prompt cache once and
 read from it by every later session. A session you wake to look at, with
-nothing to say, costs no model turn.
+nothing to say and no work waiting for it, costs no model turn.
 
 This holds for Claude Code on the `tmux` runtime, where Gas City passes the
 rendered prompt as Claude's system prompt. On other providers and
@@ -76,22 +76,39 @@ Once a session has started, its input is what a caller sends it:
 |---|---|
 | Start a session with a first message | The API's session create takes a `message`. `gc session new` has no flag for one; follow it with `gc session submit`. |
 | Stop a session and keep its conversation | `gc session suspend <session>` |
-| Bring it back with nothing typed | `gc session wake <session>`, or `gc session attach <session>` |
+| Bring it back without a message | `gc session wake <session>`, or `gc session attach <session>` |
 | Read its conversation without waking it | `gc session logs <session>` |
 | Bring it back with your message as its next input | `gc session submit <session> "<message>"` |
 | Carry on at high context | `gc handoff`, or `gc session reset <session>` for a fresh conversation |
 
-A wake you ask for, an attach and a pin type nothing into a conversation whose
-instructions ride the system prompt: the provider shows the conversation and
-takes no turn until input arrives. A message you submit to a session that is
-not running becomes its next user input, with nothing typed ahead of it
-unless Gas City has a reason of its own to type the opener.
+## What a start sends, and in what order
 
-Gas City still types the opener, the header line and the nudge, when it has a
-reason of its own to bring the session back: work is assigned to it, it is a
-session Gas City keeps running, or the launch heals a crash. A script that
-assigns work to an agent and then wakes it gets the opener, so the agent takes
-the work.
+Every start of a session sends the same things in the same order, whatever
+starts it and whichever channel carries the role's instructions:
+
+1. The static text, the role's rendered prompt. It rides the system prompt
+   where the provider takes one. Otherwise it is the first message, and a
+   resume sends it again.
+2. The opening text, when the rule calls for it: the session's header line
+   and its nudge. Where the prompt is sent as a message, the header line
+   opens the prompt and the nudge follows it.
+3. Whatever the caller sent.
+
+The rule sends the opening text when the conversation is new, when work waits
+for the session, and when Gas City starts the session for a reason of its
+own, such as a session it keeps running or a crash it heals. A start for your
+reasons alone sends none. Besides the static text, a session you bring back
+receives:
+
+| You run | No work waits | Work waits |
+|---|---|---|
+| `gc session wake`, `gc session attach` | nothing | the opening text |
+| `gc session submit`, an API message | your message | the opening text, then your message |
+
+A session that receives nothing shows its conversation and takes no turn
+until input arrives. Whether work waits is read when the session starts, so
+a script that assigns work to an agent and then wakes it gets the opening
+text, and the agent takes the work.
 
 The instructions hold across all of this. Every launch, a resume included,
 passes them as the system prompt, so they hold after a compaction, after a

@@ -4029,10 +4029,8 @@ type Agent struct {
 	// declares — in pack.toml or in agents/<name>/agent.toml alike. Paths
 	// prefixed with "//" resolve against the city root.
 	PromptTemplate string `toml:"prompt_template,omitempty"`
-	// Nudge is the agent's opening text, which starts a session's first turn.
-	// When the agent's prompt rides its provider's system prompt, the first
-	// message is the session's header line, a blank line, then this text; on
-	// every other launch it is typed after startup. It is a template rendered
+	// Nudge is the agent's opening text. docs/guides/what-an-agent-reads.md
+	// says which starts send it and in what order. It is a template rendered
 	// for each session with session_setup's placeholders, so a session's own
 	// details belong here and not in prompt_template, whose text every session
 	// of the agent shares. Text with no template action is typed as written,

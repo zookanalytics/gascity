@@ -392,12 +392,12 @@ func TestReconcilerSystemPromptConversationRecordAndWakeOpener(t *testing.T) {
 		})
 	}
 
-	t.Run("a caller's wake of an older conversation still replays the prompt", func(t *testing.T) {
+	t.Run("a caller's wake of an older conversation replays the prompt alone", func(t *testing.T) {
 		prepared := prepareWith(t, "claude", map[string]string{
 			"started_config_hash": "already-started", "session_key": "k2", sessionpkg.SystemPromptSessionKeyMetadataKey: "k1",
 		}, nil, true, noWork)
-		if want := "Base worker prompt" + startupPromptNudgeSeparator + "nudge-claude"; prepared.cfg.Nudge != want {
-			t.Fatalf("caller's wake nudge = %q, want the replay %q", prepared.cfg.Nudge, want)
+		if want := "Base worker prompt"; prepared.cfg.Nudge != want {
+			t.Fatalf("caller's wake nudge = %q, want the replayed prompt alone %q", prepared.cfg.Nudge, want)
 		}
 	})
 

@@ -309,10 +309,10 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			wantMarked: true,
 		},
 		{
-			name:       "a caller's resume of a conversation that began without it still replays the prompt",
+			name:       "a caller's resume of a conversation that began without it replays the prompt alone",
 			src:        src(func(s *startupPromptSource) { s.CallerWake, s.HintNudge = true, claim }),
 			launch:     startupPromptResumeLaunch,
-			wantNudge:  prompt + startupPromptNudgeSeparator + claim,
+			wantNudge:  prompt,
 			wantSystem: role,
 			wantMarked: true,
 		},
@@ -348,6 +348,20 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 		{
 			name:       "a switched-off provider's resume keeps today's replay",
 			src:        src(func(s *startupPromptSource) { s.ResolvedProvider = switchedOff; s.ConversationHasSystemPrompt = true }),
+			launch:     startupPromptResumeLaunch,
+			wantNudge:  prompt,
+			wantMarked: true,
+		},
+		{
+			name:       "a normal-prompt resume Gas City has a reason for replays the prompt, then the nudge",
+			src:        src(func(s *startupPromptSource) { s.ResolvedProvider, s.HintNudge = switchedOff, claim }),
+			launch:     startupPromptResumeLaunch,
+			wantNudge:  prompt + startupPromptNudgeSeparator + claim,
+			wantMarked: true,
+		},
+		{
+			name:       "a caller's normal-prompt resume replays the prompt alone",
+			src:        src(func(s *startupPromptSource) { s.ResolvedProvider, s.CallerWake, s.HintNudge = switchedOff, true, claim }),
 			launch:     startupPromptResumeLaunch,
 			wantNudge:  prompt,
 			wantMarked: true,
