@@ -275,13 +275,17 @@ func TestBlacksmithRunsOnProblem(t *testing.T) {
 	}
 }
 
-// TestForkIntegrationLaneRunsOneTestAtATime pins how bazel.yml's lane job
-// runs the integration lane in mode local. Its bazel test step passes
-// --local_test_jobs=1 there and to no other lane or mode, and the job's
-// timeout-minutes is longer there than for the integration lane in any other
-// mode. The job's comments say why. The step runs with a stub bazel for each lane a dispatch
-// starts in each mode.
-func TestForkIntegrationLaneRunsOneTestAtATime(t *testing.T) {
+// oneTestAtATimeLanes are the lanes bazel.yml's lane job runs one test at a
+// time in mode local.
+var oneTestAtATimeLanes = []string{"acceptance", "integration"}
+
+// TestForkOneTestAtATimeLanes pins how bazel.yml's lane job runs
+// oneTestAtATimeLanes in mode local. Its bazel test step passes
+// --local_test_jobs=1 to them there and to no other lane or mode, and the
+// job's timeout-minutes is longer there than for the same lane in any other
+// mode. The job's comments say why. The step runs with a stub bazel for each
+// lane a dispatch starts in each mode.
+func TestForkOneTestAtATimeLanes(t *testing.T) {
 	wf := readMultiLaneWorkflow(t)
 	var step *multiLaneStep
 	for i, s := range wf.Jobs["lane"].Steps {
@@ -301,7 +305,7 @@ func TestForkIntegrationLaneRunsOneTestAtATime(t *testing.T) {
 		t.Fatal(err)
 	}
 	lanes := multiLaneRBEStep(t, wf, "lanes")
-	integrationLimit, elsewhereLimit := 0, 0
+	localLimit, elsewhereLimit := map[string]int{}, map[string]int{}
 	for _, mode := range multiLaneModes {
 		raw, _, out, err := multiLaneLanesFull(t, lanes.Run, "workflow_dispatch", mode, "false", "")
 		if err != nil {
@@ -311,11 +315,12 @@ func TestForkIntegrationLaneRunsOneTestAtATime(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &entries); err != nil {
 			t.Fatalf("mode %s: lanes %q: %v", mode, raw, err)
 		}
-		sawIntegration := false
+		started := map[string]bool{}
 		for _, entry := range entries {
 			lane, _ := entry["lane"].(string)
-			local := mode == "local" && lane == "integration"
-			sawIntegration = sawIntegration || lane == "integration"
+			oneAtATime := slices.Contains(oneTestAtATimeLanes, lane)
+			local := mode == "local" && oneAtATime
+			started[lane] = true
 			ctx := map[string]any{
 				"matrix.lane":            lane,
 				"matrix.cmd":             entry["cmd"],
@@ -327,9 +332,9 @@ func TestForkIntegrationLaneRunsOneTestAtATime(t *testing.T) {
 				t.Fatalf("mode %s, lane %s: lane job timeout-minutes %q: %v", mode, lane, limits.Jobs["lane"].TimeoutMinutes, err)
 			}
 			if local {
-				integrationLimit = minutes
-			} else if lane == "integration" {
-				elsewhereLimit = max(elsewhereLimit, minutes)
+				localLimit[lane] = minutes
+			} else if oneAtATime {
+				elsewhereLimit[lane] = max(elsewhereLimit[lane], minutes)
 			}
 
 			dir := t.TempDir()
@@ -372,14 +377,18 @@ func TestForkIntegrationLaneRunsOneTestAtATime(t *testing.T) {
 				t.Errorf("mode %s, lane %s: the test step passes %q to bazel, want %q", mode, lane, jobs, want)
 			}
 		}
-		if mode == "local" && !sawIntegration {
-			t.Errorf("mode local: a dispatch starts no integration lane (lanes %s), so this test checks nothing there", raw)
+		for _, lane := range oneTestAtATimeLanes {
+			if mode == "local" && !started[lane] {
+				t.Errorf("mode local: a dispatch starts no %s lane (lanes %s), so this test checks nothing there", lane, raw)
+			}
 		}
 	}
-	if elsewhereLimit == 0 {
-		t.Error("no mode but local starts the integration lane, so this test compares its limit with nothing")
-	} else if integrationLimit <= elsewhereLimit {
-		t.Errorf("lane job timeout-minutes: %d for the integration lane in mode local, up to %d for it in the other modes; one test at a time takes the lane longer, so mode local needs the longer limit", integrationLimit, elsewhereLimit)
+	for _, lane := range oneTestAtATimeLanes {
+		if elsewhereLimit[lane] == 0 {
+			t.Errorf("no mode but local starts the %s lane, so this test compares its limit with nothing", lane)
+		} else if localLimit[lane] <= elsewhereLimit[lane] {
+			t.Errorf("lane job timeout-minutes: %d for the %s lane in mode local, up to %d for it in the other modes; one test at a time takes the lane longer, so mode local needs the longer limit", localLimit[lane], lane, elsewhereLimit[lane])
+		}
 	}
 }
 
