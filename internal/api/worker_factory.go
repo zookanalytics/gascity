@@ -34,7 +34,18 @@ func (s *Server) workerFactory(store beads.SessionStore) (*worker.Factory, error
 		FormulaMemo:           s.formulaMemo,
 		RuntimeLeaseTTL:       session.RuntimeLeaseTTLFor(cfg),
 		DeferredSubmits:       s.state.NudgeQueue(),
+		LaunchHints:           s.launchHints(),
 	})
+}
+
+// launchHints is the launch hook of the session Manager starts the API makes:
+// the State's SessionLaunchPlanner, or nil, which launches with each handle's
+// hints as they are.
+func (s *Server) launchHints() session.LaunchHints {
+	if planner, ok := s.state.(SessionLaunchPlanner); ok {
+		return planner.PlanSessionLaunch
+	}
+	return nil
 }
 
 func (s *Server) workerSessionCatalog(store beads.SessionStore) (*worker.SessionCatalog, error) {

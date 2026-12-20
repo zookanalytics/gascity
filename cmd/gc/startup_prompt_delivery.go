@@ -189,7 +189,7 @@ func planStartupPrompt(src startupPromptSource, launch startupPromptLaunch) (sta
 			src, "nudge-fallback")
 	}
 	if launch == startupPromptResumeLaunch {
-		plan := resumeStartupPromptPlan(src.Prompt, src.HintNudge)
+		plan := src.replayPlan()
 		plan.Delivery = delivery
 		return plan, nil
 	}
@@ -236,20 +236,10 @@ func (s startupPromptSource) systemPromptFreshPlan(flag string) (startupPromptPl
 // the agent's system prompt through flag. The prompt is passed on every
 // launch, resumes included: the agent records a conversation's system prompt
 // at its first request and, once the conversation compacts, renders it again
-// from the flags of the launch that makes the next request. When the
-// conversation began with the prompt in its system prompt, a resume for a
-// caller (CallerWake) types nothing, so the agent takes no turn until input
-// arrives, and any other resume types the opener alone. Any other
-// conversation's recorded system prompt lacks the prompt, so its resume
-// replays it as resumeStartupPromptPlan does.
+// from the flags of the launch that makes the next request. What the resume
+// types is resumeNudge's.
 func (s startupPromptSource) systemPromptResumePlan(flag string) startupPromptPlan {
-	nudge := restartPromptNudge(s.Prompt, s.HintNudge)
-	switch {
-	case s.ConversationHasSystemPrompt && s.CallerWake:
-		nudge = ""
-	case s.ConversationHasSystemPrompt:
-		nudge = startupOpener(s.Beacon, s.HintNudge)
-	}
+	nudge := s.resumeNudge()
 	return startupPromptPlan{
 		Nudge:                nudge,
 		SystemPrompt:         s.roleText(),
@@ -260,6 +250,27 @@ func (s startupPromptSource) systemPromptResumePlan(flag string) startupPromptPl
 	}
 }
 
+// resumeNudge is what a resume of s's conversation types. A conversation that
+// began with the prompt in its system prompt has it there already, so it is
+// typed the opener (startupOpener), or nothing for a resume that rests on a
+// caller alone (CallerWake). Any other conversation's recorded system prompt
+// lacks the prompt, so its resume replays it (replayNudge).
+func (s startupPromptSource) resumeNudge() string {
+	if !s.ConversationHasSystemPrompt {
+		return s.replayNudge()
+	}
+	if s.CallerWake {
+		return ""
+	}
+	return startupOpener(s.Beacon, s.HintNudge)
+}
+
+// replayNudge is what a resume that replays s's prompt types: the prompt,
+// then the agent's nudge.
+func (s startupPromptSource) replayNudge() string {
+	return restartPromptNudge(s.Prompt, s.HintNudge)
+}
+
 // resumePlan is the plan for a launch that continues s's conversation,
 // without planStartupPrompt's oversized-prompt check, which a launch builder
 // has already run on its fresh plan.
@@ -267,15 +278,16 @@ func (s startupPromptSource) resumePlan() startupPromptPlan {
 	if flag := s.systemPromptFileFlag(); flag != "" {
 		return s.systemPromptResumePlan(flag)
 	}
-	return resumeStartupPromptPlan(s.Prompt, s.HintNudge)
+	return s.replayPlan()
 }
 
-// resumeStartupPromptPlan is the plan for a launch that continues a conversation:
-// the prompt rides the nudge and the marker is set whenever there is a prompt.
-func resumeStartupPromptPlan(prompt, hintNudge string) startupPromptPlan {
+// replayPlan is the plan for a launch that continues a conversation whose
+// prompt does not ride the system prompt: the prompt rides the nudge
+// (replayNudge) and the marker is set whenever there is a prompt.
+func (s startupPromptSource) replayPlan() startupPromptPlan {
 	return startupPromptPlan{
-		Nudge:         restartPromptNudge(prompt, hintNudge),
-		MarkDelivered: strings.TrimSpace(prompt) != "",
+		Nudge:         s.replayNudge(),
+		MarkDelivered: strings.TrimSpace(s.Prompt) != "",
 		launch:        startupPromptResumeLaunch,
 	}
 }

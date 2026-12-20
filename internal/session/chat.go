@@ -969,6 +969,12 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 		}
 	}()
 	if !converged {
+		if m.launchHints != nil {
+			if cfg, err = m.launchHints(ctx, infoFromPersistedBead(b), cfg); err != nil {
+				releaseRoute(unroute)
+				return fmt.Errorf("settling the launch of session %s: %w", id, err)
+			}
+		}
 		// Refuse to resume if a prior escaped process for this session could
 		// not be confirmed dead: a survivor would race this replacement for
 		// the same work bead (duplicate bd close). This is the

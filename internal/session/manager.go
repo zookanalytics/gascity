@@ -667,6 +667,7 @@ type Manager struct {
 	staleKeyDetectionWaiter StaleKeyDetectionWaiter
 	leaseTTL                time.Duration       // the runtime lease records' TTL (WithRuntimeLeaseTTL)
 	deferredSubmits         DeferredSubmitQueue // injected deferred-submit queue (WithDeferredSubmitQueue)
+	launchHints             LaunchHints         // settles the hints of the Manager's own launches (WithLaunchHints)
 	orphanScanBudget        time.Duration       // longest the pre-start orphan scan may run before the start is deferred
 }
 
@@ -1052,6 +1053,22 @@ func WithTransportPolicyResolver(resolver func(template, provider string) (strin
 			}
 		}
 	}
+}
+
+// LaunchHints settles the hints one of the Manager's own starts launches a
+// session's runtime with. The start calls it under its runtime lease, once it
+// has found the runtime down and is about to launch it, with the session as
+// its row reads under that lease and the hints the start's caller built, and
+// launches with what it returns. An error refuses the start before anything
+// launches. A start that finds the runtime up launches nothing and does not
+// call it, and neither does the controller's runtime-only start
+// (StartRuntimeOnly), whose caller settles its own hints.
+type LaunchHints func(ctx context.Context, info Info, hints runtime.Config) (runtime.Config, error)
+
+// WithLaunchHints installs f as the Manager's LaunchHints. A nil f launches
+// with the caller's hints as they are.
+func WithLaunchHints(f LaunchHints) ManagerOption {
+	return func(m *Manager) { m.launchHints = f }
 }
 
 // WithStaleKeyDetectionWaiter supplies the lifecycle signal used before a

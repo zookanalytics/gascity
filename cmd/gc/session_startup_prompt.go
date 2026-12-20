@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"maps"
+	"os"
 	"strings"
 	"time"
 
@@ -24,12 +27,12 @@ type startupPromptCity struct {
 // info delivered for a launch that resumes it. resolved and transport are the
 // provider and transport the caller resolved for this launch. On a provider
 // and runtime that pass the prompt into the agent's system prompt, every such
-// launch does. These launches are a caller's (an attach, a submit, an
-// interrupting submit), so a conversation that began with the prompt there is
-// resumed with nothing typed (startupPromptSource.CallerWake) and takes its
-// next turn from what the caller sends; one that did not gets the prompt
-// itself as the post-start nudge. Elsewhere the prompt rides the post-start
-// nudge. Either way
+// launch does. The hints are a caller's (an attach, a submit, an interrupting
+// submit), so they carry no opening text (startupPromptSource.CallerWake): a
+// conversation that began with the prompt there is resumed with nothing
+// typed, and one that did not gets the prompt itself as the post-start nudge.
+// Elsewhere the prompt rides the post-start nudge. A launch that owes the
+// opening text adds it when it launches (launchHints). Either way
 // the launch env carries GC_STARTUP_PROMPT_DELIVERED,
 // so the SessionStart hook adds context without repeating a prompt it cannot
 // inline past the provider's size cap. It applies the reconciler's promptDelivery
@@ -44,20 +47,8 @@ type startupPromptCity struct {
 // it with the same hints (Manager.interruptAndSubmitLocked), so the payload must
 // already be there when a handle is built over a live runtime.
 func (c startupPromptCity) applyTo(info session.Info, resolved *config.ResolvedProvider, transport string, hints runtime.Config) (runtime.Config, error) {
-	if info.Closed {
-		return hints, nil
-	}
-	agent := findAgentByTemplate(c.cfg, info.Template)
+	agent, runtimeName := c.startupAgent(info, transport)
 	if agent == nil {
-		return hints, nil
-	}
-	// A client's provider chat gets no worker persona on any start path: the
-	// hook (primeHookClientChat) and the reconciler send it the beacon alone.
-	if isClientProviderChat(agent, info.SessionOrigin, info.Alias) {
-		return hints, nil
-	}
-	runtimeName := effectiveSessionProvider(agent.Session, c.cfg.Session.Provider)
-	if transport != config.SessionTransportACP && promptDeliverySupportFor(runtimeName, c.cfg.Runtimes) == promptDeliverySupportUnsupported {
 		return hints, nil
 	}
 	prompt := c.promptFor(agent, info)
@@ -87,6 +78,112 @@ func (c startupPromptCity) applyTo(info session.Info, resolved *config.ResolvedP
 	hints.Env = maps.Clone(hints.Env)
 	plan.applyTo(&hints)
 	return hints, nil
+}
+
+// startupAgent is the agent whose startup text a launch of the session
+// described by info over transport delivers, and the runtime the launch runs
+// on, or a nil agent when the launch delivers none: a closed session, a
+// session with no agent config, a client's provider chat
+// (isClientProviderChat), and a runtime that cannot be confirmed to carry a
+// nudge (subprocess ignores cfg.Nudge, so marking the launch delivered would
+// suppress the hook and lose the prompt).
+func (c startupPromptCity) startupAgent(info session.Info, transport string) (*config.Agent, string) {
+	if info.Closed {
+		return nil, ""
+	}
+	agent := findAgentByTemplate(c.cfg, info.Template)
+	if agent == nil {
+		return nil, ""
+	}
+	// A client's provider chat gets no worker persona on any start path: the
+	// hook (primeHookClientChat) and the reconciler send it the beacon alone.
+	if isClientProviderChat(agent, info.SessionOrigin, info.Alias) {
+		return nil, ""
+	}
+	runtimeName := effectiveSessionProvider(agent.Session, c.cfg.Session.Provider)
+	if transport != config.SessionTransportACP && promptDeliverySupportFor(runtimeName, c.cfg.Runtimes) == promptDeliverySupportUnsupported {
+		return nil, ""
+	}
+	return agent, runtimeName
+}
+
+// launchHints is the session Manager's launch hook for the city's CLI and
+// API starts (session.WithLaunchHints). A handle's hints are a caller's
+// (applyTo), so they carry no opening text. At the launch, the hook reads the
+// rule's other reasons for it: the launch begins a new conversation
+// (managerStartContinuesConversation), or work waits for the session, read
+// live through probe (workWaitsFor: a read that fails counts as work). When
+// either holds, the launch sends the agent's opening text after its static
+// text, as the controller's own resume does (resumeNudge), and a message the
+// caller sent waits behind that first turn in the session's queue. A nudge
+// that fails to render refuses the start, naming the agent and the field.
+func (c startupPromptCity) launchHints(probe openWorkProbe) session.LaunchHints {
+	return func(_ context.Context, info session.Info, hints runtime.Config) (runtime.Config, error) {
+		agent, _ := c.startupAgent(info, info.Transport)
+		if agent == nil || suppressStartupPromptForAgent(agent) {
+			return hints, nil
+		}
+		if managerStartContinuesConversation(info) && !workWaitsFor(probe, info) {
+			return hints, nil
+		}
+		nudge, err := renderAgentNudge(agent.Nudge, c.nudgeContext(agent, info, hints.WorkDir))
+		if err != nil {
+			return runtime.Config{}, fmt.Errorf("agent %q: expand nudge %q: %w", agent.QualifiedName(), agent.Nudge, err)
+		}
+		src := startupPromptSource{
+			// A caller's hints type the prompt the launch replays, or nothing
+			// where the prompt rides the conversation's system prompt.
+			Prompt:                      hints.Nudge,
+			Beacon:                      runtime.FormatBeaconAt(loadedCityName(c.cfg, c.path), primeAgentName(agent, info), false, time.Now()),
+			HintNudge:                   nudge,
+			ConversationHasSystemPrompt: hints.SystemPromptFileFlag != "" && info.SystemPromptCarriesPrompt(),
+		}
+		hints.Nudge = src.resumeNudge()
+		return hints, nil
+	}
+}
+
+// cliLaunchHints is the launch hook of the session Manager starts a CLI
+// command makes (launchHints). Its work read is the controller's own
+// (liveOpenWorkProbe) over the city's work legs, which it opens at the read
+// as a one-shot command does: the city's work store and its rig stores. A
+// city store that does not open is an error, which counts as work.
+func cliLaunchHints(cityPath string, cfg *config.City) session.LaunchHints {
+	if cfg == nil {
+		return nil
+	}
+	probe := func(info session.Info) (bool, error) {
+		city, err := openCityStoreAtWithConfig(cityPath, cfg)
+		if err != nil {
+			return false, fmt.Errorf("opening the city's store: %w", err)
+		}
+		legs := workLegsFromCensus(cityPath, cfg, cityWorkLegOf(cliStores(cityPath, city).Work()), buildStandaloneRigStoresWithConfig(cfg, cityPath, io.Discard))
+		return liveOpenWorkProbe(newSeatWork(legs))(info)
+	}
+	return startupPromptCity{path: cityPath, cfg: cfg, stderr: os.Stderr}.launchHints(probe)
+}
+
+// managerStartContinuesConversation reports whether a session Manager start
+// of the session described by info continues a conversation: a key to resume,
+// which a committed start (started_config_hash) vouches for with no
+// conversation reset pending, as the worker's start command reads it
+// (worker.SessionHandle). Any other start begins a new conversation.
+func managerStartContinuesConversation(info session.Info) bool {
+	return strings.TrimSpace(info.SessionKey) != "" &&
+		strings.TrimSpace(info.StartedConfigHash) != "" &&
+		strings.TrimSpace(info.ContinuationResetPending) == ""
+}
+
+// nudgeContext is the context agent a's nudge renders with for a launch of
+// the session described by info in workDir: the values resolveTemplate gives
+// a controller start, read from the session's own record.
+func (c startupPromptCity) nudgeContext(a *config.Agent, info session.Info, workDir string) SessionSetupContext {
+	ctx := sessionSetupContextForAgent(c.path, loadedCityName(c.cfg, c.path), primeAgentName(a, info), a, c.cfg.Rigs)
+	ctx.Session = info.SessionName
+	ctx.SessionID = info.ID
+	ctx.WorkDir = workDir
+	ctx.ConfigDir = resolveConfigDir(c.path, a.SourceDir)
+	return ctx
 }
 
 // primeAgentName is the agent name the prompt of the session described by

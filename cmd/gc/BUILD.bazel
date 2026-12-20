@@ -2473,6 +2473,7 @@ go_test(
         "session_key_guard_test.go",
         "session_keys_test.go",
         "session_kill_fence_reconcile_test.go",
+        "session_launch_hints_test.go",
         "session_level_converge_test.go",
         "session_lifecycle_chaos_test.go",
         "session_lifecycle_commit_bound_handoff_test.go",

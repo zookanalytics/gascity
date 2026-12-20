@@ -266,6 +266,15 @@ type WakeStartRefuser interface {
 	WakeStartRefusal(info session.Info) (why string, certain bool)
 }
 
+// SessionLaunchPlanner is an optional State capability: it settles the hints
+// a session Manager start the API makes launches a session's runtime with
+// (session.WithLaunchHints), such as the opening text a start that finds work
+// waiting for the session sends ahead of the caller's message. Optional for
+// the same reason as WebhookDispatchProvider.
+type SessionLaunchPlanner interface {
+	PlanSessionLaunch(ctx context.Context, info session.Info, hints runtime.Config) (runtime.Config, error)
+}
+
 // SessionListWakeReasoner is an optional State capability: the reasons the
 // controller keeps each listed session awake (session, config, attached,
 // pin, ...), as the CLI's local `gc session list` computes them for its
