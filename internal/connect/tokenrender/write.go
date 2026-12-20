@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/gastownhall/gascity/internal/connect"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // newFileMode is the mode of a token file the renderer creates.
@@ -48,9 +49,9 @@ type outputDir struct {
 	dev     uint64
 	ino     uint64
 	f       *os.File
-	err     error // opening or locking failed; the outputs fail alone
-	locked  bool
-	outputs []int // indexes into the outputs slice
+	err     error          // opening or locking failed; the outputs fail alone
+	held    *filelock.Lock // the directory's lock, while it is held
+	outputs []int          // indexes into the outputs slice
 }
 
 // openOutputDirs opens the parent directory of every output's token file and
@@ -120,12 +121,12 @@ func (d *outputDir) lock(ctx context.Context, deadline time.Time, onBusy func())
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("locking token-file directory %s: %w", d.path, err)
 		}
-		err := unix.Flock(int(d.f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		lock, err := filelock.Acquire(d.f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: d.path})
 		if err == nil {
-			d.locked = true
+			d.held = lock
 			return nil
 		}
-		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+		if !errors.Is(err, filelock.ErrBusy) && !errors.Is(err, unix.EINTR) {
 			d.err = fmt.Errorf("locking token-file directory %s: %w", d.path, err)
 			return nil
 		}
@@ -157,9 +158,9 @@ func closeOutputDirs(dirs []*outputDir) {
 		if d.f == nil {
 			continue
 		}
-		if d.locked {
-			unix.Flock(int(d.f.Fd()), unix.LOCK_UN) //nolint:errcheck // closing releases it anyway
-			d.locked = false
+		if d.held != nil {
+			d.held.Release() //nolint:errcheck // best-effort; the close below runs either way
+			d.held = nil
 		}
 		d.f.Close() //nolint:errcheck // read-only directory handle
 		d.f = nil

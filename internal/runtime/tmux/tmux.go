@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/processenv"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
@@ -232,6 +233,13 @@ type Config struct {
 	// work starts and returns the call that ends it, so an exiting process
 	// can wait for the comparisons still being judged.
 	ComparisonWork func() (done func())
+	// FinishStaging, when set, runs once a start has staged its overlays and
+	// copy files into cfg.WorkDir, before pre_start runs and before the
+	// session is created. It completes a staged file whose final form only
+	// the caller knows, such as a managed hook document bound to its city,
+	// without this package importing the code that knows that form. An error
+	// it returns goes to the start's warnings and does not fail the start.
+	FinishStaging func(cfg runtime.Config) error
 }
 
 // DefaultConfig returns a Config with the original hardcoded values.
@@ -473,9 +481,14 @@ type realExecutor struct{}
 const tmuxWaitDelay = 2 * time.Second
 
 // newTmuxCommand builds a tmux subprocess capturing stdout and stderr, with
-// tmuxWaitDelay set.
+// tmuxWaitDelay set. Its environment comes from execenv.Environ, so it never
+// carries the projection of a native beads store open in flight. A tmux server
+// keeps the environment of the command that started it as its global
+// environment, and a session on the server inherits each key of that
+// environment its own environment does not set.
 func newTmuxCommand(ctx context.Context, args []string, stdout, stderr *bytes.Buffer) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "tmux", args...)
+	cmd.Env = execenv.Environ()
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = tmuxWaitDelay
@@ -992,18 +1005,22 @@ func (t *Tmux) markSessionEnvRemoved(session string, keys []string) error {
 // private file instead — see [Tmux.runNewSession]. The session environment tmux
 // ends up holding is identical either way.
 func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env map[string]string) error {
-	return t.newSessionWithCommandAndEnv(name, workDir, command, env, runtime.ProgramStatusArm{})
+	return t.newSessionWithCommandAndEnv(name, workDir, command, env, runtime.ProgramStatusArm{}, false)
 }
 
 // newSessionWithCommandAndEnv is NewSessionWithCommandAndEnv arming the
-// session's program-status capture as arm declares (see program_capture.go).
-// The zero arm, and an arm the capability gate refuses, create exactly as
-// NewSessionWithCommandAndEnv always has. An armed create runs one command
-// list: new-session, then the pane's nonce and tap. When a later command of
-// that list fails the session still exists (its pane id was printed): it is
-// marked, fenced and has its credentials withheld as any other, the arm
-// failure is logged, and create succeeds; heal re-arms the pane.
-func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env map[string]string, arm runtime.ProgramStatusArm) error {
+// session's program-status capture as arm declares (see program_capture.go),
+// and keeping the session's pane after its command exits when remainOnExit is
+// set. With remainOnExit unset, the zero arm and an arm the capability gate
+// refuses create exactly as NewSessionWithCommandAndEnv always has.
+// Otherwise create runs one command list: new-session, then remain-on-exit,
+// then the pane's nonce and tap. tmux handles the pane's exit only once the
+// list has run, so a command that exits at once still leaves its pane, dead
+// and holding its exit status. When a later command of that list fails the
+// session still exists (its pane id was printed): it is marked, fenced and has
+// its credentials withheld as any other, the failure is logged, and create
+// succeeds; heal re-arms the capture.
+func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env map[string]string, arm runtime.ProgramStatusArm, remainOnExit bool) error {
 	if err := validateSessionName(name); err != nil {
 		return err
 	}
@@ -1046,6 +1063,9 @@ func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env ma
 	// Add the command as the last argument
 	args = append(args, t.wrapPaneCommand(command))
 	cmds := [][]string{args}
+	if remainOnExit {
+		cmds = append(cmds, []string{"set-option", "-t", paneTarget(name), "remain-on-exit", "on"})
+	}
 	if plan != nil {
 		cmds = append(cmds, plan.armCommands(paneTarget(name), false)...)
 	}
@@ -1053,10 +1073,10 @@ func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env ma
 	t.programArms.noteArmed(plan)
 	if err != nil {
 		created := firstLine(outputBeforeError(err))
-		if plan == nil || !wellFormedTmuxID(created, '%') {
+		if len(cmds) == 1 || !wellFormedTmuxID(created, '%') {
 			return err
 		}
-		_, _ = fmt.Fprintf(captureWarningOut, "warning: session %q: arming program-status capture: %v\n", name, err)
+		_, _ = fmt.Fprintf(captureWarningOut, "warning: session %q: configuring the new pane: %v\n", name, err)
 		pane = created
 	}
 	t.markAgentPane(name, pane)

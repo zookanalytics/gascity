@@ -1134,6 +1134,50 @@ func TestProvider_NudgeResolvesDeadPane(t *testing.T) {
 	}
 }
 
+// An agent that exits before Start returns still leaves its session listed,
+// its dead pane holding the exit status that a start's crash diagnostic and
+// capacity classification read.
+func TestProvider_StartKeepsPaneOfAgentThatExitsAtOnce(t *testing.T) {
+	if !hasTmux() {
+		t.Skip("tmux not installed")
+	}
+
+	cfg := DefaultConfig()
+	cfg.SocketName = testSocketName
+	p := NewProviderWithConfig(cfg)
+	name := "gc-test-exit-at-once"
+	_ = p.Stop(name)
+	defer func() { _ = p.Stop(name) }()
+
+	if err := p.Start(context.Background(), name, runtime.Config{
+		Command: "exit 75",
+		WorkDir: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	waitForValue(t, "agent pane", "dead", func() string {
+		has, err := p.Tmux().HasSession(name)
+		if err != nil {
+			t.Fatalf("HasSession: %v", err)
+		}
+		if !has {
+			t.Fatalf("session %q is gone: its agent's exit took the pane with it", name)
+		}
+		dead, err := p.IsDeadRuntimeSession(name)
+		if err != nil {
+			t.Fatalf("IsDeadRuntimeSession: %v", err)
+		}
+		if dead {
+			return "dead"
+		}
+		return "running"
+	})
+	if status, signal := p.Tmux().PaneDeadInfo(name); status != "75" || signal != "" {
+		t.Fatalf("dead pane exit status = %q, signal = %q; want status 75 and no signal", status, signal)
+	}
+}
+
 func TestProviderObserveLivenessKeepsZombieShellVisible(t *testing.T) {
 	if !hasTmux() {
 		t.Skip("tmux not installed")

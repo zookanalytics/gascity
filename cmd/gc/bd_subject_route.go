@@ -49,13 +49,17 @@ func bdSubjectPrefixTarget(cfg *config.City, cityTarget execStoreTarget, cityPat
 //
 // gc's own `release-if-current <issue-id> <assignee>` addresses the issue
 // alone. Its assignee is an identity, often a pool session's bead id carrying
-// the city's prefix, and must never pick the store the release runs in.
+// the city's prefix, and must never pick the store the release runs in. gc's
+// own `where <id>` addresses the id whose store it names (bd_where.go).
 func bdAddressedSubjects(args []string) []string {
 	if id, _, ok, err := parseBdReleaseIfCurrentArgs(args); ok {
 		if err != nil {
 			return nil
 		}
 		return []string{id}
+	}
+	if ids, ok := bdWhereSubjects(args); ok {
+		return ids
 	}
 	if ids := bdByIDReadSubjects(args); len(ids) > 0 {
 		return ids

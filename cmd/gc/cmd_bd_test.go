@@ -141,6 +141,10 @@ func TestExtractBdScopeFlags(t *testing.T) {
 	}
 }
 
+// TestExtractBdDirectoryFlag pins the -C directory gc reads from a bd argv: the
+// one bd's own parse reads, in every spelling pflag takes and the last one
+// given. A -C that is another flag's value or follows "--" is no directory, and
+// neither is a blank value or a -C in an argv bd rejects.
 func TestExtractBdDirectoryFlag(t *testing.T) {
 	tests := []struct {
 		name string
@@ -152,6 +156,16 @@ func TestExtractBdDirectoryFlag(t *testing.T) {
 		{"long flag equals", []string{"create", "--directory=/tmp/packs"}, "/tmp/packs"},
 		{"absent", []string{"create", "--json"}, ""},
 		{"short flag at end no value", []string{"create", "-C"}, ""},
+		{"short flag attached", []string{"create", "-C/tmp/packs"}, "/tmp/packs"},
+		{"short flag equals", []string{"create", "-C=/tmp/packs"}, "/tmp/packs"},
+		{"shorthand run ending in C", []string{"create", "-qC", "/tmp/packs"}, "/tmp/packs"},
+		{"shorthand run ending in C attached", []string{"create", "-qC/tmp/packs"}, "/tmp/packs"},
+		{"short flag attached before the verb", []string{"-C/tmp/packs", "create"}, "/tmp/packs"},
+		{"the last of two", []string{"create", "-C", "/tmp/other", "--directory=/tmp/packs"}, "/tmp/packs"},
+		{"a blank last value", []string{"create", "-C", "/tmp/packs", "-C", " "}, ""},
+		{"another flag's value", []string{"create", "--actor", "-C", "/tmp/packs"}, ""},
+		{"after the flag terminator", []string{"search", "--", "-C", "/tmp/packs"}, ""},
+		{"an argv bd rejects", []string{"create", "--no-such-flag", "-C", "/tmp/packs"}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -317,6 +331,63 @@ func TestResolveBdScopeTarget(t *testing.T) {
 			name:    "-C outside known rigs falls back to city",
 			rigName: "",
 			args:    []string{"create", "-C", "/tmp/unknown-dir", "--json"},
+			want: execStoreTarget{
+				ScopeRoot: cityDir,
+				ScopeKind: "city",
+				Prefix:    "ga",
+			},
+		},
+		{
+			name:    "attached -C routes to matching rig",
+			rigName: "",
+			args:    []string{"create", "-C" + filepath.Join(cityDir, "rigs", "wren"), "--json"},
+			want: execStoreTarget{
+				ScopeRoot: filepath.Join(cityDir, "rigs", "wren"),
+				ScopeKind: "rig",
+				Prefix:    "projectwrenunity",
+				RigName:   "wren",
+			},
+		},
+		{
+			name:    "-C= routes to matching rig",
+			rigName: "",
+			args:    []string{"create", "-C=" + filepath.Join(cityDir, "rigs", "wren"), "--json"},
+			want: execStoreTarget{
+				ScopeRoot: filepath.Join(cityDir, "rigs", "wren"),
+				ScopeKind: "rig",
+				Prefix:    "projectwrenunity",
+				RigName:   "wren",
+			},
+		},
+		{
+			name:    "shorthand run ending in C routes to matching rig",
+			rigName: "",
+			args:    []string{"create", "-qC", filepath.Join(cityDir, "rigs", "wren"), "--json"},
+			want: execStoreTarget{
+				ScopeRoot: filepath.Join(cityDir, "rigs", "wren"),
+				ScopeKind: "rig",
+				Prefix:    "projectwrenunity",
+				RigName:   "wren",
+			},
+		},
+		{
+			// bd keeps the last -C, as pflag does for any string flag.
+			name:    "the last -C routes",
+			rigName: "",
+			args:    []string{"create", "-C", "/tmp/unknown-dir", "-C", filepath.Join(cityDir, "rigs", "wren"), "--json"},
+			want: execStoreTarget{
+				ScopeRoot: filepath.Join(cityDir, "rigs", "wren"),
+				ScopeKind: "rig",
+				Prefix:    "projectwrenunity",
+				RigName:   "wren",
+			},
+		},
+		{
+			// --actor takes the -C as its value, so bd changes no directory
+			// and the rig path is the title.
+			name:    "-C that is another flag's value falls back to city",
+			rigName: "",
+			args:    []string{"create", "--actor", "-C", filepath.Join(cityDir, "rigs", "wren"), "--json"},
 			want: execStoreTarget{
 				ScopeRoot: cityDir,
 				ScopeKind: "city",
@@ -3241,10 +3312,10 @@ func TestGcBdPassthroughResolvesBdBinary(t *testing.T) {
 
 // newBdScopeDisclosureTestCity stages a city with one dolt-backed rig
 // ("frontend") and a stub bd on PATH that answers "[]" to anything, for
-// TestGcBdDisclosesAnsweringStore. No [storage] split is configured, so
-// maybeRouteBdByID never intercepts a read here — this is the ordinary
-// single-store shape the issue's repro used.
-func newBdScopeDisclosureTestCity(t *testing.T) {
+// TestGcBdDisclosesAnsweringStore, and returns the city's directory. No
+// [storage] split is configured, so maybeRouteBdByID never intercepts a read
+// here — this is the ordinary single-store shape the issue's repro used.
+func newBdScopeDisclosureTestCity(t *testing.T) string {
 	t.Helper()
 	disableManagedDoltRecoveryForTest(t)
 
@@ -3282,6 +3353,7 @@ prefix = "fe"
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GC_CITY_PATH", cityDir)
+	return cityDir
 }
 
 // TestGcBdDisclosesAnsweringStore pins gastownhall/gascity#5170:
@@ -3291,8 +3363,8 @@ prefix = "fe"
 // byte-identical `gc bd list`/`ready`/`search`/`show` invocation could answer
 // "[]"/exit 0 from either of two different stores with no diagnostic
 // distinguishing "this store has no matches" from "a different store
-// answered." doBd now emits one stderr line via scopeLabel naming the store
-// that served the read, for the read-only passthrough verbs only.
+// answered." doBd now emits one stderr line naming the store that served the
+// read, for the read-only passthrough verbs only.
 func TestGcBdDisclosesAnsweringStore(t *testing.T) {
 	t.Run("cwd auto-detect discloses the city store", func(t *testing.T) {
 		newBdScopeDisclosureTestCity(t)
@@ -3338,6 +3410,200 @@ func TestGcBdDisclosesAnsweringStore(t *testing.T) {
 			t.Fatalf("stderr = %q, want no scope disclosure for a write verb; stderr=%q", stderr.String(), stderr.String())
 		}
 	})
+}
+
+// TestGcBdDisclosesTheStoreDBNames pins the disclosure of a read whose argv
+// carries --db or --database. bd opens the store they select ahead of the one
+// gc resolves, so the line names that store: the server database a --database
+// value or a --db database name selects, the rig or the city whose store a
+// --db path is, with a relative value read against the scope root bd runs in,
+// or, quoted, the path bd opens when it names neither. A --db= token that
+// another flag takes as its value names no store. The GC_RIG discard warning
+// names the same store.
+func TestGcBdDisclosesTheStoreDBNames(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cwd  string // relative to the city
+		args func(city string) []string
+		want func(city string) string
+	}{
+		{
+			name: "a rig's store from a city cwd",
+			cwd:  ".",
+			args: func(city string) []string { return []string{"list", "--db", filepath.Join(city, "frontend", ".beads")} },
+			want: func(string) string { return `rig "frontend"` },
+		},
+		{
+			name: "the city's store from a rig cwd",
+			cwd:  "frontend",
+			args: func(city string) []string { return []string{"list", "--db", filepath.Join(city, ".beads")} },
+			want: func(string) string { return "city" },
+		},
+		{
+			name: "the --db= spelling ahead of the verb",
+			cwd:  ".",
+			args: func(city string) []string {
+				return []string{"--db=" + filepath.Join(city, "frontend", ".beads"), "ready"}
+			},
+			want: func(string) string { return `rig "frontend"` },
+		},
+		{
+			name: "a relative value against the scope root, not the cwd",
+			cwd:  filepath.Join("frontend", "src"),
+			args: func(string) []string { return []string{"search", "x", "--db", filepath.Join("..", ".beads")} },
+			want: func(string) string { return "city" },
+		},
+		{
+			name: "ahead of the store a bead id routes to",
+			cwd:  ".",
+			args: func(city string) []string { return []string{"show", "fe-1", "--db", filepath.Join(city, ".beads")} },
+			want: func(string) string { return "city" },
+		},
+		{
+			name: "a path that is neither store",
+			cwd:  ".",
+			args: func(city string) []string {
+				return []string{"list", "--db", filepath.Join(city, "elsewhere", ".beads")}
+			},
+			want: func(city string) string { return strconv.Quote(filepath.Join(city, "elsewhere", ".beads")) },
+		},
+		{
+			name: "a relative path that is neither store, joined to the scope root",
+			cwd:  filepath.Join("frontend", "src"),
+			args: func(string) []string { return []string{"list", "--db", filepath.Join("elsewhere", ".beads")} },
+			want: func(city string) string {
+				return strconv.Quote(filepath.Join(resolveStoreScopeRoot(city, "frontend"), "elsewhere", ".beads"))
+			},
+		},
+		{
+			name: "not a --db= token a shorthand run's value flag takes",
+			cwd:  ".",
+			args: func(city string) []string {
+				return []string{"list", "-qa", "--db=" + filepath.Join(city, "frontend", ".beads")}
+			},
+			want: func(string) string { return "city" },
+		},
+		{
+			name: "a bare name bd reads as a server database",
+			cwd:  ".",
+			args: func(string) []string { return []string{"list", "--db", "other_db"} },
+			want: func(string) string { return `database "other_db"` },
+		},
+		{
+			name: "a bare name that names a path under the scope root",
+			cwd:  filepath.Join("frontend", "src"),
+			args: func(string) []string { return []string{"list", "--db", "src"} },
+			want: func(city string) string {
+				return strconv.Quote(filepath.Join(resolveStoreScopeRoot(city, "frontend"), "src"))
+			},
+		},
+		{
+			name: "the database --database names, beside a --db path",
+			cwd:  ".",
+			args: func(city string) []string {
+				return []string{"list", "--db", filepath.Join(city, "frontend", ".beads"), "--database", "other_db"}
+			},
+			want: func(string) string { return `database "other_db"` },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := newBdScopeDisclosureTestCity(t)
+			cwd := filepath.Join(city, tc.cwd)
+			if err := os.MkdirAll(cwd, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			setCwd(t, cwd)
+
+			args := tc.args(city)
+			var stdout, stderr bytes.Buffer
+			if got := doBd(args, &stdout, &stderr); got != 0 {
+				t.Fatalf("doBd(%v) = %d, want 0; stdout=%q stderr=%q", args, got, stdout.String(), stderr.String())
+			}
+			want := "gc bd: answering from the " + tc.want(city) + " store\n"
+			if !strings.Contains(stderr.String(), want) || strings.Count(stderr.String(), "answering from") != 1 {
+				t.Fatalf("doBd(%v) stderr = %q, want the one disclosure %q", args, stderr.String(), want)
+			}
+		})
+	}
+
+	t.Run("the GC_RIG discard warning names the same store", func(t *testing.T) {
+		city := newBdScopeDisclosureTestCity(t)
+		t.Setenv("GC_RIG", "nope")
+
+		args := []string{"list", "--db", filepath.Join(city, "frontend", ".beads")}
+		var stdout, stderr bytes.Buffer
+		if got := doBd(args, &stdout, &stderr); got != 0 {
+			t.Fatalf("doBd(%v) = %d, want 0; stdout=%q stderr=%q", args, got, stdout.String(), stderr.String())
+		}
+		for _, want := range []string{
+			`GC_RIG="nope" does not name a bound rig in this city; ignoring it and answering from the rig "frontend" store instead`,
+			"gc bd: answering from the rig \"frontend\" store\n",
+		} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("doBd(%v) stderr = %q, want %q", args, stderr.String(), want)
+			}
+		}
+	})
+}
+
+// TestBdArgsFlagValue pins how the disclosure reads --db out of a bd argv: as
+// pflag parses it under the flags the pinned bd builds declare, so a token bd
+// would not take as the flag gives no value, and neither does an argv bd would
+// reject.
+func TestBdArgsFlagValue(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"list"}},
+		{args: []string{"list", "--db", "/a/.beads"}, want: "/a/.beads"},
+		{args: []string{"--db", "/a/.beads", "list"}, want: "/a/.beads"},
+		{args: []string{"list", "--db=/a/.beads"}, want: "/a/.beads"},
+		{args: []string{"list", "--db", "/a/.beads", "--db", "/b/.beads"}, want: "/b/.beads"},
+		{args: []string{"list", "--db", "/a/.beads", "--db="}},
+		{args: []string{"list", "--db"}},
+		{args: []string{"list", "--title-contains", "--db", "/a/.beads"}},
+		{args: []string{"-C", "--db", "list"}},
+		{args: []string{"search", "--", "--db", "/a/.beads"}},
+		{args: []string{"list", "-qa", "--db=/a/.beads"}},
+		{args: []string{"list", "-qa", "me", "--db=/a/.beads"}, want: "/a/.beads"},
+		{args: []string{"list", "-a--db", "/a/.beads"}},
+		{args: []string{"list", "--no-such-flag", "--db", "/a/.beads"}},
+	} {
+		if got := bdArgsFlagValue(tc.args, "--db"); got != tc.want {
+			t.Errorf("bdArgsFlagValue(%q, %q) = %q, want %q", tc.args, "--db", got, tc.want)
+		}
+	}
+}
+
+// TestBdDBValueNamesADatabase pins which --db values the disclosure names as
+// a server database: those bd takes as a database name, a database identifier
+// that names no path under the scope root.
+func TestBdDBValueNamesADatabase(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "present"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		db   string
+		want bool
+	}{
+		{db: ""},
+		{db: "other_db", want: true},
+		{db: "_db", want: true},
+		{db: strings.Repeat("d", 64), want: true},
+		{db: strings.Repeat("d", 65)},
+		{db: "1db"},
+		{db: "other-db"},
+		{db: "other.db"},
+		{db: ".beads"},
+		{db: "present"},
+		{db: filepath.Join(root, "absent")},
+	} {
+		if got := bdDBValueNamesADatabase(root, tc.db); got != tc.want {
+			t.Errorf("bdDBValueNamesADatabase(%q) = %v, want %v", tc.db, got, tc.want)
+		}
+	}
 }
 
 // TestGcBdPassthroughResolvesBdBinaryForRigScope pins the binary the

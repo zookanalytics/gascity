@@ -195,6 +195,10 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 		return nil, fmt.Errorf("order command refused: %s", reason)
 	}
 
+	// stop ends the command through cmd.Cancel, as the end of ctx does, when
+	// the run's started hook refuses the command (withOrderCommandStarted).
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	cmd, err := runtime.ShellCommandContext(ctx, command)
 	if err != nil {
 		return nil, err
@@ -257,6 +261,10 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	cleanupMu.Lock()
 	startedPGID = pgid
 	cleanupMu.Unlock()
+	startedErr := orderCommandStarted(ctx, cmd.Process.Pid)
+	if startedErr != nil {
+		stop()
+	}
 
 	err = cmd.Wait()
 	cleanupMu.Lock()
@@ -270,6 +278,9 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	wasCanceled = canceled
 	errCleanup := cleanupErr
 	cleanupMu.Unlock()
+	if startedErr != nil {
+		return output.Bytes(), errors.Join(fmt.Errorf("order command stopped: %w", startedErr), errCleanup)
+	}
 	if wasCanceled {
 		if err := ctx.Err(); err != nil {
 			if errCleanup != nil {
@@ -417,6 +428,59 @@ type memoryOrderDispatcher struct {
 	inflightMu   sync.Mutex
 	inflightN    int
 	inflightDone chan struct{} // closed when inflightN returns to 0; nil when idle
+
+	// runsInFlight holds the tracking-bead ids of the runs whose dispatch
+	// goroutine is still running in this process. Created on first use
+	// (inFlightRuns) and guarded by cacheMu. The set locks itself, so
+	// dispatchers share it: carryRunsInFlightFrom hands it across dispatcher
+	// rebuilds, and a dispatcher a reload retired before its drain finished
+	// keeps releasing its runs into the same set.
+	runsInFlight *orderRunsInFlight
+}
+
+// orderRunsInFlight is the set of order runs this process is still running,
+// by tracking-bead id: what the stale watchdog asks before it closes a tracking
+// bead, because an open tracking bead is its order's single-flight gate. It
+// counts rather than marks, because scope-local file stores mint the same ids,
+// so a city run and a rig run can hold one id at once, and the first of them to
+// end must not release the other. An id names no store, so a stale tracking
+// bead of a run that has ended stays open while a run in another store holds
+// its id, at most until that run's timeout, and the watchdog's first pass
+// after that run ends closes it.
+type orderRunsInFlight struct {
+	mu  sync.Mutex
+	ids map[string]int
+}
+
+// add records one more run of trackingID in flight.
+func (s *orderRunsInFlight) add(trackingID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ids == nil {
+		s.ids = make(map[string]int)
+	}
+	s.ids[trackingID]++
+}
+
+// done records that one run of trackingID has ended.
+func (s *orderRunsInFlight) done(trackingID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ids[trackingID] <= 1 {
+		delete(s.ids, trackingID)
+		return
+	}
+	s.ids[trackingID]--
+}
+
+// holds reports whether a run of trackingID is in flight. A nil set holds none.
+func (s *orderRunsInFlight) holds(trackingID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ids[trackingID] > 0
 }
 
 type orderDispatchTrackingIndex struct {
@@ -1228,7 +1292,7 @@ func (m *memoryOrderDispatcher) launchResolvedDispatch(ctx context.Context, stor
 	if err != nil {
 		return orders.OrderRun{}, err
 	}
-	m.addInflight()
+	m.addInflight(trackingRun.ID)
 	m.launchDispatchOne(ctx, store, target, a, cityPath, trackingRun.ID, vars, execEnv, onDone)
 	return trackingRun, nil
 }
@@ -1243,9 +1307,11 @@ func (m *memoryOrderDispatcher) cancel() {
 	}
 }
 
-// addInflight increments the in-flight count and lazily creates the done
-// signal. Called synchronously from dispatch, under the orders lane's passMu.
-func (m *memoryOrderDispatcher) addInflight() {
+// addInflight increments the in-flight count, lazily creates the done
+// signal, and records trackingID's run in flight. Called synchronously from
+// dispatch, under the orders lane's passMu.
+func (m *memoryOrderDispatcher) addInflight(trackingID string) {
+	m.inFlightRuns().add(trackingID)
 	m.inflightMu.Lock()
 	m.inflightN++
 	if m.inflightN == 1 {
@@ -1254,9 +1320,11 @@ func (m *memoryOrderDispatcher) addInflight() {
 	m.inflightMu.Unlock()
 }
 
-// doneInflight decrements the count and signals completion when the last
-// goroutine finishes. Called from dispatchOne's deferred cleanup.
-func (m *memoryOrderDispatcher) doneInflight() {
+// doneInflight records trackingID's run ended, decrements the count and
+// signals completion when the last goroutine finishes. Called from
+// dispatchOne's deferred cleanup, after the run's tracking-bead close.
+func (m *memoryOrderDispatcher) doneInflight(trackingID string) {
+	m.inFlightRuns().done(trackingID)
 	m.inflightMu.Lock()
 	m.inflightN--
 	if m.inflightN == 0 && m.inflightDone != nil {
@@ -1264,6 +1332,31 @@ func (m *memoryOrderDispatcher) doneInflight() {
 		m.inflightDone = nil
 	}
 	m.inflightMu.Unlock()
+}
+
+// inFlightRuns returns the dispatcher's in-flight run set, creating it on
+// first use.
+func (m *memoryOrderDispatcher) inFlightRuns() *orderRunsInFlight {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.runsInFlight == nil {
+		m.runsInFlight = &orderRunsInFlight{}
+	}
+	return m.runsInFlight
+}
+
+// carryRunsInFlightFrom hands this dispatcher the in-flight run set of the one
+// it replaces, so the runs prev still has going stay visible to the stale
+// watchdog after a reload or rescan. Call before this dispatcher launches
+// anything; a set it already holds is replaced.
+func (m *memoryOrderDispatcher) carryRunsInFlightFrom(prev *memoryOrderDispatcher) {
+	if m == nil || prev == nil {
+		return
+	}
+	runs := prev.inFlightRuns()
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	m.runsInFlight = runs
 }
 
 // drain blocks until all in-flight dispatchOne goroutines complete or ctx
@@ -2051,7 +2144,7 @@ func orderTriggerUsesLastRun(a orders.Order) bool {
 func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Store, target execStoreTarget, a orders.Order, cityPath, trackingID string, vars, execEnv map[string]string) {
 	// Defer order matters: doneInflight runs last, after Close makes the
 	// tracking bead outcome observable to a waiting drain.
-	defer m.doneInflight()
+	defer m.doneInflight(trackingID)
 	defer func() {
 		// The tracking bead was born in the orders store, so its close has to
 		// address that store: closing through the target scope on a split city
@@ -2284,7 +2377,10 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 				}
 			}()
 		}
-		output, err = m.execRun(ctx, a.Exec, target.ScopeRoot, env)
+		runCtx := withOrderCommandStarted(ctx, func(pid int) error {
+			return recordOrderRunProcess(front, trackingID, pid)
+		})
+		output, err = m.execRun(runCtx, a.Exec, target.ScopeRoot, env)
 		if err == nil {
 			declared = outcomeFile
 		}
@@ -3494,10 +3590,13 @@ func (m *memoryOrderDispatcher) gateFailClosed(ctx context.Context, a orders.Ord
 // behind by a previous controller instance. Returns the count of beads
 // closed. This is non-fatal: dispatch proceeds even if the sweep fails.
 func sweepOrphanedOrderTracking(store beads.Store) (int, error) {
-	return sweepOrphanedOrderTrackingLimit(store, 0)
+	return sweepOrphanedOrderTrackingLimit(store, 0, nil)
 }
 
-func sweepOrphanedOrderTrackingLimit(store beads.Store, limit int) (int, error) {
+// sweepOrphanedOrderTrackingLimit closes at most limit (0: every) not-closed
+// tracking beads, leaving open those of the runs keep reports still going; a
+// nil keep leaves none.
+func sweepOrphanedOrderTrackingLimit(store beads.Store, limit int, keep func(orders.OrderRun) bool) (int, error) {
 	// OrphanedOpenRuns lists the OPEN tracking beads across both tiers (new wisp
 	// + legacy issues) and excludes the trigger-env-failure markers the open-work
 	// gate intentionally keeps open.
@@ -3511,6 +3610,9 @@ func sweepOrphanedOrderTrackingLimit(store beads.Store, limit int) (int, error) 
 	}
 	ids := make([]string, 0, len(runs))
 	for _, run := range runs {
+		if keep != nil && keep(run) {
+			continue
+		}
 		ids = append(ids, run.ID)
 		if limit > 0 && len(ids) >= limit {
 			break
@@ -3642,19 +3744,32 @@ func (r staleTrackingRead) runs(front *orders.Store, cutoff time.Time) ([]orders
 	return front.StaleNotClosedRuns(cutoff)
 }
 
+// orderRunKeep reports whether a stale sweep with the given cutoff must leave
+// run's tracking bead open although the bead is older than the cutoff. A nil
+// orderRunKeep keeps none.
+type orderRunKeep func(run orders.OrderRun, cutoff time.Time) bool
+
+// sweepStaleOrderTrackingAcrossStores is the on-demand sweep (gc order
+// sweep-tracking). It keeps the tracking bead of a run that may still be in
+// flight until the bead is staleAfter older than the timeout the run was
+// launched with (orderTrackingRunInsideTimeout): the sweep runs in its own
+// process, so it cannot see which runs the controller still holds, and the
+// controller's watchdog, which can, releases a dead run's gate first.
 func sweepStaleOrderTrackingAcrossStores(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, includeWispSubtrees bool) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingAcrossStoresLimit(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, staleTrackingReadNotClosed)
+	return sweepStaleOrderTrackingAcrossStoresLimit(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, staleTrackingReadNotClosed, orderTrackingRunInsideTimeout)
 }
 
 // sweepStaleOrderTrackingAcrossStoresLimit applies limit only to
 // order-tracking bead closes. Wisp subtree recovery is operator-scoped by
 // order name and closes complete stale subtrees when explicitly requested.
-func sweepStaleOrderTrackingAcrossStoresLimit(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, read staleTrackingRead) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, read)
+// keep leaves open the stale tracking beads of the runs it reports; nil
+// applies staleAfter alone.
+func sweepStaleOrderTrackingAcrossStoresLimit(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, read staleTrackingRead, keep orderRunKeep) (orderTrackingSweepResult, error) {
+	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, read, keep)
 }
 
 func sweepStaleOrderTrackingAcrossStoresDryRun(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, includeWispSubtrees bool) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, true, staleTrackingReadNotClosed)
+	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, true, staleTrackingReadNotClosed, orderTrackingRunInsideTimeout)
 }
 
 // sweepStaleOrderTrackingAcrossStoresLimitMode sweeps two coordination classes,
@@ -3686,7 +3801,7 @@ func sweepStaleOrderTrackingAcrossStoresDryRun(stores []beads.Store, wispStore b
 // and multiply the reported count. When it is itself one of the swept stores the
 // loop has already covered it, and the hoisted pass is skipped for the same
 // count-once reason.
-func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead) (orderTrackingSweepResult, error) {
+func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead, keep orderRunKeep) (orderTrackingSweepResult, error) {
 	if staleAfter <= 0 {
 		return orderTrackingSweepResult{}, fmt.Errorf("stale-after must be positive")
 	}
@@ -3707,7 +3822,7 @@ func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStor
 				break
 			}
 		}
-		partial, err := sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, perStoreWisps, remainingLimit, dryRun, read, true)
+		partial, err := sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, perStoreWisps, remainingLimit, dryRun, read, keep)
 		result.trackingClosed += partial.trackingClosed
 		result.wispClosed += partial.wispClosed
 		if err != nil {
@@ -3758,20 +3873,19 @@ func orderTrackingSweepStoreLabel(store beads.Store, index int) string {
 // order-tracking bead closes. Wisp subtree recovery is order-scoped and closes
 // complete stale subtrees when includeWispSubtrees is set.
 func sweepStaleOrderTrackingWithOptionsLimit(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, staleTrackingReadNotClosed, false)
+	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false, staleTrackingReadNotClosed, nil)
 }
 
 func sweepStaleOrderTrackingWithOptionsLimitDryRun(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, true, staleTrackingReadNotClosed, false)
+	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, true, staleTrackingReadNotClosed, nil)
 }
 
 // sweepStaleOrderTrackingWithOptionsLimitMode closes one store's stale open
-// tracking beads. honorRunTimeouts keeps the tracking bead of a run that may
-// still be in flight until the bead is staleAfter older than the timeout the
-// run was launched with (orderTrackingRunInsideTimeout): the across-stores
-// sweeps (the watchdog and gc order sweep-tracking) pass true. False applies
-// staleAfter alone.
-func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead, honorRunTimeouts bool) (orderTrackingSweepResult, error) {
+// tracking beads, leaving open those of the runs keep reports; nil applies
+// staleAfter alone. The across-stores sweeps pass the keep of their caller:
+// the watchdog's orderRunLiveKeep, and gc order sweep-tracking's
+// orderTrackingRunInsideTimeout.
+func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool, read staleTrackingRead, keep orderRunKeep) (orderTrackingSweepResult, error) {
 	if staleAfter <= 0 {
 		return orderTrackingSweepResult{}, fmt.Errorf("stale-after must be positive")
 	}
@@ -3808,7 +3922,7 @@ func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Tim
 				continue
 			}
 		}
-		if honorRunTimeouts && orderTrackingRunInsideTimeout(run, cutoff) {
+		if keep != nil && keep(run, cutoff) {
 			continue
 		}
 		ids = append(ids, run.ID)
@@ -4652,10 +4766,10 @@ func openSubtreeOlderThan(subtree []beads.Bead, cutoff time.Time) bool {
 // internal/beads/beads.go). The wrapper sleeps for up to attempts*backoff in
 // the worst case.
 func sweepOrphanedOrderTrackingRetry(store beads.Store, attempts int, backoff time.Duration) (int, error) { //nolint:unparam // attempts is configurable for testability
-	return sweepOrphanedOrderTrackingRetryLimit(store, attempts, backoff, 0)
+	return sweepOrphanedOrderTrackingRetryLimit(store, attempts, backoff, 0, nil)
 }
 
-func sweepOrphanedOrderTrackingRetryLimit(store beads.Store, attempts int, backoff time.Duration, limit int) (int, error) { //nolint:unparam // attempts is configurable for testability
+func sweepOrphanedOrderTrackingRetryLimit(store beads.Store, attempts int, backoff time.Duration, limit int, keep func(orders.OrderRun) bool) (int, error) { //nolint:unparam // attempts is configurable for testability
 	if attempts <= 0 {
 		attempts = 1
 	}
@@ -4673,7 +4787,7 @@ func sweepOrphanedOrderTrackingRetryLimit(store beads.Store, attempts int, backo
 			}
 		}
 		var n int
-		n, err = sweepOrphanedOrderTrackingLimit(store, remainingLimit)
+		n, err = sweepOrphanedOrderTrackingLimit(store, remainingLimit, keep)
 		total += n
 		if err == nil {
 			return total, nil

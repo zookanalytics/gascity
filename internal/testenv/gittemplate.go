@@ -101,8 +101,8 @@ func inheritsGitTemplate() bool {
 }
 
 // ensureGitTemplate returns the template directory under root, writing it
-// first if it is not there. What it returns has been verified against
-// gitTemplateEntries, whoever wrote it.
+// first if it is not there and putting back any entries it has lost. What it
+// returns has been verified against gitTemplateEntries, whoever wrote it.
 func ensureGitTemplate(root string) (string, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -118,10 +118,73 @@ func ensureGitTemplate(root string) (string, error) {
 		}
 		return target, nil
 	}
+	err = verifyGitTemplateEntries(target)
+	if err == nil {
+		return target, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := completeGitTemplate(abs, target); err != nil {
+			return "", err
+		}
+	}
 	if err := verifyGitTemplate(target); err != nil {
 		return "", err
 	}
 	return target, nil
+}
+
+// completeGitTemplate puts back the entries of gitTemplateEntries that the
+// template at dir has lost. The template outlives the test run that wrote it,
+// and a temp-dir cleaner deletes old entries one at a time, as macOS's daily
+// tmp_cleaner does in /tmp: first the old files, then the old empty
+// directories.
+//
+// It writes a whole template in a temp dir beside dir and moves each lost entry
+// from there into place, parents before children, so no process sees a
+// half-written file, and callers that complete the same template at once each
+// move in the same content. It checks each entry before it goes on to the next,
+// whether the entry was there, it put the entry back, or another caller did, so
+// it moves an entry only into a directory it has checked is the template's own.
+// It stops at the first entry that is not what the template writes, which the
+// caller's verification then reports. An error means a lost entry could not be
+// put back.
+func completeGitTemplate(root, dir string) (err error) {
+	uid := os.Getuid()
+	if verifyTemplateEntry(dir, gitTemplateEntry{rel: ".", dir: true}, uid) != nil {
+		return nil
+	}
+	tmp, err := os.MkdirTemp(root, filepath.Base(dir)+".tmp-")
+	if err != nil {
+		return fmt.Errorf("cannot put back what the git template %s lost (TEST_TMPDIR, else the temp dir, must be a writable directory): %w", dir, err)
+	}
+	defer func() {
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove the leftover %s yourself: %w", tmp, rmErr))
+		}
+	}()
+	if err := writeGitTemplate(tmp); err != nil {
+		return fmt.Errorf("writing the git template in %s: %w", tmp, err)
+	}
+	for _, e := range gitTemplateEntries {
+		p := filepath.Join(dir, filepath.FromSlash(e.rel))
+		verr := verifyTemplateEntry(p, e, uid)
+		if errors.Is(verr, fs.ErrNotExist) {
+			if err := os.Rename(filepath.Join(tmp, filepath.FromSlash(e.rel)), p); err != nil {
+				// A rename replaces a file or an empty directory, but not a
+				// directory that holds entries, such as an info/ another caller
+				// has just put back. An entry that is there now is checked
+				// like one that was never lost.
+				if _, statErr := os.Lstat(p); statErr != nil {
+					return fmt.Errorf("putting %s back in the git template: %w", p, err)
+				}
+			}
+			verr = verifyTemplateEntry(p, e, uid)
+		}
+		if verr != nil {
+			return nil
+		}
+	}
+	return nil
 }
 
 // installGitTemplate builds the template in a temp dir beside target and

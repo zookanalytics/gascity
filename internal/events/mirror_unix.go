@@ -32,23 +32,3 @@ func mirrorLinkCount(_ *os.File, info os.FileInfo) (uint64, bool) {
 	}
 	return uint64(st.Nlink), true //nolint:unconvert // Nlink is uint16 on darwin
 }
-
-// tryLockMirror takes the exclusive, nonblocking mirror lock at path and
-// returns the function that releases it.
-func tryLockMirror(path string) (func(), error) {
-	lock, err := openLockFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = lock.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, errMirrorLockHeld
-		}
-		return nil, err
-	}
-	return func() {
-		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-		_ = lock.Close()
-	}, nil
-}

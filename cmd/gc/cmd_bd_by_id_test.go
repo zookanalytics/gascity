@@ -2460,6 +2460,7 @@ func TestBdByIDFallThroughVerbsOnResidentAreRefused(t *testing.T) {
 		{[]string{"history", relic.ID}, "history"},
 		{[]string{"children", relic.ID}, "children"},
 		{[]string{"--json", "comments", relic.ID}, "comments"},
+		{[]string{"where", "--json", relic.ID}, "where"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			var stdout, stderr bytes.Buffer

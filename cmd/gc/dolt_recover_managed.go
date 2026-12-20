@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 type managedDoltRecoverReport struct {
@@ -85,11 +87,11 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 			_ = lockFile.Close()
 		}
 	}()
-	locked, err := tryManagedDoltLifecycleLock(lockFile)
+	held, err := tryManagedDoltLifecycleLock(lockFile)
 	if err != nil {
 		return report, err
 	}
-	if !locked {
+	if held == nil {
 		observed, acquired, waitErr := waitForManagedDoltLifecycleOrReady(cityPath, host, port, user, timeout, lockFile, layout, &report)
 		if waitErr != nil {
 			return report, waitErr
@@ -104,12 +106,12 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 			lockFile = nil
 			return report, nil
 		}
-		locked = acquired
+		held = acquired
 	}
-	if !locked {
+	if held == nil {
 		return report, fmt.Errorf("managed dolt lifecycle lock not acquired")
 	}
-	defer releaseManagedDoltLifecycleLock(lockFile)
+	defer releaseManagedDoltLifecycleLock(held)
 	lockFile = nil
 	if err := admitLegacyManagedDoltLifecycle(cityPath); err != nil {
 		return report, err
@@ -351,7 +353,7 @@ func recoverManagedDoltRuntimeStateMatchesRequest(cityPath, requestedPort string
 	return true
 }
 
-func waitForManagedDoltLifecycleOrReady(cityPath, host, port, user string, timeout time.Duration, lockFile *os.File, _ managedDoltRuntimeLayout, report *managedDoltRecoverReport) (bool, bool, error) {
+func waitForManagedDoltLifecycleOrReady(cityPath, host, port, user string, timeout time.Duration, lockFile *os.File, _ managedDoltRuntimeLayout, report *managedDoltRecoverReport) (bool, *filelock.File, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -361,19 +363,19 @@ func waitForManagedDoltLifecycleOrReady(cityPath, host, port, user string, timeo
 			// Only a measured server lets a contended recovery skip the lock;
 			// an unmeasured one may be the server the lock holder is replacing.
 			if ready := observeExistingManagedDoltForRecovery(cityPath, host, port, user, time.Second, report); ready && !report.ReadyInconclusive {
-				return true, false, nil
+				return true, nil, nil
 			}
 			report.ReadyInconclusive = false
 		}
-		locked, err := tryManagedDoltLifecycleLock(lockFile)
+		held, err := tryManagedDoltLifecycleLock(lockFile)
 		if err != nil {
-			return false, false, err
+			return false, nil, err
 		}
-		if locked {
-			return false, true, nil
+		if held != nil {
+			return false, held, nil
 		}
 		if time.Now().After(deadline) {
-			return false, false, fmt.Errorf("timed out waiting for concurrent managed dolt lifecycle to finish")
+			return false, nil, fmt.Errorf("timed out waiting for concurrent managed dolt lifecycle to finish")
 		}
 		time.Sleep(250 * time.Millisecond)
 	}

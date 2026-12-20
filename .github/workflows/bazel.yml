@@ -76,8 +76,13 @@
 #     mode local: lanes execute on the runner with no rbe-cache lookups and
 #     no probes. The id, not the name, so an org rename never flips
 #     upstream into fork mode. Every job that runs in mode local runs on
-#     ubuntu-latest there (a fork has no Blacksmith: its jobs would queue
-#     for a day and never start), Blacksmith only in gastownhall;
+#     ubuntu-24.04 there (a fork has no Blacksmith: its jobs would queue
+#     for a day and never start), Blacksmith only in gastownhall. In mode
+#     local the runner stands in for a worker: it runs the hermetic
+#     toolchain and the tests it links, which load the shared libraries of
+#     the workers' release (the os line of tools/rbe/worker-env.txt). So a
+#     fork's jobs run on that release's label, never on ubuntu-latest,
+#     which GitHub moves to newer releases (scripts/ci_fork_runners_test.go);
 #     Fork PRs into gascity are unaffected (their runs have github.repository
 #     gastownhall/gascity), as is a contributor's own --config=fork-cache;
 #   - a fork run mints at most 4 rbe-fork certificates, one per lane:
@@ -157,8 +162,8 @@ jobs:
   rbe:
     name: execution mode
     # Blacksmith in gastownhall only; a fork repository's own CI has none
-    # (mode local, ubuntu-latest: the header).
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    # (mode local, ubuntu-24.04: the header).
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -498,9 +503,17 @@ jobs:
     # measurements per lane (ga-vnycm2.8, seeded runner cache) took 34-58 s
     # on 2 vCPU, 23-34 s on 4 and 15-19 s on 8. Unit and acceptance are the
     # critical lanes (ga-vnycm2.12). A fork repository's own CI (mode local)
-    # has no Blacksmith: ubuntu-latest.
-    runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    timeout-minutes: 90
+    # has no Blacksmith: ubuntu-24.04 (the header).
+    runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-24.04' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    # In mode local the runner executes every action and test itself, with no
+    # remote cache, and the integration lane runs one test at a time (the
+    # bazel test step below). On a fork's runner, GitHub's standard runner
+    # for a public repository with 4 vCPU, the unit lane takes 100 to 145
+    # minutes, the longer the more its largest actions overlap (the swap step
+    # below). The integration lane takes up to about 70 minutes there. A lane
+    # still running at 240 is hung, and GitHub cancels it. The other modes
+    # keep 90.
+    timeout-minutes: ${{ needs.rbe.outputs.mode == 'local' && 240 || 90 }}
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
@@ -620,6 +633,31 @@ jobs:
             echo "::warning::/usr/local/go exists without bin/go; tests that exec go may fail"
           fi
 
+      # A lane that executes here holds Bazel's server and every action Bazel
+      # runs at once, and Bazel starts as many actions as the runner has CPUs
+      # without knowing how much memory a Go action takes. The unit lane's
+      # largest actions are the compile and the nogo check of
+      # //cmd/gc:gc_test and of its productmetrics_testhook variant, 11 to
+      # 14 GB each. Two of them at once took the lane to 30 GB on a standard
+      # GitHub-hosted runner, which has 16 GB of RAM and a 3 GB swap file. Short
+      # of memory, the runner stalls until GitHub loses it, and the lane
+      # reports nothing. A 24 GB swap file lets such a pair page to the end
+      # instead. A runner that cannot add it removes the file and runs the
+      # lane without it.
+      - name: Swap for locally executed actions
+        if: needs.rbe.outputs.mode == 'cache' || needs.rbe.outputs.mode == 'local' || steps.bazel-fallback.outcome == 'success'
+        run: |
+          swap="$RUNNER_TEMP/bazel-lane.swap"
+          if sudo fallocate -l 24G "$swap" && sudo chmod 600 "$swap" && sudo mkswap "$swap" >/dev/null && sudo swapon "$swap"; then
+            echo "swap: 24 GB at $swap"
+            free -m
+          else
+            # A fallocate that runs out of room keeps the blocks it got, and
+            # they would take the disk the lane needs.
+            rm -f "$swap"
+            echo "::warning title=no swap for this lane::no 24 GB swap file at $swap; the lane's largest actions may run this runner out of memory"
+          fi
+
       # Integration tests drive tmux, lsof and ssh from the host, as
       # on the remote workers (the worker-env manifest pins their versions).
       # Where this lane executes here instead, install them, or those tests
@@ -735,6 +773,16 @@ jobs:
         run: |
           set -o pipefail
           read -r -a args <<<"$CMD"
+          # In mode local the tests run on this job's own runner, which has 4
+          # vCPUs for the integration lane, and Bazel's default runs one test
+          # per CPU. An integration test can run a whole city, with its own
+          # supervisor and Dolt server, and four tests at once there miss the
+          # wall-clock bounds that gc and the tests set. So in mode local the
+          # integration lane runs its tests one at a time. Other lanes and
+          # other modes keep Bazel's default.
+          if [ "$MODE" = local ] && [ "$LANE" = integration ]; then
+            args+=(--local_test_jobs=1)
+          fi
           rc=0
           start=$(date +%s)
           bazel "${args[@]}" \
@@ -1053,7 +1101,7 @@ jobs:
     name: bazel / repo contents cache seed
     needs: rbe
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.rbe.outputs.mode == 'remote' && needs.rbe.outputs.rrc != 'off'
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -1118,7 +1166,7 @@ jobs:
     name: bazel / split-strict alert
     needs: [rbe, lane]
     if: ${{ !cancelled() && github.event_name == 'schedule' && needs.rbe.result == 'success' }}
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       actions: read # this run's jobs, for the split-strict lane's conclusion
@@ -1175,7 +1223,7 @@ jobs:
     name: bazel / realtime alert
     needs: [rbe, lane]
     if: ${{ !cancelled() && github.event_name == 'schedule' && needs.rbe.result == 'success' }}
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       actions: read # this run's jobs, for the realtime lanes' conclusions; the last green nightly
@@ -1248,7 +1296,7 @@ jobs:
     name: bazel / repo contents cache verify
     needs: rbe
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.rbe.outputs.mode == 'remote' && needs.rbe.outputs.rrc != 'off'
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -1339,7 +1387,7 @@ jobs:
     name: bazel / test cache report
     needs: [rbe, lane]
     if: always() && needs.rbe.result == 'success' && needs.rbe.outputs.lanes != '[]'
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1423,7 +1471,7 @@ jobs:
     name: bazel / coverage
     needs: rbe
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.rbe.outputs.mode == 'remote'
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -1571,7 +1619,7 @@ jobs:
   sync-check:
     name: BUILD files in sync
     needs: rbe
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1646,7 +1694,7 @@ jobs:
   worker-host:
     name: rbe worker host
     needs: rbe
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -1784,7 +1832,7 @@ jobs:
     name: bazel test (side-by-side)
     needs: [rbe, lane, sync-check, worker-host]
     if: always()
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: Evaluate

@@ -325,10 +325,12 @@ then exits 0 and the next run continues with what is left. The cap counts
 deletions only; it does not bound how long a run takes.
 
 The controller's watchdog also closes stale open tracking beads, at most every
-30s, independent of this command. It keeps the same in-flight exception with a
-2m window in place of --stale-after, and closes any other open tracking bead
-once it is 2m old. A later config reload does not change a run's recorded
-timeout.
+30s, independent of this command. Unlike this command, it can see which runs
+the controller still has in flight, so it keeps a bead only while its run is
+going: while the controller has the run in flight, or while the exec command
+the bead records is still running and the bead is not yet 2m older than the
+recorded timeout. It closes any other open tracking bead once it is 2m old. A
+later config reload does not change a run's recorded timeout.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
@@ -1061,8 +1063,9 @@ func doOrderRunExecTracked(a orders.Order, cityPath string, cfg *config.City, fr
 	// cooldown clock, matching dispatcher-driven runs (order_dispatch.go) and the
 	// formula path. Without this, a manual `gc order run --rig` is invisible to
 	// the labelOrderTracking history index and the order re-fires every tick
-	// (#3570). The bead records the run's timeout, so the controller's
-	// watchdog keeps it open while the run may still be going.
+	// (#3570). The bead records the run's timeout, and the process its command
+	// runs as once that has started, so the controller's watchdog, which cannot
+	// see this process's runs, keeps it open while the command is still going.
 	run, err := front.CreateRun(scoped, orders.RunOpts{Timeout: orderRunTimeout(a, cfg)})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc order run: creating exec tracking bead for %s: %v\n", scoped, err) //nolint:errcheck // best-effort stderr
@@ -1077,7 +1080,10 @@ func doOrderRunExecTracked(a orders.Order, cityPath string, cfg *config.City, fr
 		}
 	}
 
-	result := doOrderRunExecResult(a, cityPath, cfg, vars, stdout, stderr)
+	started := func(pid int) error {
+		return recordOrderRunProcess(front, run.ID, pid)
+	}
+	result := doOrderRunExecResult(a, cityPath, cfg, vars, started, stdout, stderr)
 	outcome := orders.RunOutcomeExec
 	if result.code != 0 {
 		outcome = orders.RunOutcomeExecFailed
@@ -1094,7 +1100,7 @@ func doOrderRunExecTracked(a orders.Order, cityPath string, cfg *config.City, fr
 
 // doOrderRunExec runs an exec order directly via shell.
 func doOrderRunExec(a orders.Order, cityPath string, cfg *config.City, vars map[string]string, stdout, stderr io.Writer) int {
-	return doOrderRunExecResult(a, cityPath, cfg, vars, stdout, stderr).code
+	return doOrderRunExecResult(a, cityPath, cfg, vars, nil, stdout, stderr).code
 }
 
 type orderRunExecResult struct {
@@ -1112,9 +1118,15 @@ func orderRunTimeout(a orders.Order, cfg *config.City) time.Duration {
 	return effectiveTimeout(a, maxTimeout)
 }
 
-func doOrderRunExecResult(a orders.Order, cityPath string, cfg *config.City, vars map[string]string, stdout, stderr io.Writer) orderRunExecResult {
+// doOrderRunExecResult runs an exec order's command in this process. started,
+// when non-nil, is called with the command's pid once it has started, and an
+// error from it stops the command (withOrderCommandStarted).
+func doOrderRunExecResult(a orders.Order, cityPath string, cfg *config.City, vars map[string]string, started func(pid int) error, stdout, stderr io.Writer) orderRunExecResult {
 	ctx, cancel := withOrderTimeout(context.Background(), orderRunTimeout(a, cfg))
 	defer cancel()
+	if started != nil {
+		ctx = withOrderCommandStarted(ctx, started)
+	}
 
 	target, err := resolveOrderExecTarget(cityPath, cfg, a)
 	if err != nil {

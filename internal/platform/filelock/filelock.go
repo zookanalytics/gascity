@@ -1,5 +1,33 @@
 // Package filelock takes advisory kernel file locks, shared or exclusive,
 // with nonblocking, timeout, and sidecar-file variants.
+//
+// A lock on a file that is only a lock, held as one value from take to
+// release, is taken with [AcquireFile]: the [File] it returns is the held
+// lock, and its Close is the release. [Acquire] returns the lock apart from
+// its file, for a caller that must keep the file: one that reads or writes
+// the locked file, one whose lock lives longer or shorter than its open file,
+// or one that releases in steps of its own. Such a caller releases the lock
+// before it closes the file, for the reason [File] gives.
+//
+// These locks are not held as a [File]:
+//   - internal/session's runtime lease (runtime_lease_unix.go,
+//     runtime_lease_windows.go) reads and writes its locked file.
+//   - internal/events' NUL-tail repair (rotation.go) truncates its locked
+//     file.
+//   - internal/events' sidecar lock and data-file lock (recorder.go) are taken
+//     again for each append, on files that stay open between them.
+//   - internal/beads' sequence-floor directory lock
+//     (sqlite_sequence_floor_lock.go) releases in steps its tests observe.
+//   - test/tmuxtest's HoldAliveSentinel is held for the life of its process.
+//   - internal/storebinding/sqlite's writer reservation holds fcntl OFD
+//     byte-range locks, which this package does not take.
+//   - internal/productmetrics (lock_unix.go) locks a descriptor it opened
+//     behind no-follow checks, and its design restricts what the package
+//     may import.
+//   - internal/connect/tokenrender (write.go) locks directories in device and
+//     inode order under a time budget, through [Acquire].
+//   - internal/storebinding's migration guard (migration_guard_unix.go) pins
+//     its directory's identity and refuses its release while claims are live.
 package filelock
 
 import (
@@ -139,6 +167,49 @@ func (l *Lock) Release() error {
 	}
 	l.released = true
 	return l.release()
+}
+
+// File is an open file this process holds a lock on, taken by [AcquireFile].
+// Its Close is its release: it unlocks the file and then closes it, so the
+// lock is free once Close returns.
+//
+// Closing the file alone would leave the lock held while any child this
+// process forked has yet to exec. On unix the lock belongs to the open file
+// description, which the child's copy of the descriptor shares until its exec
+// closes that copy, so the next acquire, in this process or another, would
+// find the free lock held.
+//
+// A File does not expose its *os.File, so code handed a File can close the
+// file only through Close.
+type File struct {
+	file *os.File
+	lock *Lock
+}
+
+// AcquireFile takes a lock on f, as [Acquire] does, and returns f as a File,
+// whose Close releases the lock and closes f. When it returns an error, f is
+// left open: the caller closes it, or tries again.
+func AcquireFile(f *os.File, opts Options) (*File, error) {
+	lock, err := Acquire(f, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &File{file: f, lock: lock}, nil
+}
+
+// Fd returns the file's descriptor, as [os.File.Fd] does.
+func (f *File) Fd() uintptr {
+	return f.file.Fd()
+}
+
+// Close releases the lock and then closes the file. A second Close returns
+// the file's error for closing it twice, and Close on a nil File returns
+// [os.ErrInvalid], as [os.File.Close] does.
+func (f *File) Close() error {
+	if f == nil {
+		return os.ErrInvalid
+	}
+	return errors.Join(f.lock.Release(), f.file.Close())
 }
 
 // With acquires a lock for fn and releases it before returning.

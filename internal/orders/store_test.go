@@ -98,6 +98,83 @@ func TestRunFromTrackingBeadReadsUnusableRunTimeoutAsNone(t *testing.T) {
 	}
 }
 
+// TestSetProcessRecordsTheProcessARunsCommandRunsAs proves SetProcess writes
+// the process an exec run's command runs as onto its tracking bead in one
+// metadata write, and the stale sweep's read decodes it back.
+func TestSetProcessRecordsTheProcessARunsCommandRunsAs(t *testing.T) {
+	st, rec := recordingOrdersStore()
+
+	run, err := st.CreateRun("rig/agent", RunOpts{Timeout: 5 * time.Minute})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if run.Process != (RunProcess{}) {
+		t.Errorf("created run Process = %+v, want none before the command starts", run.Process)
+	}
+	process := RunProcess{PID: 4242, Start: "1795923451123456789"}
+	if err := st.SetProcess(run.ID, process); err != nil {
+		t.Fatalf("SetProcess: %v", err)
+	}
+	calls := rec.CallsForOp("SetMetadata")
+	if len(calls) != 1 {
+		t.Fatalf("SetProcess made %d SetMetadata calls, want 1", len(calls))
+	}
+	if calls[0].ID != run.ID || calls[0].Key != "order_run_process" || calls[0].Value != "4242:1795923451123456789" {
+		t.Errorf("SetProcess wrote %s %s=%q, want %s order_run_process=%q", calls[0].ID, calls[0].Key, calls[0].Value, run.ID, "4242:1795923451123456789")
+	}
+
+	stale, err := st.StaleOpenRuns(run.CreatedAt)
+	if err != nil {
+		t.Fatalf("StaleOpenRuns: %v", err)
+	}
+	if len(stale) != 1 || stale[0].ID != run.ID {
+		t.Fatalf("StaleOpenRuns = %+v, want only %s", stale, run.ID)
+	}
+	if stale[0].Process != process {
+		t.Errorf("stored run Process = %+v, want %+v", stale[0].Process, process)
+	}
+}
+
+// TestSetProcessRefusesAProcessItCannotRecord proves SetProcess writes nothing
+// for a process with no pid or no start identity: such a record would name no
+// process, or one a later process given the same pid would pass for.
+func TestSetProcessRefusesAProcessItCannotRecord(t *testing.T) {
+	st, rec := recordingOrdersStore()
+	run, err := st.CreateRun("rig/agent", RunOpts{})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	for _, process := range []RunProcess{{}, {PID: 4242}, {Start: "1795923451123456789"}, {PID: -1, Start: "1795923451123456789"}} {
+		if err := st.SetProcess(run.ID, process); err == nil {
+			t.Errorf("SetProcess(%+v) = nil, want an error", process)
+		}
+	}
+	if calls := rec.CallsForOp("SetMetadata"); len(calls) != 0 {
+		t.Errorf("refused SetProcess calls wrote %d metadata values, want none", len(calls))
+	}
+}
+
+// TestRunFromTrackingBeadReadsUnusableRunProcessAsNone proves a recorded run
+// process that does not name a pid and a start identity decodes as no process,
+// the same as a bead that records none.
+func TestRunFromTrackingBeadReadsUnusableRunProcessAsNone(t *testing.T) {
+	for _, value := range []string{"", "4242", "4242:", ":1795923451123456789", "pid:1795923451123456789", "0:1795923451123456789", "-7:1795923451123456789"} {
+		b := beads.Bead{
+			ID:       "gc-42",
+			Status:   "open",
+			Labels:   []string{"order-tracking", "order-run:rig/agent"},
+			Metadata: map[string]string{"order_run_process": value},
+		}
+		run, ok := RunFromTrackingBead(b)
+		if !ok {
+			t.Fatalf("RunFromTrackingBead(order_run_process=%q) ok = false, want true", value)
+		}
+		if run.Process != (RunProcess{}) {
+			t.Errorf("RunFromTrackingBead(order_run_process=%q) Process = %+v, want none", value, run.Process)
+		}
+	}
+}
+
 // TestCreateRunWithTriggerEnvFailedOutcome proves the pre-dispatch failure path
 // adds the trigger-env-failed label, matching order_dispatch.go:559.
 func TestCreateRunWithTriggerEnvFailedOutcome(t *testing.T) {

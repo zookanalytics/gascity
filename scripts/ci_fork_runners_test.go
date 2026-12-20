@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -34,17 +35,8 @@ const forkOwnerID = "1"
 // runs-on that reads the runner-policy job's outputs is runner_policy.py's
 // choice, which test_runner_policy.py covers.
 func TestForkPullRequestWorkflowsGetGitHubHostedRunners(t *testing.T) {
-	root := repoRoot(t)
-	var paths []string
-	for _, pattern := range []string{"*.yml", "*.yaml"} {
-		matches, err := filepath.Glob(filepath.Join(root, ".github", "workflows", pattern))
-		if err != nil {
-			t.Fatal(err)
-		}
-		paths = append(paths, matches...)
-	}
 	var pullRequestWorkflows int
-	for _, path := range paths {
+	for _, path := range workflowPaths(t, repoRoot(t)) {
 		name := filepath.Base(path)
 		body, err := os.ReadFile(path)
 		if err != nil {
@@ -76,6 +68,143 @@ func TestForkPullRequestWorkflowsGetGitHubHostedRunners(t *testing.T) {
 	}
 }
 
+// setupBazelAction is the local action a job that runs Bazel sets it up with.
+const setupBazelAction = "./.github/actions/setup-bazel"
+
+// TestForkBazelJobsRunOnTheWorkersRelease pins the runner a fork gives a job
+// that runs Bazel. A fork's own CI runs the hermetic toolchain and the tests
+// it links on that runner, in place of an rbe-west worker (bazel.yml's mode
+// local, review-formulas' shard), and they load the shared libraries of the
+// workers' release, the os line of tools/rbe/worker-env.txt. A label that
+// names no release, such as ubuntu-latest, moves to a newer release when
+// GitHub moves it, and the job then fails to link or to load its tests'
+// libraries. So every job with a setup-bazel step must resolve under a fork's
+// owner, whatever values its other inputs take, to the GitHub-hosted label
+// of the workers' release.
+func TestForkBazelJobsRunOnTheWorkersRelease(t *testing.T) {
+	root := repoRoot(t)
+	want := workersReleaseRunner(t, root)
+	var bazelJobs int
+	for _, path := range workflowPaths(t, root) {
+		name := filepath.Base(path)
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Jobs map[string]struct {
+				RunsOn yaml.Node `yaml:"runs-on"`
+				Steps  []struct {
+					Uses string `yaml:"uses"`
+				} `yaml:"steps"`
+			} `yaml:"jobs"`
+		}
+		if err := yaml.Unmarshal(body, &doc); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, id := range slices.Sorted(maps.Keys(doc.Jobs)) {
+			job := doc.Jobs[id]
+			runsBazel := false
+			for _, step := range job.Steps {
+				runsBazel = runsBazel || step.Uses == setupBazelAction
+			}
+			if !runsBazel {
+				continue
+			}
+			bazelJobs++
+			for _, value := range runsOnValues(job.RunsOn) {
+				labels, err := forkRunsOnLabels(value)
+				if err != nil {
+					t.Errorf("%s jobs.%s.runs-on %q: %v", name, id, value, err)
+					continue
+				}
+				for _, label := range labels {
+					if label != want {
+						t.Errorf("%s jobs.%s.runs-on %q resolves to %q in a fork, want %s, the workers' release (%s)", name, id, value, label, want, rbeWorkerEnvManifest)
+					}
+				}
+			}
+		}
+	}
+	if bazelJobs == 0 {
+		t.Fatalf("no job uses %s; the walk is broken", setupBazelAction)
+	}
+}
+
+// workersReleaseRunner returns the GitHub-hosted label of the rbe-west
+// workers' release, ubuntu-<version> for the manifest's line
+// "os ubuntu <version>".
+func workersReleaseRunner(t *testing.T, root string) string {
+	t.Helper()
+	for _, line := range strings.Split(readFile(t, root, rbeWorkerEnvManifest), "\n") {
+		if version, ok := strings.CutPrefix(line, "os ubuntu "); ok {
+			return "ubuntu-" + version
+		}
+	}
+	t.Fatalf("%s has no os ubuntu line", rbeWorkerEnvManifest)
+	return ""
+}
+
+// forkRunsOnLabels returns, sorted, every label a runs-on value resolves to
+// under a fork's owner, over every combination of its other inputs.
+func forkRunsOnLabels(value string) ([]string, error) {
+	contexts, err := runsOnContexts(value)
+	if err != nil {
+		return nil, err
+	}
+	var labels []string
+	for _, ctx := range contexts {
+		ctx[blacksmithOwnerInput] = forkOwnerID
+		label, err := resolveRunsOn(value, ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(labels, label) {
+			labels = append(labels, label)
+		}
+	}
+	slices.Sort(labels)
+	return labels, nil
+}
+
+func TestForkRunsOnLabels(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  []string
+	}{
+		{"ubuntu-24.04", []string{"ubuntu-24.04"}},
+		{"${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}", []string{"ubuntu-24.04"}},
+		{"${{ github.repository_owner_id != '255961667' && 'ubuntu-24.04' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}", []string{"ubuntu-24.04"}},
+		// A label that moves with GitHub is reported as written.
+		{"${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}", []string{"ubuntu-latest"}},
+		// Another input picks between two fork labels: both are reported.
+		{"${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || needs.gate.outputs.mode == 'remote' && 'ubuntu-24.04' || 'ubuntu-latest' }}", []string{"ubuntu-24.04", "ubuntu-latest"}},
+	} {
+		got, err := forkRunsOnLabels(tc.value)
+		if err != nil {
+			t.Errorf("forkRunsOnLabels(%q): %v", tc.value, err)
+			continue
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("forkRunsOnLabels(%q) = %q, want %q", tc.value, got, tc.want)
+		}
+	}
+}
+
+// workflowPaths returns every workflow file under root's .github/workflows.
+func workflowPaths(t *testing.T, root string) []string {
+	t.Helper()
+	var paths []string
+	for _, pattern := range []string{"*.yml", "*.yaml"} {
+		matches, err := filepath.Glob(filepath.Join(root, ".github", "workflows", pattern))
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, matches...)
+	}
+	return paths
+}
+
 // blacksmithRunsOnProblem resolves a runs-on value that names a Blacksmith
 // label under every combination of its inputs, once with blacksmithOwnerInput
 // set to a fork's owner and once to gastownhallOwnerID. It reports a
@@ -86,25 +215,12 @@ func blacksmithRunsOnProblem(value string) error {
 	if !strings.Contains(value, "blacksmith-") {
 		return nil
 	}
-	inputs, literals, err := runsOnInputs(value)
+	contexts, err := runsOnContexts(value)
 	if err != nil {
 		return err
 	}
-	combinations := 1
-	for range inputs {
-		combinations *= len(literals) + 1
-		if combinations > 1<<16 {
-			return fmt.Errorf("reads %d inputs, too many to check every combination", len(inputs))
-		}
-	}
 	reachesBlacksmith := false
-	for n := range combinations {
-		ctx := map[string]string{}
-		for i, rest := 0, n; i < len(inputs); i, rest = i+1, rest/(len(literals)+1) {
-			if choice := rest % (len(literals) + 1); choice > 0 {
-				ctx[inputs[i]] = literals[choice-1]
-			}
-		}
+	for _, ctx := range contexts {
 		ctx[blacksmithOwnerInput] = forkOwnerID
 		label, err := resolveRunsOn(value, ctx)
 		if err != nil {
@@ -159,6 +275,114 @@ func TestBlacksmithRunsOnProblem(t *testing.T) {
 	}
 }
 
+// TestForkIntegrationLaneRunsOneTestAtATime pins how bazel.yml's lane job
+// runs the integration lane in mode local. Its bazel test step passes
+// --local_test_jobs=1 there and to no other lane or mode, and the job's
+// timeout-minutes is longer there than for the integration lane in any other
+// mode. The job's comments say why. The step runs with a stub bazel for each lane a dispatch
+// starts in each mode.
+func TestForkIntegrationLaneRunsOneTestAtATime(t *testing.T) {
+	wf := readMultiLaneWorkflow(t)
+	var step *multiLaneStep
+	for i, s := range wf.Jobs["lane"].Steps {
+		if s.ID == "test" {
+			step = &wf.Jobs["lane"].Steps[i]
+		}
+	}
+	if step == nil {
+		t.Fatal("bazel.yml's lane job has no test step")
+	}
+	var limits struct {
+		Jobs map[string]struct {
+			TimeoutMinutes string `yaml:"timeout-minutes"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, repoRoot(t), bazelMultiLaneWorkflow)), &limits); err != nil {
+		t.Fatal(err)
+	}
+	lanes := multiLaneRBEStep(t, wf, "lanes")
+	integrationLimit, elsewhereLimit := 0, 0
+	for _, mode := range multiLaneModes {
+		raw, _, out, err := multiLaneLanesFull(t, lanes.Run, "workflow_dispatch", mode, "false", "")
+		if err != nil {
+			t.Fatalf("mode %s: Lanes step: %v\n%s", mode, err, out)
+		}
+		var entries []map[string]any
+		if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+			t.Fatalf("mode %s: lanes %q: %v", mode, raw, err)
+		}
+		sawIntegration := false
+		for _, entry := range entries {
+			lane, _ := entry["lane"].(string)
+			local := mode == "local" && lane == "integration"
+			sawIntegration = sawIntegration || lane == "integration"
+			ctx := map[string]any{
+				"matrix.lane":            lane,
+				"matrix.cmd":             entry["cmd"],
+				"matrix.evidence-only":   entry["evidence-only"],
+				"needs.rbe.outputs.mode": mode,
+			}
+			minutes, err := strconv.Atoi(interpolateGHTyped(t, limits.Jobs["lane"].TimeoutMinutes, ctx))
+			if err != nil {
+				t.Fatalf("mode %s, lane %s: lane job timeout-minutes %q: %v", mode, lane, limits.Jobs["lane"].TimeoutMinutes, err)
+			}
+			if local {
+				integrationLimit = minutes
+			} else if lane == "integration" {
+				elsewhereLimit = max(elsewhereLimit, minutes)
+			}
+
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			argv := filepath.Join(dir, "argv")
+			stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$BAZEL_STUB_ARGV\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "bazel"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env := map[string]string{
+				"PATH":                bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"BAZEL_STUB_ARGV":     argv,
+				"RUNNER_TEMP":         dir,
+				"GITHUB_STEP_SUMMARY": filepath.Join(dir, "summary"),
+			}
+			for k, v := range step.Env {
+				env[k] = interpolateGHTyped(t, v, ctx)
+			}
+			if out, err := runWorkflowStepScript(t, dir, step.Run, env); err != nil {
+				t.Fatalf("mode %s, lane %s: the test step: %v\n%s", mode, lane, err, out)
+			}
+			body, err := os.ReadFile(argv)
+			if err != nil {
+				t.Fatalf("mode %s, lane %s: the test step did not run bazel: %v", mode, lane, err)
+			}
+			var jobs []string
+			for _, arg := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+				if strings.HasPrefix(arg, "--local_test_jobs") {
+					jobs = append(jobs, arg)
+				}
+			}
+			var want []string
+			if local {
+				want = []string{"--local_test_jobs=1"}
+			}
+			if !slices.Equal(jobs, want) {
+				t.Errorf("mode %s, lane %s: the test step passes %q to bazel, want %q", mode, lane, jobs, want)
+			}
+		}
+		if mode == "local" && !sawIntegration {
+			t.Errorf("mode local: a dispatch starts no integration lane (lanes %s), so this test checks nothing there", raw)
+		}
+	}
+	if elsewhereLimit == 0 {
+		t.Error("no mode but local starts the integration lane, so this test compares its limit with nothing")
+	} else if integrationLimit <= elsewhereLimit {
+		t.Errorf("lane job timeout-minutes: %d for the integration lane in mode local, up to %d for it in the other modes; one test at a time takes the lane longer, so mode local needs the longer limit", integrationLimit, elsewhereLimit)
+	}
+}
+
 // workflowTriggeredBy reports whether a workflow's `on` names any of events,
 // in its string, list or mapping form.
 func workflowTriggeredBy(on yaml.Node, events ...string) bool {
@@ -203,6 +427,34 @@ func runsOnValues(node yaml.Node) []string {
 	return nil
 }
 
+// runsOnContexts returns a context for every combination of the inputs value
+// reads, each input unset or set to one of the literals value compares with.
+// blacksmithOwnerInput is left for the caller to set.
+func runsOnContexts(value string) ([]map[string]string, error) {
+	inputs, literals, err := runsOnInputs(value)
+	if err != nil {
+		return nil, err
+	}
+	combinations := 1
+	for range inputs {
+		combinations *= len(literals) + 1
+		if combinations > 1<<16 {
+			return nil, fmt.Errorf("reads %d inputs, too many to check every combination", len(inputs))
+		}
+	}
+	contexts := make([]map[string]string, 0, combinations)
+	for n := range combinations {
+		ctx := map[string]string{}
+		for i, rest := 0, n; i < len(inputs); i, rest = i+1, rest/(len(literals)+1) {
+			if choice := rest % (len(literals) + 1); choice > 0 {
+				ctx[inputs[i]] = literals[choice-1]
+			}
+		}
+		contexts = append(contexts, ctx)
+	}
+	return contexts, nil
+}
+
 // runsOnInputs returns the context values every ${{ }} in value reads, other
 // than blacksmithOwnerInput, and the string literals it compares them with.
 func runsOnInputs(value string) (inputs, literals []string, err error) {
@@ -245,4 +497,78 @@ func resolveRunsOn(value string, ctx map[string]string) (string, error) {
 		return ghString(v)
 	})
 	return resolved, firstErr
+}
+
+// TestForkReviewFormulaTestsRunOneAtATime pins how review-formulas.yml's
+// review-formulas-shard job runs its tests in each mode. The job's bazel test
+// step passes --local_test_jobs=1 in mode local and leaves modes cache and
+// remote at Bazel's default, and the job's timeout-minutes is longest in mode
+// local. The job's comments say why.
+func TestForkReviewFormulaTestsRunOneAtATime(t *testing.T) {
+	const job = "review-formulas-shard"
+	wf := readCriticalPathWorkflow(t, "review-formulas.yml")
+	var step *ciCriticalPathStep
+	for i, s := range wf.Jobs[job].Steps {
+		if strings.Contains(s.Run, "bazel test --config=ci --config=integration-review-formulas") {
+			step = &wf.Jobs[job].Steps[i]
+		}
+	}
+	if step == nil {
+		t.Fatalf("review-formulas.yml's %s job has no bazel test step", job)
+	}
+	var limits struct {
+		Jobs map[string]struct {
+			TimeoutMinutes string `yaml:"timeout-minutes"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, repoRoot(t), ".github/workflows/review-formulas.yml")), &limits); err != nil {
+		t.Fatal(err)
+	}
+	limit := map[string]int{}
+	for _, mode := range []string{"local", "cache", "remote"} {
+		ctx := map[string]string{"needs.gate.outputs.mode": mode}
+		minutes, err := strconv.Atoi(interpolateGH(t, limits.Jobs[job].TimeoutMinutes, ctx))
+		if err != nil {
+			t.Fatalf("mode %s: %s job timeout-minutes %q: %v", mode, job, limits.Jobs[job].TimeoutMinutes, err)
+		}
+		limit[mode] = minutes
+
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "bin")
+		if err := os.Mkdir(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		argv := filepath.Join(dir, "argv")
+		stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$BAZEL_STUB_ARGV\"\n"
+		if err := os.WriteFile(filepath.Join(bin, "bazel"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env := map[string]string{
+			"PATH":            bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"BAZEL_STUB_ARGV": argv,
+		}
+		for k, v := range step.Env {
+			env[k] = interpolateGH(t, v, ctx)
+		}
+		if out, err := runWorkflowStepScript(t, dir, step.Run, env); err != nil {
+			t.Fatalf("mode %s: %s step: %v\n%s", mode, step.Name, err, out)
+		}
+		body, err := os.ReadFile(argv)
+		if err != nil {
+			t.Fatalf("mode %s: %s step did not run bazel: %v", mode, step.Name, err)
+		}
+		var jobs []string
+		for _, arg := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+			if strings.HasPrefix(arg, "--local_test_jobs") {
+				jobs = append(jobs, arg)
+			}
+		}
+		want := map[string][]string{"local": {"--local_test_jobs=1"}}[mode]
+		if !slices.Equal(jobs, want) {
+			t.Errorf("mode %s: %s step passes %q to bazel, want %q", mode, step.Name, jobs, want)
+		}
+	}
+	if limit["local"] <= max(limit["cache"], limit["remote"]) {
+		t.Errorf("%s job timeout-minutes: mode local %d, cache %d, remote %d; mode local runs the tests one at a time and needs the longest limit", job, limit["local"], limit["cache"], limit["remote"])
+	}
 }
