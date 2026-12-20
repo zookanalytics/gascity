@@ -118,7 +118,17 @@ edits the reconciler's own state. Each exclusion is dropped when the argv
 already names what it would hide ("--type session", "--label
 order-tracking") or already excludes it. The label exclusion is also
 dropped when "--skip-labels" is set, which bd will not combine with
-"--exclude-label". "heartbeat
+"--exclude-label". A filter that bd reads as one comma-separated value,
+"--status" on "list" (or its alias "--state"), "search" and "human list",
+or "--id" on "list" and "count", also gets one flag that carries all of its
+values when the argv gives it more than once with different values, none
+of them empty: "search crash --status=open --status=in_progress" reaches bd
+with "--status=open,in_progress" added. bd keeps the last value of a
+repeated flag on "search", "human list" and "count", so without the added
+flag the read would match one value and exit 0. "list" reads a repeated
+"--status", "--state" or "--id" as all of its values, so there the added
+flag changes the rows only when "--status" and "--state" are both given:
+bd reads "--state" only when "--status" is empty. "heartbeat
 <issue-id>" forwards to bd's native heartbeat, which refreshes the claim's
 lease and fails loudly when the caller no longer owns it. "show <id>
 --watch" (or "show --current --watch", or the "view" alias) is served by gc
@@ -504,6 +514,11 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// order-tracking beads, which bd would otherwise list as claimable work.
 	// See bd_ready_internal.go.
 	bdArgs = rewriteBdReadyInternalArgs(bdArgs)
+
+	// A comma-list filter given more than once (`search crash --status=open
+	// --status=in_progress`) gets one flag carrying all of its values, which
+	// bd can otherwise narrow to one with exit 0. See bd_repeated_filter.go.
+	bdArgs = rewriteBdRepeatedFilterArgs(bdArgs)
 
 	// Refuse a dropped --set-metadata pair before any store work, so nothing is
 	// written and the exit code is honest. bd applies the subset and exits 0.
@@ -1207,18 +1222,60 @@ func extractRigFlag(args []string) (string, []string) {
 	return rigName, rest
 }
 
-// extractBdDirectoryFlag returns the -C / --directory value from bd passthrough
-// args, or "" if not present. The flag is left in args so bd itself still sees it.
+// extractBdDirectoryFlag returns the directory bd's -C / --directory flag
+// names in bd passthrough args, or "" when bd reads none. bd opens that
+// directory's store in place of the one gc pins through BEADS_DIR (bd's
+// applyChangeDirSelection), so the value comes from bd's own parse: args is
+// resolved as each pinned inventory resolves it, and pflag keeps the last
+// value given. Every spelling pflag takes counts, such as -C<dir>, -C=<dir>
+// and a run of shorthands that ends in C, and a -C that is another flag's
+// value, as in `--actor -C x`, does not. A blank value names no directory,
+// because bd ignores it. A build that rejects the argv reads none, because bd
+// exits on it before it changes directory, and the first pinned build that
+// reads a directory answers. The flag stays in args, so bd itself still reads
+// it.
 func extractBdDirectoryFlag(args []string) string {
-	for i := 0; i < len(args); i++ {
-		switch {
-		case (args[i] == "-C" || args[i] == "--directory") && i+1 < len(args):
-			return args[i+1]
-		case strings.HasPrefix(args[i], "--directory="):
-			return strings.TrimPrefix(args[i], "--directory=")
+	if !bdArgsMayNameDirectory(args) {
+		return ""
+	}
+	for _, inv := range bdflags.Inventories() {
+		res, err := inv.Resolve(args)
+		if err != nil {
+			continue
+		}
+		if dirs := res.Flags["--directory"]; len(dirs) > 0 && strings.TrimSpace(dirs[len(dirs)-1]) != "" {
+			return dirs[len(dirs)-1]
 		}
 	}
 	return ""
+}
+
+// bdArgsMayNameDirectory is the cheap pre-check that keeps an argv from paying
+// for an inventory resolve when no token could set bd's -C. pflag sets it only
+// from a token that starts with --directory, or from a single-dash run of
+// shorthands that holds the shorthand a pinned build gives the root's
+// directory flag.
+func bdArgsMayNameDirectory(args []string) bool {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "--directory") {
+			return true
+		}
+		if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+			continue
+		}
+		for _, inv := range bdflags.Inventories() {
+			root := inv.Command("")
+			if root == nil {
+				continue
+			}
+			for _, f := range root.Persistent {
+				if f.Name == "directory" && f.Shorthand != "" && strings.Contains(arg[1:], f.Shorthand) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // resolveBdScopeTarget determines the canonical scope root for a bd command.
