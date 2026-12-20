@@ -34,14 +34,18 @@
 # made before that hand-off, such as its claim of the bead before someone
 # moved it away and back, does not count.
 #
-# Each run nudges each target once, naming every bead handed to it since
-# the previous run, with `--delivery queue`, which never waits on a turn.
-# A hand-off a run could not deliver, because its nudge or the session read
-# failed or the run was killed at its timeout, waits for the next run. The
-# order's trigger (orders/nudge-on-route.toml) starts a run only at a later
-# bead event, so in a quiet city the hand-off waits for one. Until then the
-# run that could not deliver it is on record: a failed nudge or session
-# read as a partial outcome, a killed run as a failed one.
+# Each run sends one nudge for each name its pending hand-offs use, naming
+# every bead handed over under that name since the previous run, with
+# `--delivery queue`, which never waits on a turn. A hand-off uses the name
+# the bead gave, so a session handed two beads under two of its names in one
+# run, such as its name in one bead's route and its id in the other's
+# assignee, gets one nudge under each name. A hand-off a run could not
+# deliver, because its nudge or the session read failed or the run was
+# killed at its timeout, waits for the next run. The order's trigger
+# (orders/nudge-on-route.toml) starts a run only at a later bead event, so
+# in a quiet city the hand-off waits for one. Until then the run that could
+# not deliver it is on record: a failed nudge or session read as a partial
+# outcome, a killed run as a failed one.
 #
 # Runs as an exec order (no LLM, no agent, no wisp).
 set -euo pipefail
@@ -355,5 +359,5 @@ if [ "$FAILED" -gt 0 ]; then
     echo "nudge-on-route: $FAILED nudge(s) failed; their hand-offs stay pending for the next run" >&2
 fi
 if [ "$NUDGED" -gt 0 ] || [ -n "$SKIPPED" ]; then
-    echo "nudge-on-route: nudged $NUDGED session(s)${SKIPPED:+; hand-offs not nudged: $SKIPPED}"
+    echo "nudge-on-route: sent $NUDGED nudge(s)${SKIPPED:+; hand-offs not nudged: $SKIPPED}"
 fi

@@ -486,7 +486,7 @@ func TestNudgeOnRouteNudgesOnlySessions(t *testing.T) {
 	if len(r.state().Pending) != 0 {
 		t.Fatalf("pending = %+v, want none: every skipped hand-off is dropped", r.state().Pending)
 	}
-	if !strings.Contains(out, "nudged 1 session(s)") {
+	if !strings.Contains(out, "sent 1 nudge(s)") {
 		t.Fatalf("summary does not report the run:\n%s", out)
 	}
 }
