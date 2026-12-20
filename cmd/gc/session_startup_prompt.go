@@ -166,8 +166,9 @@ func cliLaunchHints(cityPath string, cfg *config.City) session.LaunchHints {
 // managerStartContinuesConversation reports whether a session Manager start
 // of the session described by info continues a conversation: a key to resume,
 // which a committed start (started_config_hash) vouches for with no
-// conversation reset pending, as the worker's start command reads it
-// (worker.SessionHandle). Any other start begins a new conversation.
+// conversation reset pending, as the worker handle's start command reads it
+// (unlaunchedSessionKey in internal/worker). Any other start begins a new
+// conversation.
 func managerStartContinuesConversation(info session.Info) bool {
 	return strings.TrimSpace(info.SessionKey) != "" &&
 		strings.TrimSpace(info.StartedConfigHash) != "" &&
