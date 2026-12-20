@@ -37,79 +37,12 @@ design: cities that reuse warm workers were told to *"introduce orders that
 trigger on new beads being created and manually nudge the workers in the warm
 set"*). A session reads its hook only in a turn, so an idle session does not
 learn of a bead handed to it until something gives it one. This order tells
-the session once for each hand-off.
+the session once for each hand-off: each time a bead's assignee or route comes
+to name it, whoever wrote the change.
 
-**What a hand-off is.** A bead's `assignee` or `metadata.gc.routed_to` comes to
-name a target it named neither of before, whoever wrote it. The order wakes on
-`bead.created` and `bead.updated` (`on = "bead.created,bead.updated"`), so a
-bead created already handed over counts too. Its script reads `bead.created`,
-`bead.updated`, `bead.closed` and `bead.deleted` events oldest first, in either
-payload shape (`payload.bead` from the API, a flat `payload` from the local
-fallback), and keeps the assignee and route each open bead last showed. An
-event that leaves both as they were nudges nobody: a refresh, the holder's
-claim, an edit, a close. A bead handed to A, then to B, then back to A draws a
-nudge each time. Nothing about the bead's readiness or the target's other work
-is read, so a bead handed over before it can be worked still draws its one
-nudge.
-
-A write made outside gc, such as a bare `bd update --assignee`, emits no event
-as it lands. It reaches the event log when the controller's bead cache sees
-the row change, as a `bead.updated` whose actor is `cache-reconcile`; the
-comment on `beadEventHookNames` in `cmd/gc/hooks.go` says when that is.
-
-**Who is nudged.** Only a session: the target must be the id, name or alias of
-a session `gc session list` reports.
-
-- A route to a pool names the pool, which no session is called, so it nudges
-  none of the pool's members. The pool starts or frees a member for the bead
-  itself. A bead assigned to one member nudges that member.
-- A session with no provider, such as a control dispatcher, takes no prompt
-  and is not nudged. Neither is a target that is no session, such as a person
-  or a session not created yet.
-- A target that wrote one of the bead's events showing itself as the holder,
-  such as its own claim, already knows and is not nudged.
-
-**Delivery.** Each run nudges each target once, naming every bead handed to it
-since the previous run:
-`gc session nudge <target> "<beads> handed to you: <message>" --delivery queue`.
-Queue delivery never waits on a turn. An idle session gets the nudge at once
-and a busy one at its next boundary. A session that is not running gets it
-when it next starts, if the nudge queue still holds it.
-
-**State.** Both files live in `$GC_PACK_STATE_DIR`, which resolves per city
-and pack, so multi-city installs never cross-pollinate:
-
-- `nudge-on-route-seq` holds the highest event seq read (one integer). Each
-  run reads only the events above it.
-- `nudge-on-route-state.json` holds `beads`, the assignee and route of each
-  open handed-over bead, and `pending`, the hand-offs not nudged yet.
-
-A run saves its hand-offs as pending before it moves the mark, and saves again
-after each target's nudge, so a run killed at the order's timeout loses
-nothing. A nudge that fails, or a run whose `gc session list` fails, leaves
-the hand-offs pending for the next run, until the bead is handed elsewhere or
-closes. A bead leaves `beads` when it closes, is deleted or holds no target,
-or once it has shown no event for the retention window. A state that is
-missing (the first run, or a lost file) treats each handed-over bead its read
-shows as a new hand-off.
-
-**Reads.** The controller fires this order on its own cadence, with no promise
-about the gap between fires. Each run with a mark reads the fast window. City
-event seqs are contiguous, so when that read's lowest seq is above the mark
-plus one, events were missed and the run re-reads the catch-up window. That is
-also the first run's read. If even the catch-up read starts above the mark,
-or the event seq went backwards (a log reset), the run declares a `partial`
-outcome, which the controller records as `order.skipped`, and carries on. A
-failed `gc events` read leaves the mark untouched.
-
-**Configuration** (all optional, via `[order.env]` or the controller env):
-
-| Variable | Default | Meaning |
-| -------- | ------- | ------- |
-| `GC_NUDGE_ON_ROUTE_LOOKBACK` | `2m` | Fast window, read on every run with a mark |
-| `GC_NUDGE_ON_ROUTE_MAX_LOOKBACK` | `1h` | Catch-up window: first run, after a gap, after a log reset. `GC_NUDGE_ON_ROUTE_WINDOW` is its earlier name |
-| `GC_NUDGE_ON_ROUTE_RETENTION` | `720h` | How long a handed-over bead with no event stays in the state (Ns/Nm/Nh); at least the catch-up window |
-| `GC_NUDGE_ON_ROUTE_MESSAGE` | `check for assigned work` | The nudge's text after the list of beads |
+What counts as a hand-off, which targets are nudged and how, the state the
+order keeps and the settings it reads are documented in its script,
+`assets/scripts/nudge-on-route.sh`.
 
 ## `cascade-nudge-on-blocker-close`
 

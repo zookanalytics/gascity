@@ -10,48 +10,24 @@
 #
 # A hand-off is a bead's assignee or metadata.gc.routed_to coming to name a
 # target it named neither of before, whoever wrote it: gc's own writes, a
-# write made with bd outside gc, a bead created already handed over. The
-# script reads bead.created, bead.updated, bead.closed and bead.deleted
-# events oldest first and keeps, per open bead, the assignee and route it
-# last saw. A later event that leaves both as they were is no hand-off, so a
-# refresh, a status change or a close nudges nobody. A closed or deleted
-# bead is forgotten. Nothing about the bead's readiness or the target's
-# other work is read: a hand-off draws its one nudge whether or not the bead
-# can be worked yet.
+# write made with bd outside gc, a bead created already handed over. A
+# later event that leaves both as they were is no hand-off, so a refresh, a
+# status change or a close nudges nobody. Nothing about the bead's readiness
+# or the target's other work is read: a hand-off draws its one nudge whether
+# or not the bead can be worked yet.
 #
-# Only a session is nudged: the target must be the id, name or alias of a
-# session `gc session list` reports. A pool's route names the pool, which no
-# session is called, so it nudges none of the pool's members; the pool
-# starts or frees a member for the bead itself. A bead assigned to one
-# member nudges that member. A session with no provider (a program such as
-# a control dispatcher, which takes no prompt) is not nudged, nor is a
-# target that is no session at all. A target that wrote one of the bead's
-# events showing it as the holder (its own claim or create) already knows.
+# Only a session is nudged: the target must be one of the names under which
+# a session's hook finds its work (see the session index below). A pool's
+# route names the pool, which no session is called, so it nudges none of
+# the pool's members; the pool starts or frees a member for the bead
+# itself. A bead assigned to one member nudges that member. A session with
+# no provider (a program such as a control dispatcher, which takes no
+# prompt) is not nudged, nor is a target that is no session at all. A
+# target that wrote one of the bead's events showing it as the holder (its
+# own claim or create) already knows.
 #
 # Each run nudges each target once, naming every bead handed to it since
-# the previous run, with `--delivery queue`: an idle session gets the nudge
-# at once, a busy one at its next boundary, and the run never waits on a
-# turn. A session that is not running gets it when it next runs.
-#
-# State lives in $GC_PACK_STATE_DIR, so it is city- and pack-scoped:
-#   - nudge-on-route-seq: the highest event seq the previous run read.
-#   - nudge-on-route-state.json: "beads", the assignee and route each open
-#     handed-over bead last showed, and "pending", the hand-offs whose
-#     nudge has not been delivered yet.
-# A run saves the state, with its hand-offs pending, before it moves the
-# mark, and saves it again after each target's nudge, so a run killed at
-# the order's timeout loses nothing: the next run nudges what is still
-# pending. A nudge that fails stays pending for the next run, until its
-# bead is handed elsewhere or closes.
-#
-# Two windows. The controller fires this order on its own cadence, with no
-# promise about the gap between fires. Each run reads the fast window
-# (GC_NUDGE_ON_ROUTE_LOOKBACK, 2m); when its seqs do not reach back to the
-# mark, the run re-reads the catch-up window
-# (GC_NUDGE_ON_ROUTE_MAX_LOOKBACK, 1h), which is also the first run's read.
-# A span that even the catch-up read misses, or a seq that went backwards,
-# is declared as a partial run (order_outcome.sh), which the controller
-# records as order.skipped, rather than dropped silently.
+# the previous run, with `--delivery queue`, which never waits on a turn.
 #
 # Runs as an exec order (no LLM, no agent, no wisp).
 set -euo pipefail
@@ -91,6 +67,8 @@ RETENTION="${GC_NUDGE_ON_ROUTE_RETENTION:-720h}"
 NUDGE_MESSAGE="${GC_NUDGE_ON_ROUTE_MESSAGE:-check for assigned work}"
 
 PACK_STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY/.gc/runtime}/packs/core}"
+# "beads": the assignee and route each open handed-over bead last showed.
+# "pending": the hand-offs whose nudge has not been delivered yet.
 STATE_FILE="$PACK_STATE_DIR/nudge-on-route-state.json"
 # Highest event seq processed by the previous run (a bare integer).
 SEQ_FILE="$PACK_STATE_DIR/nudge-on-route-seq"
@@ -289,9 +267,10 @@ if [ "$(printf '%s' "$STATE" | jq '.pending | length')" -eq 0 ]; then
 fi
 
 # Who the pending hand-offs reach. One read of the city's open sessions
-# indexes each by id, name, session_name and alias, the names
-# `gc session nudge` resolves. A read that fails leaves the hand-offs
-# pending for the next run.
+# indexes each by id, name, session_name and alias: the names under which
+# its hook finds work assigned to it (config.Agent.EffectiveWorkQuery). A
+# hand-off to any other name is one no session's hook shows. A read that
+# fails leaves the hand-offs pending for the next run.
 if ! SESSIONS="$(gc session list --json 2>/dev/null)" \
     || ! printf '%s' "$SESSIONS" | jq -e '(.sessions | type) == "array"' >/dev/null 2>&1; then
     order_outcome_scope_skipped "sessions" "gc session list failed; the hand-offs stay pending for the next run"
@@ -325,6 +304,9 @@ STATE="$(printf '%s' "$JUDGED" | jq -c '.state')"
 SKIPPED="$(printf '%s' "$JUDGED" | jq -r '.skipped | to_entries | map("\(.value) \(.key)") | join(", ")')"
 save_state
 
+# Each target's nudge is saved as it lands, so a run killed at the order's
+# timeout sends again at most the nudge in flight. A failed nudge stays
+# pending for the next run.
 TARGETS="$(printf '%s' "$STATE" | jq -r '[.pending[].target] | unique | .[]')"
 NUDGED=0
 FAILED=0
