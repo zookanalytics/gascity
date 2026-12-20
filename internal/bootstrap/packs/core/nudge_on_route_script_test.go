@@ -549,6 +549,37 @@ func TestNudgeOnRouteCountsOnlyTheHandOffsOwnWrites(t *testing.T) {
 	}
 }
 
+// TestNudgeOnRouteCountsAHolderAsItsSession pins that a holder is the session
+// its name belongs to. A bead moving from one of a session's names to
+// another is no hand-off, inside one read or across two: here the session
+// claims under its id a bead routed to its name, and the claim reaches the
+// read as the cache's write. A hand-off still pending after a failed nudge
+// goes on through such a move and is retried.
+func TestNudgeOnRouteCountsAHolderAsItsSession(t *testing.T) {
+	r := newNudgeOnRouteRig(t,
+		routeEvent(1, "bead.updated", "human", "ga-1", "open", "", "polecat-gc-s-p1"))
+	r.run()
+	r.setEvents(routeEvent(2, "bead.updated", "cache-reconcile", "ga-1", "in_progress", "gc-s-p1", "polecat-gc-s-p1"))
+	r.run()
+	r.wantNudges("a claim under the session's id in the next read", nudge("polecat-gc-s-p1", "ga-1"))
+
+	r2 := newNudgeOnRouteRig(t,
+		routeEvent(1, "bead.updated", "human", "ga-1", "open", "", "polecat-gc-s-p1"),
+		routeEvent(2, "bead.updated", "cache-reconcile", "ga-1", "in_progress", "gc-s-p1", "polecat-gc-s-p1"))
+	r2.run()
+	r2.wantNudges("a claim under the session's id in the same read", nudge("polecat-gc-s-p1", "ga-1"))
+
+	r3 := newNudgeOnRouteRig(t,
+		routeEvent(1, "bead.updated", "human", "ga-1", "open", "", "polecat-gc-s-p1"))
+	r3.failNudgesTo("polecat-gc-s-p1", true)
+	r3.run()
+	r3.failNudgesTo("polecat-gc-s-p1", false)
+	r3.setEvents(routeEvent(2, "bead.updated", "cache-reconcile", "ga-1", "open", "gc-s-p1", ""))
+	r3.run()
+	r3.wantNudges("the failed nudge retried after the move to the session's id",
+		nudge("polecat-gc-s-p1", "ga-1"), nudge("polecat-gc-s-p1", "ga-1"))
+}
+
 // TestNudgeOnRouteNudgesEachTargetOncePerRun pins one nudge per target per
 // run, naming every bead handed to it in that run.
 func TestNudgeOnRouteNudgesEachTargetOncePerRun(t *testing.T) {
@@ -650,16 +681,19 @@ func TestNudgeOnRouteFailedNudgeStaysPending(t *testing.T) {
 		nudge("gascity/refinery", "ga-1"), nudge("mayor", "ga-1"))
 }
 
-// TestNudgeOnRouteSessionListFailureKeepsPending pins that a run that cannot
-// list the city's sessions nudges nothing, says so, and leaves its hand-offs
-// for the next run.
-func TestNudgeOnRouteSessionListFailureKeepsPending(t *testing.T) {
+// TestNudgeOnRouteSessionListFailureMovesNothing pins that a run that cannot
+// list the city's sessions nudges nothing, says so, and moves nothing: it
+// writes no mark, so the next run reads the same events again.
+func TestNudgeOnRouteSessionListFailureMovesNothing(t *testing.T) {
 	r := newNudgeOnRouteRig(t, routeEvent(1, "bead.updated", "human", "ga-1", "open", "mayor", ""))
 	outcome := filepath.Join(r.dir, "outcome.json")
 	r.run("FAKE_SESSION_LIST_FAILS=1", "GC_ORDER_OUTCOME_FILE="+outcome)
 	r.wantNudges("no nudge without a session list")
 	if data, err := os.ReadFile(outcome); err != nil || !strings.Contains(string(data), `"outcome":"partial"`) {
 		t.Fatalf("outcome = %q (%v), want a partial run", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(r.stateDir, "nudge-on-route-seq")); !os.IsNotExist(err) {
+		t.Fatalf("a run that could not list sessions wrote a seq mark (stat: %v)", err)
 	}
 	r.run()
 	r.wantNudges("the hand-off nudged once the list answers", nudge("mayor", "ga-1"))

@@ -11,13 +11,16 @@
 # A hand-off is a bead's assignee or metadata.gc.routed_to coming to name a
 # target it named neither of before, whoever wrote it: gc's own writes, a
 # write made with bd outside gc, a bead created already handed over. A
-# later event that leaves both as they were is no hand-off, so a refresh, a
-# status change or a close nudges nobody. The events are taken in turn, so a
-# bead moved away from a target and back is handed to it again even when
-# both moves fall between two runs, and a target that loses the bead before
-# its nudge goes out is not nudged. Nothing about the bead's readiness
-# or the target's other work is read: a hand-off draws its one nudge whether
-# or not the bead can be worked yet.
+# target is the session a name belongs to, so a bead moving from one of a
+# session's names to another, such as its claim under its id of a bead
+# routed to its name, hands it nothing new. A later event that leaves both
+# as they were is no hand-off, so a refresh, a status change or a close
+# nudges nobody. The events are taken in turn, so a bead moved away from a
+# target and back is handed to it again even when both moves fall between
+# two runs, and a target that loses the bead before its nudge goes out is
+# not nudged. Nothing about the bead's readiness or the target's other work
+# is read: a hand-off draws its one nudge whether or not the bead can be
+# worked yet.
 #
 # Only a session is nudged: the target must be one of the names under which
 # a session's hook finds its work (see the session index below). A pool's
@@ -166,65 +169,103 @@ if [ -r "$STATE_FILE" ]; then
     STATE_IN="$STATE_FILE"
 fi
 
+# The bead events above the mark, oldest first, each cut to the fields the
+# reduce reads. The bead payload is read as (.payload.bead // .payload): the
+# API envelope wraps the bead under .payload.bead while the `gc events` local
+# fallback emits the bead fields directly under .payload.
+NORM="$(printf '%s\n' "$EVENTS" | jq -n -R -c --argjson last "$LAST_SEQ" '
+    def str: if type == "string" then . else "" end;
+    [inputs
+     | try fromjson catch empty
+     | objects
+     | select((.seq | type) == "number" and .seq > $last)
+     | select(.type == "bead.created" or .type == "bead.updated"
+              or .type == "bead.closed" or .type == "bead.deleted")
+     | (.payload as $p
+        | if ($p | type) == "object" then ($p.bead // $p) else null end) as $b
+     | select(($b | type) == "object" and ($b.id | type) == "string" and $b.id != "")
+     | {seq, type, actor: (.actor | str), id: $b.id,
+        status: ($b.status | str),
+        assignee: ($b.assignee | str),
+        routed_to: ((($b.metadata // {}) | if type == "object" then .["gc.routed_to"] else null end) | str)}]
+    | sort_by(.seq)')" || NORM=""
+
+# Whose names the read and the pending hand-offs hold. One read of the city's
+# open sessions indexes each by id, name, session_name and alias: the names
+# under which its hook finds work assigned to it
+# (config.Agent.EffectiveWorkQuery). The reduce counts a holder as the
+# session its name belongs to, and the verdicts below take the same index. A
+# read that names no holder, beside a state with nothing pending, needs no
+# index. A session read that fails moves nothing, so the next run reads the
+# same events again.
+IDX='{}'
+if printf '%s' "$NORM" | jq -e 'any(.[]; .assignee != "" or .routed_to != "")' >/dev/null 2>&1 \
+    || jq -e '.pending | arrays | length > 0' "$STATE_IN" >/dev/null 2>&1; then
+    if ! SESSIONS="$(gc session list --json 2>/dev/null)" \
+        || ! IDX="$(printf '%s' "$SESSIONS" | jq -c -e '
+              if (.sessions | type) != "array" then error("no sessions array") else . end
+              | [.sessions[] | select(.closed != true)]
+              | reduce .[] as $s ({};
+                  reduce ([$s.id, $s.name, $s.session_name, $s.alias]
+                          | map(select(type == "string" and . != "")) | unique)[] as $k
+                    (.; .[$k] = {id: $s.id, provider: ($s.provider // "")}))' 2>/dev/null)"; then
+        order_outcome_scope_skipped "sessions" "gc session list failed; the mark stays at $LAST_SEQ for the next run"
+        order_outcome_write
+        echo "nudge-on-route: gc session list failed; the mark stays at $LAST_SEQ for the next run" >&2
+        exit 0
+    fi
+fi
+
 # Reduce the events above the mark to the next state. Each bead's events are
 # taken in turn, starting from the assignee and route the state last saw for
 # it: a close or a delete drops the bead, and otherwise an event's assignee
-# and route are its holders. A holder the event before did not have opens a
-# hand-off, which ends when that holder leaves the bead, so a hand-off
-# superseded inside the read reaches no one and a bead moved away from its
-# holder and back is handed to it again. The last event read is the bead as
-# the state keeps it. The bead payload is read as (.payload.bead //
-# .payload): the API envelope wraps the bead under .payload.bead while the
-# `gc events` local fallback emits the bead fields directly under .payload.
-# A hand-off carries, for the self check below, the actors of the event that
-# opened it and of each later event while its holder keeps the bead. A
-# hand-off still pending from an earlier run is carried the same way: it
-# takes the actors of this read's events while its holder keeps the bead,
-# and it ends when the holder leaves the bead, even if the bead comes back.
-REDUCED="$(printf '%s\n' "$EVENTS" | jq -n -R -c \
-    --argjson last "$LAST_SEQ" \
-    --rawfile st "$STATE_IN" '
-    def str: if type == "string" then . else "" end;
-    ($st | try fromjson catch null) as $raw
+# and route are its holders, each counted as the session its name belongs
+# to (a name no session carries counts as itself). A holder the event before
+# did not have opens a hand-off, which ends when that holder leaves the
+# bead. So a hand-off superseded inside the read reaches no one, a bead moved
+# away from its holder and back is handed to it again, and a holder shown
+# under another of its names opens none. The last event read is the bead as
+# the state keeps it. A hand-off carries, for the self check below, the
+# actors of the event that opened it and of each later event while its
+# holder keeps the bead. A hand-off still pending from an earlier run is
+# carried the same way: it takes the actors of this read's events while its
+# holder keeps the bead, and it ends when the holder leaves the bead, even if
+# the bead comes back. The events go in on stdin and the state and the index
+# from files, so none of them is an argument.
+REDUCED="$(printf '%s' "$NORM" | jq -c \
+    --rawfile st "$STATE_IN" \
+    --slurpfile idxs <(printf '%s\n' "$IDX") '
+    def holders($idx):
+        reduce ([.assignee, .routed_to][] | strings | select(. != "")) as $n ({};
+            ($idx[$n].id // $n) as $k | if has($k) then . else .[$k] = $n end);
+    $idxs[0] as $idx
+    | ($st | try fromjson catch null) as $raw
     | (if ($raw | type) == "object" and ($raw.beads | type) == "object" then $raw.beads else {} end) as $beads0
     | (if ($raw | type) == "object" and ($raw.pending | type) == "array" then $raw.pending else [] end
        | map(select(type == "object" and (.bead | type) == "string" and (.target | type) == "string"))) as $pending0
-    | ([inputs
-        | try fromjson catch empty
-        | objects
-        | select((.seq | type) == "number" and .seq > $last)
-        | select(.type == "bead.created" or .type == "bead.updated"
-                 or .type == "bead.closed" or .type == "bead.deleted")
-        | (.payload as $p
-           | if ($p | type) == "object" then ($p.bead // $p) else null end) as $b
-        | select(($b | type) == "object" and ($b.id | type) == "string" and $b.id != "")
-        | {seq, type, actor: (.actor | str), id: $b.id,
-           status: ($b.status | str),
-           assignee: ($b.assignee | str),
-           routed_to: ((($b.metadata // {}) | if type == "object" then .["gc.routed_to"] else null end) | str)}]
-       | sort_by(.seq)
-       | group_by(.id)
+    | (group_by(.id)
        | map(. as $evs
              | $evs[-1] as $fin
-             | ($beads0[$fin.id] // {}) as $prev
-             | ([$prev.assignee, $prev.routed_to] | map(strings | select(. != "")) | unique) as $held0
+             | (($beads0[$fin.id] // {}) | holders($idx)) as $held0
              | (reduce $evs[] as $e (
                   {held: $held0,
                    open: ([$pending0[]
-                           | select(.bead == $fin.id and (.target as $t | any($held0[]; . == $t)))
-                           | {key: .target, value: (. + {writers: ((.writers | arrays) // [])})}]
+                           | select(.bead == $fin.id)
+                           | (.target as $t | $idx[$t].id // $t) as $k
+                           | select($held0 | has($k))
+                           | {key: $k, value: (. + {writers: ((.writers | arrays) // [])})}]
                           | from_entries)};
-                  if $e.type == "bead.deleted" or $e.status == "closed" then {held: [], open: {}}
-                  else ([$e.assignee, $e.routed_to] | map(select(. != "")) | unique) as $now
+                  if $e.type == "bead.deleted" or $e.status == "closed" then {held: {}, open: {}}
+                  else ($e | holders($idx)) as $now
                        | .held as $was
                        | {held: $now,
                           open: (.open
-                                 | with_entries(select(.key as $t | any($now[]; . == $t)))
-                                 | reduce $now[] as $t (.;
-                                     if any($was[]; . == $t) then
-                                       (if has($t) then .[$t].writers += [$e.actor] else . end)
+                                 | with_entries(select(.key as $k | $now | has($k)))
+                                 | reduce ($now | keys_unsorted[]) as $k (.;
+                                     if $was | has($k) then
+                                       (if has($k) then .[$k].writers += [$e.actor] else . end)
                                      else
-                                       .[$t] = {bead: $e.id, target: $t, seq: $e.seq, writers: [$e.actor]}
+                                       .[$k] = {bead: $e.id, target: $now[$k], seq: $e.seq, writers: [$e.actor]}
                                      end))}
                   end)) as $end
              | {id: $fin.id,
@@ -238,7 +279,7 @@ REDUCED="$(printf '%s\n' "$EVENTS" | jq -n -R -c \
     | ([($pending0[] | select(.bead as $b | $touched | has($b) | not)), ($reduced[] | .handoffs[])]
        | map(. as $h
              | select(($beads1[$h.bead] // null) as $e
-                      | $e != null and ($e.assignee == $h.target or $e.routed_to == $h.target)))
+                      | $e != null and ($e | holders($idx) | has($h.target | $idx[.].id // .))))
        | unique_by([.bead, .target])) as $pending1
     | {beads: $beads1, pending: $pending1}')" || REDUCED=""
 if [ -z "$REDUCED" ]; then
@@ -257,30 +298,14 @@ if [ "$(printf '%s' "$STATE" | jq '.pending | length')" -eq 0 ]; then
     exit 0
 fi
 
-# Who the pending hand-offs reach. One read of the city's open sessions
-# indexes each by id, name, session_name and alias: the names under which
-# its hook finds work assigned to it (config.Agent.EffectiveWorkQuery). A
-# hand-off to any other name is one no session's hook shows. A read that
-# fails leaves the hand-offs pending for the next run.
-if ! SESSIONS="$(gc session list --json 2>/dev/null)" \
-    || ! printf '%s' "$SESSIONS" | jq -e '(.sessions | type) == "array"' >/dev/null 2>&1; then
-    order_outcome_scope_skipped "sessions" "gc session list failed; the hand-offs stay pending for the next run"
-    order_outcome_write
-    echo "nudge-on-route: gc session list failed; the hand-offs stay pending for the next run" >&2
-    exit 0
-fi
-
 # Each pending hand-off's verdict: nudge, or why not. A target that is no
 # open session's name (a pool, a person, a session not yet created), a
 # session with no provider, and a target that wrote one of its own
-# hand-off's events are dropped from the pending list. The sessions go
-# in on stdin and the state from its file, so neither is an argument.
-JUDGED="$(printf '%s' "$SESSIONS" | jq -c --slurpfile st "$STATE_FILE" '
-    ([.sessions[] | select(.closed != true)]
-     | reduce .[] as $s ({};
-         reduce ([$s.id, $s.name, $s.session_name, $s.alias]
-                 | map(select(type == "string" and . != "")) | unique)[] as $k
-           (.; .[$k] = {id: $s.id, provider: ($s.provider // "")}))) as $idx
+# hand-off's events are dropped from the pending list: a hand-off to a name
+# outside the index is one no session's hook shows. The index goes in on
+# stdin and the state from its file, so neither is an argument.
+JUDGED="$(printf '%s' "$IDX" | jq -c --slurpfile st "$STATE_FILE" '
+    . as $idx
     | ($st[0].pending
        | map(. as $h
              | ($idx[$h.target] // null) as $sess
