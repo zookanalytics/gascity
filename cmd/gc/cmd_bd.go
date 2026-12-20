@@ -118,7 +118,17 @@ edits the reconciler's own state. Each exclusion is dropped when the argv
 already names what it would hide ("--type session", "--label
 order-tracking") or already excludes it. The label exclusion is also
 dropped when "--skip-labels" is set, which bd will not combine with
-"--exclude-label". "heartbeat
+"--exclude-label". A filter that bd reads as one comma-separated value,
+"--status" on "list" (or its alias "--state"), "search" and "human list",
+or "--id" on "list" and "count", also gets one flag that carries all of its
+values when the argv gives it more than once with different values, none
+of them empty: "search crash --status=open --status=in_progress" reaches bd
+with "--status=open,in_progress" added. bd keeps the last value of a
+repeated flag on "search", "human list" and "count", so without the added
+flag the read would match one value and exit 0. "list" reads a repeated
+"--status", "--state" or "--id" as all of its values, so there the added
+flag changes the rows only when "--status" and "--state" are both given:
+bd reads "--state" only when "--status" is empty. "heartbeat
 <issue-id>" forwards to bd's native heartbeat, which refreshes the claim's
 lease and fails loudly when the caller no longer owns it. "show <id>
 --watch" (or "show --current --watch", or the "view" alias) is served by gc
@@ -504,6 +514,11 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// order-tracking beads, which bd would otherwise list as claimable work.
 	// See bd_ready_internal.go.
 	bdArgs = rewriteBdReadyInternalArgs(bdArgs)
+
+	// A comma-list filter given more than once (`search crash --status=open
+	// --status=in_progress`) gets one flag carrying all of its values, which
+	// bd can otherwise narrow to one with exit 0. See bd_repeated_filter.go.
+	bdArgs = rewriteBdRepeatedFilterArgs(bdArgs)
 
 	// Refuse a dropped --set-metadata pair before any store work, so nothing is
 	// written and the exit code is honest. bd applies the subset and exits 0.
