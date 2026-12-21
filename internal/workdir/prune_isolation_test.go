@@ -541,6 +541,89 @@ func TestValidatePrunedWorkDirIsolationComparesFoldersThroughSymlinks(t *testing
 	}
 }
 
+// tempVolumeIgnoresCase reports whether the volume that holds the test's
+// temporary folders finds a folder made there under its name written in
+// other letter case. A test's city sits on that volume, so this is what the
+// prune check learns when it asks the volume that holds the worktrees root.
+func tempVolumeIgnoresCase(t *testing.T) bool {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "Probe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(filepath.Join(dir, "PROBE"))
+	return err == nil
+}
+
+func TestValidatePrunedWorkDirIsolationComparesFoldersInTheVolumesLetterCase(t *testing.T) {
+	tests := []struct {
+		name   string
+		agents []config.Agent
+		// want is the finding on a volume that ignores letter case, where
+		// the two paths name one folder. On a volume that keeps case they
+		// name two folders, and the config loads. A case with no want loads
+		// on both.
+		want string
+	}{
+		{
+			name: "a pool seat prunes the folder another agent names in other case",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/shared", MaxActiveSessions: intPtr(1)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/Shared"),
+			},
+			want: `agent "demo/seat" prunes its session folder "<city>/.gc/worktrees/demo/shared" when a session closes, and agent "demo/keeper" works in the same folder`,
+		},
+		{
+			name: "another agent works beneath the pruned folder, named in other case",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/Area", MaxActiveSessions: intPtr(1)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/area/inner"),
+			},
+			want: `agent "demo/seat" prunes its session folder "<city>/.gc/worktrees/demo/Area" when a session closes, and agent "demo/keeper" works in "<city>/.gc/worktrees/demo/area/inner" beneath it`,
+		},
+		{
+			name: "a later member of a pool with no max_active_sessions prunes a folder another agent names in other case",
+			agents: []config.Agent{
+				{Name: "Worker", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/{{.AgentBase}}"},
+				keeperAgent(".gc/worktrees/{{.Rig}}/worker-12"),
+			},
+			want: `agent "demo/Worker" prunes its session folder "<city>/.gc/worktrees/demo/Worker-12" when a session closes, and agent "demo/keeper" works in the same folder`,
+		},
+		{
+			// The controller removes a folder only when its path lies
+			// beneath the worktrees root as written, so it never removes
+			// this one.
+			name: "a folder beneath the worktrees root only in other case is not pruned",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".GC/worktrees/{{.Rig}}/shared", MaxActiveSessions: intPtr(1)},
+				keeperAgent(".GC/worktrees/{{.Rig}}/shared"),
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearWorktreesRootEnv(t)
+			cityPath := t.TempDir()
+			ignores := tempVolumeIgnoresCase(t)
+			cfg := &config.City{Agents: tt.agents, Rigs: demoRigs(cityPath)}
+
+			err := ValidatePrunedWorkDirIsolation(cityPath, cfg)
+			if tt.want == "" || !ignores {
+				if err != nil {
+					t.Fatalf("ValidatePrunedWorkDirIsolation = %v, want nil (the volume ignores letter case: %v)", withoutCityPath(err.Error(), cityPath), ignores)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("ValidatePrunedWorkDirIsolation = nil on a volume that ignores letter case, want a refusal")
+			}
+			if msg := withoutCityPath(err.Error(), cityPath); !strings.Contains(msg, tt.want) {
+				t.Fatalf("error does not report %q:\n%s", tt.want, msg)
+			}
+		})
+	}
+}
+
 func TestRendersNameVerbatim(t *testing.T) {
 	tests := []struct {
 		spec string

@@ -3,6 +3,7 @@ package workdir
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -59,8 +60,12 @@ import (
 // folder, whose path does not name the member, the check never resolves
 // that member. An identity whose work_dir does not expand is skipped,
 // because session startup fails on the same error and no session works
-// there. Paths compare after symlink resolution
-// (pathutil.NormalizePathForCompare).
+// there. Folders compare after symlink resolution
+// (pathutil.NormalizePathForCompare), and without letter case when the
+// volume that holds WorktreesRoot treats names that differ only in case as
+// one name (ignoresCase), as the default volumes of macOS and Windows do.
+// Whether a folder lies beneath WorktreesRoot is decided with case, as the
+// controller decides it before it removes a folder.
 //
 // Every finding is reported. Each names the agent that prunes the folder, the
 // folder, and the agent or named session that works in it. A rig's copy of a
@@ -71,6 +76,10 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 	}
 	cityName := CityName(cityPath, cfg)
 	root := pathutil.NormalizePathForCompare(WorktreesRoot(cityPath))
+	fold := func(path string) string { return path }
+	if ignoresCase(root) {
+		fold = strings.ToLower
+	}
 
 	type folder struct {
 		agent string
@@ -89,9 +98,10 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 			if err != nil {
 				continue
 			}
-			f := folder{agent: agent, id: id, path: path, key: pathutil.NormalizePathForCompare(path)}
+			norm := pathutil.NormalizePathForCompare(path)
+			f := folder{agent: agent, id: id, path: path, key: fold(norm)}
 			used = append(used, f)
-			if id.prunes && f.key != root && lexicallyWithin(root, f.key) {
+			if id.prunes && norm != root && lexicallyWithin(root, norm) {
 				pruned = append(pruned, f)
 			}
 		}
@@ -136,11 +146,11 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 	for scanned := 0; scanned < len(used); {
 		var seen []string
 		for _, f := range used[scanned:] {
-			seen = append(seen, f.path, f.key)
+			seen = append(seen, fold(f.path), f.key)
 		}
 		scanned = len(used)
 		for i, a := range verbatim {
-			add(a.QualifiedName(), a, laterNumberedMembers(a, seen, resolved[i]))
+			add(a.QualifiedName(), a, laterNumberedMembers(a, seen, resolved[i], fold))
 		}
 	}
 	for _, a := range unlisted {
@@ -308,9 +318,11 @@ func unlimitedNumberedPool(a config.Agent) bool {
 // (rendersNameVerbatim), members' folders differ only where it writes the
 // name. So the path of a folder that holds a member's folder, or lies beneath
 // it, names that member, unless the folder does the same with the first
-// member's folder, which the check resolves already.
-func laterNumberedMembers(a config.Agent, seen []string, resolved map[int]bool) []sessionIdentity {
-	prefix := a.Name + "-"
+// member's folder, which the check resolves already. seen holds paths in the
+// form fold gives them, so the name is looked for in that form: where the
+// volume ignores letter case, a path names a member in either case.
+func laterNumberedMembers(a config.Agent, seen []string, resolved map[int]bool, fold func(string) string) []sessionIdentity {
+	prefix := fold(a.Name + "-")
 	var slots []int
 	for _, s := range seen {
 		for rest := s; ; {
@@ -465,4 +477,33 @@ func lexicallyWithin(root, candidate string) bool {
 	}
 	rel, err := filepath.Rel(root, candidate)
 	return err == nil && !pathutil.IsOutsideDir(rel)
+}
+
+// ignoresCase reports whether the volume that holds path treats two names
+// that differ only in letter case as one name. It finds the nearest folder at
+// or above path that exists and whose name has a letter, and reports whether
+// that name written in the other case reaches the same folder. A path with no
+// such folder above it reports false. A volume mounted beneath that folder is
+// taken to treat case as that folder's volume does.
+func ignoresCase(path string) bool {
+	for dir := filepath.Clean(path); ; dir = filepath.Dir(dir) {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		name := filepath.Base(dir)
+		other := strings.ToUpper(name)
+		if other == name {
+			other = strings.ToLower(name)
+		}
+		if other == name {
+			continue
+		}
+		here, err := os.Lstat(dir)
+		if err != nil {
+			continue
+		}
+		there, err := os.Lstat(filepath.Join(parent, other))
+		return err == nil && os.SameFile(here, there)
+	}
 }
