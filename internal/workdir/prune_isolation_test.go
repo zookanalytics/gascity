@@ -223,6 +223,27 @@ func TestValidatePrunedWorkDirIsolationRefusesASharedPrunedFolder(t *testing.T) 
 				`agent "crew" prunes its session folder "<city>/.gc/worktrees/crew" when a session closes, and its named session "demo/lead" works in the same folder`,
 			},
 		},
+		{
+			name: "a named session created on demand under its one-session template's name works in the folder another agent prunes",
+			agents: []config.Agent{
+				{Name: "keeper", Scope: "rig", WorkDir: perMember, MaxActiveSessions: intPtr(1), PruneWorkerDir: boolPtr(false)},
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/keeper", MaxActiveSessions: intPtr(1)},
+			},
+			named: []config.NamedSession{{Name: "lead", Template: "keeper", Dir: "demo"}},
+			findings: []string{
+				`agent "demo/seat" prunes its session folder "<city>/.gc/worktrees/demo/keeper" when a session closes, and agent "keeper" works in the same folder`,
+			},
+		},
+		{
+			name: "a one-session template's own sessions prune the folder its named session gets when created on demand",
+			agents: []config.Agent{
+				{Name: "keeper", Scope: "rig", WorkDir: ".gc/worktrees/{{.AgentBase}}", MaxActiveSessions: intPtr(1)},
+			},
+			named: []config.NamedSession{{Name: "lead", Template: "keeper", Dir: "demo"}},
+			findings: []string{
+				`agent "keeper" prunes its session folder "<city>/.gc/worktrees/keeper" when a session closes, and its named session "demo/lead" works in the same folder`,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

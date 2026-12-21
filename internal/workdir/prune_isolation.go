@@ -35,22 +35,29 @@ import (
 // session startup uses, under the city name CityName gives, for every
 // identity the config gives a session of the agent: its own and the members
 // of its pool when it runs numbered instances (sessionIdentities). A named
-// session's folder resolves under its own identity with the agent the runtime
-// starts it with, the one config.FindAgent returns for its template
-// (session.FindNamedSessionSpec): the configured agent, or a rig's copy of a
-// generic scope = "rig" agent. A namepool's members, and a numbered pool's up
-// to its max_active_sessions, are each resolved (poolMembers). A numbered
-// pool with no max_active_sessions has its first member resolved, and each
-// later member whose name appears in a folder the check resolves
-// (laterNumberedMembers). That finds every later member whose folder meets
-// another folder only while the pool's work_dir writes the member's name
-// verbatim (rendersNameVerbatim). So while any session prunes a folder, the
-// check refuses a numbered pool with no max_active_sessions whose work_dir
-// does not. A folder that depends on a name given at run time, such as a
-// session made by hand under another alias, is not checked. An identity whose
-// work_dir does not expand is skipped, because session startup fails on the
-// same error and no session works there. Paths compare after symlink
-// resolution (pathutil.NormalizePathForCompare).
+// session's folder resolves with the agent the runtime starts it with, the
+// one config.FindAgent returns for its template (session.FindNamedSessionSpec):
+// the configured agent, or a rig's copy of a generic scope = "rig" agent. It
+// resolves under each name a start gives the session: its own identity, as
+// the reconciler resolves it (cmd/gc createEffects.resolveNamed and
+// buildDesiredStateWithSessionBeadsAtOpts), and the name SessionQualifiedName
+// gives that identity, as a command or the API resolves it when it creates
+// the session on demand (cmd/gc materializeSessionForTemplateWithOptions,
+// internal/api Server.materializeNamedSessionWithContext). For a template
+// that runs one session, that name is the template's own. A namepool's
+// members, and a numbered pool's up to its max_active_sessions, are each
+// resolved (poolMembers). A numbered pool with no max_active_sessions has its
+// first member resolved, and each later member whose name appears in a
+// folder the check resolves (laterNumberedMembers). That finds every later
+// member whose folder meets another folder only while the pool's work_dir
+// writes the member's name verbatim (rendersNameVerbatim). So while any
+// session prunes a folder, the check refuses a numbered pool with no
+// max_active_sessions whose work_dir does not. A folder that depends on a
+// name given at run time, such as a session made by hand under another alias,
+// is not checked. An identity whose work_dir does not expand is skipped,
+// because session startup fails on the same error and no session works
+// there. Paths compare after symlink resolution
+// (pathutil.NormalizePathForCompare).
 //
 // Every finding is reported. Each names the agent that prunes the folder, the
 // folder, and the agent or named session that works in it. A rig's copy of a
@@ -71,7 +78,11 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 	var pruned, used []folder
 	add := func(agent string, a config.Agent, ids []sessionIdentity) {
 		for _, id := range ids {
-			path, err := ResolveWorkDirPathStrict(cityPath, cityName, id.name, a, cfg.Rigs)
+			as := id.name
+			if id.resolveAs != "" {
+				as = id.resolveAs
+			}
+			path, err := ResolveWorkDirPathStrict(cityPath, cityName, as, a, cfg.Rigs)
 			if err != nil {
 				continue
 			}
@@ -91,7 +102,13 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 		if a == nil {
 			continue
 		}
-		add(agentEntryName(cfg, a), *a, []sessionIdentity{{name: named.QualifiedName(), named: true, prunes: prunesFolder(*a, false)}})
+		id := sessionIdentity{name: named.QualifiedName(), named: true, prunes: prunesFolder(*a, false)}
+		ids := []sessionIdentity{id}
+		if start := SessionQualifiedName(cityPath, *a, cfg.Rigs, id.name, ""); start != id.name {
+			id.resolveAs = start
+			ids = append(ids, id)
+		}
+		add(agentEntryName(cfg, a), *a, ids)
 	}
 
 	// A later member of a pool with no max_active_sessions is resolved once a
@@ -202,11 +219,13 @@ func agentEntryName(cfg *config.City, a *config.Agent) string {
 
 // sessionIdentity is a name a session of an agent runs under, whether a
 // configured named session runs under it, and whether that session prunes
-// its folder when it closes.
+// its folder when it closes. The folder resolves under resolveAs when it is
+// set: the name a start gives a named session in place of its own.
 type sessionIdentity struct {
-	name   string
-	named  bool
-	prunes bool
+	name      string
+	resolveAs string
+	named     bool
+	prunes    bool
 }
 
 // sessionIdentities lists the identities a's config gives its sessions other
