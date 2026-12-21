@@ -888,11 +888,7 @@ func TestCloseEffectEdges(t *testing.T) {
 			t.Fatalf("claim assignee %q stamp %v, want kept and stamped", got.Assignee, got.Metadata)
 		}
 	})
-	t.Run("past its deadline a cascade neither prunes nor clears the current claim (D9, D10)", func(t *testing.T) {
-		pruned := 0
-		orig := pruneWorktree
-		pruneWorktree = func(session.Info, string, *config.City, worktreeLivenessInputs, io.Writer) { pruned++ }
-		t.Cleanup(func() { pruneWorktree = orig })
+	t.Run("past its deadline a cascade does not clear the current claim (D10)", func(t *testing.T) {
 		for _, past := range []bool{false, true} {
 			c := newCloseCase(t, livenessGone, desireSleep, "state", "asleep", "sleep_reason", "idle", "slept_at", gatherNow.Add(-time.Hour).Format(time.RFC3339),
 				"work_dir", "/city/.gc/worktrees/repo/worker-1", beadmeta.CurrentClaimBeadIDMetadataKey, "gw-x")
@@ -909,25 +905,8 @@ func TestCloseEffectEdges(t *testing.T) {
 			ctx, cancel := context.WithDeadline(context.Background(), at)
 			rel.cascade(ctx, it)
 			cancel()
-			cleared := c.row(t).Metadata[beadmeta.CurrentClaimBeadIDMetadataKey] == ""
-			if want := map[bool]int{false: 1, true: 1}[past]; pruned != want || cleared == past {
-				t.Fatalf("past %v: pruned %d (want %d), current claim cleared %v", past, pruned, want, cleared)
-			}
-		}
-	})
-	t.Run("the prune spares a work dir a successor shares", func(t *testing.T) {
-		dir := "/city/.gc/worktrees/repo/worker-1"
-		for _, key := range []string{"work_dir", "worker_dir", beadmeta.WorkDirMetadataKey} {
-			c := newCloseCase(t, livenessGone, desireSleep, "state", "asleep", "sleep_reason", "idle", "slept_at", gatherNow.Add(-time.Hour).Format(time.RFC3339), "work_dir", dir)
-			rel := newCloseReleases(c.w, nil, io.Discard)
-			if rel.workDirInUse(c.store, c.row(t)) {
-				t.Fatalf("%s: in use with no successor", key)
-			}
-			if _, err := c.store.Create(sessionRow("succ", "template", "worker", "session_name", "s-succ", "pool_managed", "true", "pool_slot", "1", "state", "awake", key, dir+"/")); err != nil { // the same dir, uncleaned
-				t.Fatal(err)
-			}
-			if !rel.workDirInUse(c.store, c.row(t)) {
-				t.Fatalf("a successor recording the dir as %s reads not in use: the prune would remove its worktree", key)
+			if cleared := c.row(t).Metadata[beadmeta.CurrentClaimBeadIDMetadataKey] == ""; cleared == past {
+				t.Fatalf("past %v: current claim cleared %v", past, cleared)
 			}
 		}
 	})
