@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"text/template"
+	"text/template/parse"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/pathutil"
@@ -33,12 +35,19 @@ import (
 // session startup uses, under the city name CityName gives, for every
 // identity the config gives a session of the agent: its own, each named
 // session it backs, and the members of its pool when it runs numbered
-// instances (sessionIdentities and laterNumberedMembers). A folder that
-// depends on a name given at run time, such as a session made by hand under
-// another alias, is not checked. An identity whose work_dir does not expand
-// is skipped, because session startup fails on the same error and no session
-// works there. Paths compare after symlink resolution
-// (pathutil.NormalizePathForCompare).
+// instances (sessionIdentities). A namepool's members, and a numbered pool's
+// up to its max_active_sessions, are each resolved (poolMembers). A numbered
+// pool with no max_active_sessions has its first member resolved, and each
+// later member whose name appears in a folder the check resolves
+// (laterNumberedMembers). That finds every later member whose folder meets
+// another folder only while the pool's work_dir writes the member's name
+// verbatim (rendersNameVerbatim). So while any session prunes a folder, the
+// check refuses a numbered pool with no max_active_sessions whose work_dir
+// does not. A folder that depends on a name given at run time, such as a
+// session made by hand under another alias, is not checked. An identity whose
+// work_dir does not expand is skipped, because session startup fails on the
+// same error and no session works there. Paths compare after symlink
+// resolution (pathutil.NormalizePathForCompare).
 //
 // Every finding is reported. Each names the agent that prunes the folder, the
 // folder, and the agent or named session that works in it.
@@ -72,21 +81,66 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 	for i := range cfg.Agents {
 		add(cfg.Agents[i], sessionIdentities(cfg.Agents[i], cfg.NamedSessions))
 	}
-	paths := make([]string, len(used))
-	for i := range used {
-		paths[i] = used[i].path
-	}
+
+	// A later member of a pool with no max_active_sessions is resolved once a
+	// folder the check resolves names it, and its own folder can name a
+	// member of another such pool, so the scan repeats until it names no
+	// member the check has not resolved.
+	var errs []error
+	var verbatim, unlisted []config.Agent
 	for i := range cfg.Agents {
-		add(cfg.Agents[i], laterNumberedMembers(cfg.Agents[i], paths))
+		if a := cfg.Agents[i]; unlimitedNumberedPool(a) {
+			if rendersNameVerbatim(a.WorkDir) {
+				verbatim = append(verbatim, a)
+			} else {
+				unlisted = append(unlisted, a)
+			}
+		}
+	}
+	resolved := make([]map[int]bool, len(verbatim))
+	for i := range resolved {
+		resolved[i] = map[int]bool{1: true}
+	}
+	for scanned := 0; scanned < len(used); {
+		var seen []string
+		for _, f := range used[scanned:] {
+			seen = append(seen, f.path, f.key)
+		}
+		scanned = len(used)
+		for i, a := range verbatim {
+			add(a, laterNumberedMembers(a, seen, resolved[i]))
+		}
+	}
+	for _, a := range unlisted {
+		if len(pruned) == 0 && !prunesFolder(a, a.SupportsGenericEphemeralSessions()) {
+			continue
+		}
+		errs = append(errs, fmt.Errorf(
+			"agent %q can run any number of pool sessions, and its work_dir %q can read the session's name other than as {{.Agent}} or {{.AgentBase}}, "+
+				"such as in a condition, through dot or a variable, or inside range, with or template, "+
+				"so gc cannot list the folders its sessions work in; set max_active_sessions on agent %q, "+
+				"or use the name in work_dir only as {{.Agent}} or {{.AgentBase}}",
+			a.QualifiedName(), a.WorkDir, a.QualifiedName(),
+		))
 	}
 
-	var errs []error
+	// beneath lists, for each folder, the used folders at it or under it, so
+	// each pruned folder finds every folder its removal takes.
+	beneath := make(map[string][]int)
+	for i := range used {
+		for key := used[i].key; ; {
+			beneath[key] = append(beneath[key], i)
+			parent := filepath.Dir(key)
+			if parent == key {
+				break
+			}
+			key = parent
+		}
+	}
 	reported := make(map[[4]string]bool)
 	for _, p := range pruned {
-		for _, u := range used {
-			if !lexicallyWithin(p.key, u.key) {
-				continue
-			}
+		for _, i := range beneath[p.key] {
+			u := used[i]
 			who := fmt.Sprintf("agent %q", u.agent)
 			if u.agent == p.agent {
 				// An agent's sessions that all prune share a folder by the
@@ -168,52 +222,65 @@ func sessionIdentities(a config.Agent, named []config.NamedSession) []sessionIde
 	return ids
 }
 
-// poolMembers names the members of a's pool that the check resolves before
-// any other, under the names the controller gives a fresh pool slot (cmd/gc
-// freshPoolSlotUpperBound and poolInstanceName). A namepool's members are its
-// loaded names, as many of them as poolSlotBound allows. A numbered pool's is
-// its first member, "<name>-1". laterNumberedMembers names the rest of a
-// numbered pool that the check needs.
+// poolMembers names the members of a's pool that sessionIdentities lists,
+// under the names the controller gives a fresh pool slot (cmd/gc
+// freshPoolSlotUpperBound and poolInstanceName). They are a namepool's loaded
+// names, as many of them as poolSlotBound allows, and a numbered pool's
+// members from "<name>-1" to "<name>-<bound>". A numbered pool with no bound
+// has its first member, "<name>-1", and laterNumberedMembers names the rest
+// that the check needs.
 func poolMembers(a config.Agent) []string {
-	names := a.NamepoolNames
-	if len(names) == 0 {
-		return []string{a.Name + "-1"}
+	upper, bounded := poolSlotBound(a)
+	if names := a.NamepoolNames; len(names) > 0 {
+		if bounded && upper < len(names) {
+			names = names[:upper]
+		}
+		return names
 	}
-	if upper, bounded := poolSlotBound(a); bounded && upper < len(names) {
-		names = names[:upper]
+	if !bounded {
+		upper = 1
 	}
-	return names
+	members := make([]string, 0, upper)
+	for n := 1; n <= upper; n++ {
+		members = append(members, a.Name+"-"+strconv.Itoa(n))
+	}
+	return members
 }
 
-// laterNumberedMembers names each member of a's numbered pool past the first
-// whose name, "<name>-<n>", occurs in paths, up to poolSlotBound. No other
-// member needs checking. Members' folders differ only where the work_dir
-// renders the member's name, through {{.Agent}} or {{.AgentBase}}. So the path
-// of a folder that holds a member's folder, or lies beneath it, names that
-// member, unless the folder does the same with the first member's folder,
-// which the check resolves already.
-func laterNumberedMembers(a config.Agent, paths []string) []sessionIdentity {
-	if !a.SupportsExpandedSessionIdentities() || len(a.NamepoolNames) > 0 {
-		return nil
-	}
-	upper, bounded := poolSlotBound(a)
+// unlimitedNumberedPool reports whether a runs numbered pool members with no
+// bound on their number, so the check cannot resolve each of them.
+func unlimitedNumberedPool(a config.Agent) bool {
+	_, bounded := poolSlotBound(a)
+	return a.SupportsExpandedSessionIdentities() && len(a.NamepoolNames) == 0 && !bounded
+}
+
+// laterNumberedMembers names each member of a's unlimited numbered pool whose
+// name, "<name>-<n>", occurs in seen and whose number resolved does not hold
+// yet, and records that number in resolved. The name can end at any digit of
+// a digit run after "<name>-", because the work_dir can write a digit right
+// after the name. While the work_dir writes the member's name verbatim
+// (rendersNameVerbatim), members' folders differ only where it writes the
+// name. So the path of a folder that holds a member's folder, or lies beneath
+// it, names that member, unless the folder does the same with the first
+// member's folder, which the check resolves already.
+func laterNumberedMembers(a config.Agent, seen []string, resolved map[int]bool) []sessionIdentity {
 	prefix := a.Name + "-"
-	seen := make(map[int]bool)
 	var slots []int
-	for _, path := range paths {
-		for rest := path; ; {
+	for _, s := range seen {
+		for rest := s; ; {
 			i := strings.Index(rest, prefix)
 			if i < 0 {
 				break
 			}
 			rest = rest[i+len(prefix):]
-			digits := len(rest) - len(strings.TrimLeft(rest, "0123456789"))
-			n, err := strconv.Atoi(rest[:digits])
-			if err != nil || n < 2 || (bounded && n > upper) || seen[n] {
-				continue
+			for end := 1; end <= len(rest) && rest[end-1] >= '0' && rest[end-1] <= '9'; end++ {
+				n, err := strconv.Atoi(rest[:end])
+				if err != nil || n < 2 || resolved[n] {
+					continue
+				}
+				resolved[n] = true
+				slots = append(slots, n)
 			}
-			seen[n] = true
-			slots = append(slots, n)
 		}
 	}
 	sort.Ints(slots)
@@ -222,6 +289,98 @@ func laterNumberedMembers(a config.Agent, paths []string) []sessionIdentity {
 		ids = append(ids, poolMemberIdentity(a, a.Name+"-"+strconv.Itoa(n)))
 	}
 	return ids
+}
+
+// rendersNameVerbatim reports whether the work_dir template spec writes a
+// session's name into the folder only through plain {{.Agent}} and
+// {{.AgentBase}} actions, the only fields that differ between members of one
+// pool. A template that reads the name any other way, such as in a condition,
+// through a function, a variable or dot, or in a nested template, can give
+// any member any folder. An unset work_dir, whose folders write the name
+// verbatim or not at all, and a spec that does not parse, which names no
+// folder, pass.
+func rendersNameVerbatim(spec string) bool {
+	if !strings.Contains(spec, "{{") {
+		return true
+	}
+	tmpl, err := template.New("workdir").Parse(spec)
+	if err != nil || tmpl.Tree == nil {
+		return true
+	}
+	return verbatimNodes(tmpl.Root)
+}
+
+// verbatimNodes reports whether list writes a session's name only through
+// plain name actions, and branches only on conditions that do not read it.
+func verbatimNodes(list *parse.ListNode) bool {
+	if list == nil {
+		return true
+	}
+	for _, node := range list.Nodes {
+		switch n := node.(type) {
+		case *parse.TextNode, *parse.CommentNode:
+		case *parse.ActionNode:
+			if !isNameAction(n.Pipe) && readsName(n.Pipe) {
+				return false
+			}
+		case *parse.IfNode:
+			if readsName(n.Pipe) || !verbatimNodes(n.List) || !verbatimNodes(n.ElseList) {
+				return false
+			}
+		default:
+			// range, with and template change or hide what dot holds.
+			return false
+		}
+	}
+	return true
+}
+
+// isNameAction reports whether pipe is a plain {{.Agent}} or {{.AgentBase}}.
+func isNameAction(pipe *parse.PipeNode) bool {
+	if pipe == nil || len(pipe.Decl) > 0 || len(pipe.Cmds) != 1 || len(pipe.Cmds[0].Args) != 1 {
+		return false
+	}
+	field, ok := pipe.Cmds[0].Args[0].(*parse.FieldNode)
+	return ok && len(field.Ident) == 1 && isNameField(field.Ident[0])
+}
+
+// readsName reports whether node can read a session's name: a field chain
+// that starts at a name field, dot, a variable, or a pipeline that declares
+// one.
+func readsName(node parse.Node) bool {
+	switch n := node.(type) {
+	case *parse.PipeNode:
+		if n == nil {
+			return false
+		}
+		if len(n.Decl) > 0 {
+			return true
+		}
+		for _, cmd := range n.Cmds {
+			if readsName(cmd) {
+				return true
+			}
+		}
+	case *parse.CommandNode:
+		for _, arg := range n.Args {
+			if readsName(arg) {
+				return true
+			}
+		}
+	case *parse.FieldNode:
+		return len(n.Ident) > 0 && isNameField(n.Ident[0])
+	case *parse.ChainNode:
+		return readsName(n.Node)
+	case *parse.DotNode, *parse.VariableNode:
+		return true
+	}
+	return false
+}
+
+// isNameField reports whether the PathContext field name holds the session's
+// name.
+func isNameField(name string) bool {
+	return name == "Agent" || name == "AgentBase"
 }
 
 // poolMemberIdentity is the identity of the member of a's pool named member.

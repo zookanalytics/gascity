@@ -137,6 +137,58 @@ func TestValidatePrunedWorkDirIsolationRefusesASharedPrunedFolder(t *testing.T) 
 				`agent "demo/seat" prunes its session folder "<city>/.gc/worktrees/demo/worker-4" when a session closes, and agent "demo/worker" works in the same folder`,
 			},
 		},
+		{
+			name: "a work_dir condition gives one member of a bounded pool the folder another agent works in",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: `.gc/worktrees/{{.Rig}}/{{if eq .AgentBase "worker-3"}}shared{{else}}{{.AgentBase}}{{end}}`, MaxActiveSessions: intPtr(3)},
+				keeperAgent(shared),
+			},
+			findings: []string{
+				`agent "demo/worker" prunes its session folder "<city>/.gc/worktrees/demo/shared" when a session closes, and agent "demo/keeper" works in the same folder`,
+			},
+		},
+		{
+			name: "a member of a pool with no max_active_sessions whose work_dir writes a digit after the name",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/{{.AgentBase}}0"},
+				keeperAgent(".gc/worktrees/{{.Rig}}/worker-30"),
+			},
+			findings: []string{
+				`agent "demo/worker" prunes its session folder "<city>/.gc/worktrees/demo/worker-30" when a session closes, and agent "demo/keeper" works in the same folder`,
+			},
+		},
+		{
+			name: "a pool with no max_active_sessions whose work_dir reads the name in a condition",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: `.gc/worktrees/{{.Rig}}/{{if eq .AgentBase "worker-7"}}shared{{else}}{{.AgentBase}}{{end}}`},
+				keeperAgent(".gc/worktrees/{{.Rig}}/keeper"),
+			},
+			findings: []string{
+				`agent "demo/worker" can run any number of pool sessions, and its work_dir ".gc/worktrees/{{.Rig}}/{{if eq .AgentBase \"worker-7\"}}shared{{else}}{{.AgentBase}}{{end}}" can read the session's name other than as {{.Agent}} or {{.AgentBase}}, such as in a condition, through dot or a variable, or inside range, with or template, so gc cannot list the folders its sessions work in; set max_active_sessions on agent "demo/worker", or use the name in work_dir only as {{.Agent}} or {{.AgentBase}}`,
+			},
+		},
+		{
+			name: "a pool with no max_active_sessions that keeps its folders reads the name in a condition while another agent prunes",
+			agents: []config.Agent{
+				{Name: "chat", Dir: "demo", WorkDir: `.gc/worktrees/{{.Rig}}/{{if eq .AgentBase "chat-2"}}lead{{else}}{{.AgentBase}}{{end}}`, PruneWorkerDir: boolPtr(false)},
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/seat", MaxActiveSessions: intPtr(1)},
+			},
+			findings: []string{
+				`agent "demo/chat" can run any number of pool sessions, and its work_dir`,
+			},
+		},
+		{
+			name: "a later member's folder names a member of another pool",
+			agents: []config.Agent{
+				{Name: "x", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/c{{.AgentBase}}"},
+				{Name: "cx", Dir: "demo", WorkDir: perMember, PruneWorkerDir: boolPtr(false)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/yx-5"),
+			},
+			findings: []string{
+				`agent "demo/x" prunes its session folder "<city>/.gc/worktrees/demo/cx-1" when a session closes, and agent "demo/cx" works in the same folder`,
+				`agent "demo/x" prunes its session folder "<city>/.gc/worktrees/demo/cx-5" when a session closes, and agent "demo/cx" works in the same folder`,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -154,7 +206,7 @@ func TestValidatePrunedWorkDirIsolationRefusesASharedPrunedFolder(t *testing.T) 
 					t.Errorf("error does not report %q:\n%s", want, msg)
 				}
 			}
-			if got := strings.Count(msg, " prunes its session folder "); got != len(tt.findings) {
+			if got := strings.Count(msg, "\n") + 1; got != len(tt.findings) {
 				t.Errorf("error reports %d findings, want %d:\n%s", got, len(tt.findings), msg)
 			}
 		})
@@ -234,6 +286,20 @@ func TestValidatePrunedWorkDirIsolationAcceptsFoldersNoPruneTakesFromAnother(t *
 				keeperAgent(shared),
 			},
 		},
+		{
+			name: "a pool with no max_active_sessions whose work_dir branches on another field",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: ".gc/worktrees/{{if .Rig}}{{.Rig}}/{{end}}{{.AgentBase}}"},
+				keeperAgent(".gc/worktrees/{{.Rig}}/keeper"),
+			},
+		},
+		{
+			name: "a pool with no max_active_sessions whose work_dir reads the name in a condition while no session prunes",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: `.gc/worktrees/{{.Rig}}/{{if eq .AgentBase "worker-7"}}shared{{else}}{{.AgentBase}}{{end}}`, PruneWorkerDir: boolPtr(false)},
+				keeperAgent(shared),
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -290,28 +356,99 @@ func TestValidatePrunedWorkDirIsolationAcceptsACityOfPerInstanceFolders(t *testi
 }
 
 func TestValidatePrunedWorkDirIsolationComparesFoldersThroughSymlinks(t *testing.T) {
-	clearWorktreesRootEnv(t)
-	cityPath := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(cityPath, ".gc", "worktrees", "demo", "shared"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(cityPath, ".gc", "worktrees", "demo"), filepath.Join(cityPath, "alias")); err != nil {
-		t.Fatal(err)
-	}
-	cfg := &config.City{
-		Agents: []config.Agent{
-			{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/shared", MaxActiveSessions: intPtr(1)},
-			keeperAgent("alias/shared"),
+	perMember := ".gc/worktrees/{{.Rig}}/{{.AgentBase}}"
+	tests := []struct {
+		name string
+		// folder is made under the worktrees root, and <city>/alias links
+		// to target, beneath it.
+		folder, target string
+		agents         []config.Agent
+		want           string
+	}{
+		{
+			name:   "a folder reached through a symlinked parent",
+			folder: "demo/shared",
+			target: "demo",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/shared", MaxActiveSessions: intPtr(1)},
+				keeperAgent("alias/shared"),
+			},
+			want: `agent "demo/seat" prunes its session folder "<city>/.gc/worktrees/demo/shared" when a session closes, and agent "demo/keeper" works in the same folder`,
 		},
-		Rigs: demoRigs(cityPath),
+		{
+			name:   "a symlink to the folder of a bounded pool's member",
+			folder: "demo/worker-3",
+			target: "demo/worker-3",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: perMember, MaxActiveSessions: intPtr(3)},
+				keeperAgent("alias"),
+			},
+			want: `agent "demo/worker" prunes its session folder "<city>/.gc/worktrees/demo/worker-3" when a session closes, and agent "demo/keeper" works in the same folder`,
+		},
+		{
+			name:   "a symlink to the folder of a member of a pool with no max_active_sessions",
+			folder: "demo/worker-12",
+			target: "demo/worker-12",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: perMember},
+				keeperAgent("alias"),
+			},
+			want: `agent "demo/worker" prunes its session folder "<city>/.gc/worktrees/demo/worker-12" when a session closes, and agent "demo/keeper" works in the same folder`,
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearWorktreesRootEnv(t)
+			cityPath := t.TempDir()
+			worktrees := filepath.Join(cityPath, ".gc", "worktrees")
+			if err := os.MkdirAll(filepath.Join(worktrees, tt.folder), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(worktrees, tt.target), filepath.Join(cityPath, "alias")); err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.City{Agents: tt.agents, Rigs: demoRigs(cityPath)}
 
-	err := ValidatePrunedWorkDirIsolation(cityPath, cfg)
-	if err == nil {
-		t.Fatal("ValidatePrunedWorkDirIsolation = nil, want a refusal for a folder reached through a symlink")
+			err := ValidatePrunedWorkDirIsolation(cityPath, cfg)
+			if err == nil {
+				t.Fatal("ValidatePrunedWorkDirIsolation = nil, want a refusal for a folder reached through a symlink")
+			}
+			if msg := withoutCityPath(err.Error(), cityPath); !strings.Contains(msg, tt.want) {
+				t.Fatalf("error does not report %q:\n%s", tt.want, msg)
+			}
+		})
 	}
-	if want := `agent "demo/keeper" works in the same folder`; !strings.Contains(withoutCityPath(err.Error(), cityPath), want) {
-		t.Fatalf("error does not report %q: %v", want, err)
+}
+
+func TestRendersNameVerbatim(t *testing.T) {
+	tests := []struct {
+		spec string
+		want bool
+	}{
+		{"", true},
+		{".gc/worktrees/fixed", true},
+		{".gc/worktrees/{{.Rig}}/{{.AgentBase}}", true},
+		{"{{.CityRoot}}/sessions/{{.Agent}}", true},
+		{".gc/worktrees/{{if .Rig}}{{.Rig}}/{{end}}{{.AgentBase}}", true},
+		{`{{.Rig | printf "%s"}}/{{.AgentBase}}`, true},
+		{"{{/* the member's own folder */}}{{.AgentBase}}", true},
+		{"{{.NoSuchField}", true},
+		{`{{if eq .AgentBase "worker-3"}}shared{{else}}{{.AgentBase}}{{end}}`, false},
+		{`{{if .Rig}}a{{else if eq .Agent "demo/worker-3"}}b{{end}}`, false},
+		{`{{printf "%s" .AgentBase}}`, false},
+		{`{{.AgentBase | printf "%s"}}`, false},
+		{"{{slice .AgentBase 0 6}}", false},
+		{"{{len .Agent}}", false},
+		{"{{with .Rig}}{{.}}/{{end}}{{.AgentBase}}", false},
+		{"{{$name := .AgentBase}}{{$name}}", false},
+		{"{{$.AgentBase}}", false},
+		{"{{.}}", false},
+		{`{{define "x"}}{{.AgentBase}}{{end}}{{template "x" .}}`, false},
+	}
+	for _, tt := range tests {
+		if got := rendersNameVerbatim(tt.spec); got != tt.want {
+			t.Errorf("rendersNameVerbatim(%q) = %v, want %v", tt.spec, got, tt.want)
+		}
 	}
 }
 
