@@ -1,6 +1,7 @@
 package worktree
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,7 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
-// TestNestedCheckoutRefusal runs the walk over a real worktree holding one
+// TestCheckNestedWork runs the walk over a real worktree holding one
 // thing beneath it. A repository of any shape keeps the tree, and so does a
 // worktree with uncommitted changes, with a commit only its detached HEAD
 // reaches, whose state cannot be read, or that gc worktree ensure provisioned,
@@ -17,7 +18,7 @@ import (
 // that keeps the tree. A clean worktree, files that belong to no repository,
 // a file named HEAD with no objects directory beside it and the tree's own
 // .git keep nothing.
-func TestNestedCheckoutRefusal(t *testing.T) {
+func TestCheckNestedWork(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// plant puts one thing beneath tree and returns the path a refusal
@@ -147,27 +148,31 @@ func TestNestedCheckoutRefusal(t *testing.T) {
 			runGit(t, repo, "worktree", "add", "--quiet", "--detach", tree)
 			keeps := tc.plant(t, tree)
 
-			got := NestedCheckoutRefusal(tree)
+			err := CheckNestedWork(tree)
 			if keeps == "" {
-				if got != "" {
-					t.Fatalf("NestedCheckoutRefusal(%s) = %q, want no refusal", tree, got)
+				if err != nil {
+					t.Fatalf("CheckNestedWork(%s) = %v, want nil", tree, err)
 				}
 				return
 			}
-			if !strings.Contains(got, tc.wantText) || !strings.Contains(got, keeps) {
-				t.Fatalf("NestedCheckoutRefusal(%s) = %q, want it to say %q and name %s", tree, got, tc.wantText, keeps)
+			var kept *NestedWorkError
+			if !errors.As(err, &kept) {
+				t.Fatalf("CheckNestedWork(%s) = %v, want a *NestedWorkError", tree, err)
+			}
+			if !strings.Contains(kept.Reason, tc.wantText) || !strings.Contains(kept.Reason, keeps) {
+				t.Fatalf("CheckNestedWork(%s) = %q, want it to say %q and name %s", tree, kept.Reason, tc.wantText, keeps)
 			}
 		})
 	}
 }
 
-// TestNestedCheckoutRefusalSkipsTheTreesOwnRepository runs the walk over a
+// TestCheckNestedWorkSkipsTheTreesOwnRepository runs the walk over a
 // clone, whose own .git directory is a repository: it is the tree's, not one
 // stored beneath it, so the walk keeps nothing for it.
-func TestNestedCheckoutRefusalSkipsTheTreesOwnRepository(t *testing.T) {
+func TestCheckNestedWorkSkipsTheTreesOwnRepository(t *testing.T) {
 	repo, _ := initTestRepo(t)
-	if got := NestedCheckoutRefusal(repo); got != "" {
-		t.Fatalf("NestedCheckoutRefusal(%s) = %q, want no refusal for the tree's own .git", repo, got)
+	if err := CheckNestedWork(repo); err != nil {
+		t.Fatalf("CheckNestedWork(%s) = %v, want nil for the tree's own .git", repo, err)
 	}
 }
 

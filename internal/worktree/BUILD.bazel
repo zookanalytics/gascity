@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "lock.go",
         "nested.go",
+        "remove.go",
         "worktree.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/worktree",
@@ -24,6 +25,7 @@ go_test(
         "cleanup_reachability_test.go",
         "lock_exclusion_test.go",
         "nested_test.go",
+        "remove_test.go",
         "testenv_import_test.go",
         "worktree_test.go",
     ],

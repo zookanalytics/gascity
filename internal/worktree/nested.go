@@ -38,12 +38,24 @@ func ManagedRefusal(g GitDirReader) string {
 	return fmt.Sprintf("managed worktree of bead %s owned by %q; only its owner removes it (gc worktree cleanup)", provenance.BeadID, provenance.Owner)
 }
 
-// NestedCheckoutRefusal reports why the tree at dir must stay because a
-// repository or a checkout beneath it holds work that removing the tree would
-// lose, or "" when none does. Removing a tree deletes what its own status
-// cannot see: `git worktree remove` deletes ignored paths even without
-// --force, and a recursive delete reads nothing. So the walk reads every
-// directory beneath the tree, whichever repository it belongs to.
+// NestedWorkError is the refusal CheckNestedWork returns for a tree that must
+// stay because of what sits beneath it.
+type NestedWorkError struct {
+	// Reason says what beneath the tree keeps it, naming its path.
+	Reason string
+}
+
+// Error returns the reason the tree stays.
+func (e *NestedWorkError) Error() string { return e.Reason }
+
+// CheckNestedWork returns a *NestedWorkError saying why the tree at dir must
+// stay because a repository or a checkout beneath it holds work that removing
+// the tree would lose, or nil when none does. Removing a tree deletes what its
+// own status cannot see: `git worktree remove` deletes ignored paths even
+// without --force, and a recursive delete reads nothing. So the walk reads
+// every directory beneath the tree, whichever repository it belongs to.
+// Remove and RemoveBroken run it just before they delete a tree. A caller
+// runs it itself only to report what a removal would do without removing.
 //
 // A repository stored beneath the tree keeps it, because removing the tree
 // deletes that repository with every commit, branch and stash in it. The walk
@@ -64,7 +76,7 @@ func ManagedRefusal(g GitDirReader) string {
 // A directory the walk cannot read keeps the tree. Ignored files that belong
 // to no repository, such as build output and caches, go with it. The tree's
 // own .git, a directory or a file, is not beneath it.
-func NestedCheckoutRefusal(dir string) string {
+func CheckNestedWork(dir string) error {
 	root := filepath.Clean(dir)
 	var refusal string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -113,9 +125,12 @@ func NestedCheckoutRefusal(dir string) string {
 		return nil
 	})
 	if err != nil {
-		return fmt.Sprintf("cannot read every checkout beneath it: %v", err)
+		return &NestedWorkError{Reason: fmt.Sprintf("cannot read every checkout beneath it: %v", err)}
 	}
-	return refusal
+	if refusal != "" {
+		return &NestedWorkError{Reason: refusal}
+	}
+	return nil
 }
 
 // isGitDir reports whether dir is a repository's git directory: one named

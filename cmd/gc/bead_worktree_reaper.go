@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -85,9 +86,10 @@ type reapReport struct {
 //     every merged bead's HEAD permanently unreached by any remote ref
 //     (gastownhall/gascity ga-uh1m). A failed probe protects the tree.
 //  7. Nested work: no repository, and no checkout holding work, beneath the
-//     tree (worktree.NestedCheckoutRefusal). `git worktree remove` deletes
-//     ignored paths even without --force, so gate 6 cannot see what an
-//     ignored path holds.
+//     tree. `git worktree remove` deletes ignored paths even without --force,
+//     so gate 6 cannot see what an ignored path holds. The removal makes this
+//     check itself (worktree.Remove), and a dry run runs the same walk
+//     (removeClosedBeadWorktree).
 //
 // When dryRun is true the reaper performs all discovery and classification and
 // emits bead.worktree.reap_skipped events describing what it would reap and
@@ -323,12 +325,19 @@ func reapClosedBeadWorktrees(
 				}
 			}
 
-			// Nested work goes last because its walk reads the whole tree.
-			if reason == "" {
-				reason = worktree.NestedCheckoutRefusal(worktreePath)
-			}
-
 			branch, _ := git.New(worktreePath).CurrentBranch()
+
+			// Gate 7, nested work, is the removal's own check, so a tree every
+			// other gate passed is removed here, or walked in a dry run. A tree
+			// the walk keeps is protected below.
+			if reason == "" {
+				var removeErr error
+				reason, removeErr = removeClosedBeadWorktree(rigRoot, worktreePath, dryRun)
+				if removeErr != nil {
+					fmt.Fprintf(stderr, "reapClosedBeadWorktrees: removing %s: %v\n", worktreePath, removeErr) //nolint:errcheck
+					continue
+				}
+			}
 
 			if reason != "" {
 				if skips.shouldSurface(worktreePath, reason) {
@@ -359,13 +368,7 @@ func reapClosedBeadWorktrees(
 				continue
 			}
 
-			// Remove the worktree from the OWNING rig repository. git worktree
-			// remove must be run from the main repo root, not from within the
-			// worktree being removed.
-			if err := git.New(rigRoot).WorktreeRemove(worktreePath, false); err != nil {
-				fmt.Fprintf(stderr, "reapClosedBeadWorktrees: removing %s: %v\n", worktreePath, err) //nolint:errcheck
-				continue
-			}
+			// removeClosedBeadWorktree removed the tree above.
 			fmt.Fprintf(stderr, //nolint:errcheck
 				"reapClosedBeadWorktrees: removed worktree %s for closed bead %s\n",
 				worktreePath, beadID,
@@ -389,6 +392,27 @@ func reapClosedBeadWorktrees(
 		}
 	}
 	return report
+}
+
+// removeClosedBeadWorktree removes worktreePath, a closed bead's worktree
+// that passed the reaper's first six gates, through rigRoot, the OWNING rig
+// repository: git worktree remove must run from the main repo root, not from
+// within the worktree being removed. The removal (worktree.Remove) walks the
+// tree just before it deletes it, which is gate 7. A dry run removes nothing
+// and runs the same walk. It returns the reason the walk keeps the tree, or
+// else the removal's error.
+func removeClosedBeadWorktree(rigRoot, worktreePath string, dryRun bool) (string, error) {
+	var err error
+	if dryRun {
+		err = worktree.CheckNestedWork(worktreePath)
+	} else {
+		err = worktree.Remove(git.New(rigRoot), worktreePath, false)
+	}
+	var kept *worktree.NestedWorkError
+	if errors.As(err, &kept) {
+		return kept.Reason, nil
+	}
+	return "", err
 }
 
 // reapCandidate is a worktree that survived the closed-bead check and the

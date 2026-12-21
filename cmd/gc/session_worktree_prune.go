@@ -398,12 +398,13 @@ func formatDirtyBlock(dirtyPaths string) string {
 //   - a live process, or a different open session, is working at or beneath the
 //     worker_dir, or the liveness scan is indeterminate (fails closed)
 //   - the worktree has uncommitted changes or unpushed commits
-//   - a repository or a git checkout beneath it holds work the removal would
-//     lose, or the folder cannot be read whole (worktree.NestedCheckoutRefusal)
 //   - the worktree's repository cannot list its worktrees
 //   - another open session records the folder when the open sessions are
 //     listed again just before the removal, or that list does not read
 //     (worktreeRereadBlocksPrune)
+//   - a repository or a git checkout beneath it holds work the removal would
+//     lose, or the folder cannot be read whole, which the removal itself
+//     checks just before it deletes the folder (worktree.Remove)
 //
 // Removal failures are logged but never surfaced — an orphaned worktree
 // still shows up via `gc doctor` later, which is the operator's existing
@@ -461,10 +462,6 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 	if hasUnpushed {
 		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: has unpushed commits\n", workerDir) //nolint:errcheck
 		writeWorktreeStaleMarker(gp, workerDir, worktreeStaleReasonUnpushedCommits, stderr)
-		return false
-	}
-	if reason := worktree.NestedCheckoutRefusal(workerDir); reason != "" {
-		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %s\n", workerDir, reason) //nolint:errcheck
 		return false
 	}
 
@@ -541,10 +538,6 @@ func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg
 		writeWorktreeStaleMarker(gp, workerDir, worktreeStaleReasonUnpushedCommits, stderr)
 		return
 	}
-	if reason := worktree.NestedCheckoutRefusal(workerDir); reason != "" {
-		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %s\n", workerDir, reason) //nolint:errcheck
-		return
-	}
 
 	root, err := worktreeRemovalRoot(gp, workerDir)
 	if err != nil {
@@ -581,17 +574,25 @@ func worktreeRemovalRoot(gp gitProbe, workerDir string) (string, error) {
 
 // removeClosedSessionWorktree removes workerDir, a linked worktree of the
 // repository whose main worktree is root, for the closed session selfID, and
-// reports whether it did. Its last check lists the open sessions again
-// (worktreeRereadBlocksPrune): a session that started in the folder since the
-// first list records the folder on its row, which it writes before its runtime
-// starts, so that list sees it and the folder stays. The removal then deletes
-// the folder where it is, so a session that starts in it after that list finds
-// it gone.
+// reports whether it did. Its last check of its own lists the open sessions
+// again (worktreeRereadBlocksPrune): a session that started in the folder
+// since the first list records the folder on its row, which it writes before
+// its runtime starts, so that list sees it and the folder stays. The removal
+// (worktree.Remove) then walks the folder for a repository or a checkout
+// holding work beneath it, keeps the folder when the walk finds one or cannot
+// read the folder whole, and otherwise deletes the folder where it is, so a
+// session that starts in it after that list finds it gone.
 func removeClosedSessionWorktree(root, workerDir, selfID string, liveness worktreeLivenessInputs, stderr io.Writer) bool {
 	if worktreeRereadBlocksPrune(workerDir, liveness, selfID, stderr) {
 		return false
 	}
-	if err := newGitProbe(root).WorktreeRemove(workerDir, true); err != nil {
+	err := worktree.Remove(newGitProbe(root), workerDir, true)
+	var kept *worktree.NestedWorkError
+	switch {
+	case errors.As(err, &kept):
+		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %s\n", workerDir, kept.Reason) //nolint:errcheck
+		return false
+	case err != nil:
 		fmt.Fprintf(stderr, "session reconciler: pruning worker_dir %s: %v\n", workerDir, err) //nolint:errcheck
 		return false
 	}

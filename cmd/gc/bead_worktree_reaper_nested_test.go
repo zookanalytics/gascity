@@ -17,8 +17,10 @@ import (
 // folder holds work no other repository has. The tree's own status reads
 // clean, and `git worktree remove` deletes ignored paths even without --force,
 // so only the walk beneath the tree sees that work: the reaper protects the
-// tree with a reason that names the path keeping it, and the work stays. With
-// nothing beneath it, the tree is reaped.
+// tree with a reason that names the path keeping it, and the work stays. A dry
+// run first reports the same, and removes nothing. With nothing beneath it,
+// the dry run reports the tree it would reap and leaves it, and the reaper
+// then reaps it.
 func TestReapClosedBeadWorktrees_KeepsATreeHoldingNestedWork(t *testing.T) {
 	cases := append([]testutil.NestedWork{""}, testutil.AllNestedWork...)
 	for _, work := range cases {
@@ -48,11 +50,27 @@ func TestReapClosedBeadWorktrees_KeepsATreeHoldingNestedWork(t *testing.T) {
 			injectLiveness(t, liveWorktreeState{scanned: true})
 
 			var stderr bytes.Buffer
-			report := reapClosedBeadWorktrees(cityPath, reapTestConfig(rigRoot), map[string]beads.Store{reapTestRigName: store}, nil, false, events.Discard, nil, &stderr)
+			stores := map[string]beads.Store{reapTestRigName: store}
+			dry := reapClosedBeadWorktrees(cityPath, reapTestConfig(rigRoot), stores, nil, true, events.Discard, nil, &stderr)
+			if _, err := os.Stat(wt); err != nil {
+				t.Fatalf("the dry run removed the tree: %v", err)
+			}
+			if work == "" {
+				if len(dry.Reaped) != 1 || len(dry.Protected) != 0 {
+					t.Fatalf("dry run = %+v, want the tree it would reap\nstderr:\n%s", dry, stderr.String())
+				}
+			} else if len(dry.Reaped) != 0 || len(dry.Protected) != 1 || !strings.Contains(dry.Protected[0].Reason, nested) {
+				t.Fatalf("dry run = %+v, want the tree protected with a reason naming %s\nstderr:\n%s", dry, nested, stderr.String())
+			}
+
+			report := reapClosedBeadWorktrees(cityPath, reapTestConfig(rigRoot), stores, nil, false, events.Discard, nil, &stderr)
 
 			if work == "" {
 				if len(report.Reaped) != 1 {
 					t.Fatalf("Reaped = %+v, want the tree reaped\nstderr:\n%s", report.Reaped, stderr.String())
+				}
+				if _, err := os.Stat(wt); !os.IsNotExist(err) {
+					t.Fatalf("the reaper left the reaped tree %s: %v", wt, err)
 				}
 				return
 			}

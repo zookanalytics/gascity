@@ -579,7 +579,7 @@ func (c *NestedWorktreePruneCheck) Run(ctx *CheckContext) *CheckResult {
 				continue
 			}
 			seen[candidate] = true
-			c.findings = append(c.findings, classifyNested(c.newGit, live, candidate, parent, wt.Branch))
+			c.findings = append(c.findings, keepNestedWork(classifyNested(c.newGit, live, candidate, parent, wt.Branch)))
 		}
 	}
 
@@ -677,8 +677,12 @@ func (c *NestedWorktreePruneCheck) Fix(_ *CheckContext) error {
 			errs = append(errs, fmt.Errorf("nested worktree %s no longer safe to remove: %s", f.path, reason))
 			continue
 		}
-		gw := c.newGit(f.parent)
-		if err := gw.WorktreeRemove(f.path, true); err != nil {
+		err := worktree.Remove(c.newGit(f.parent), f.path, true)
+		var kept *worktree.NestedWorkError
+		switch {
+		case errors.As(err, &kept):
+			errs = append(errs, fmt.Errorf("nested worktree %s no longer safe to remove: %s", f.path, kept.Reason))
+		case err != nil:
 			errs = append(errs, fmt.Errorf("removing nested worktree %s: %w", f.path, err))
 		}
 	}
@@ -692,11 +696,9 @@ func (c *NestedWorktreePruneCheck) Fix(_ *CheckContext) error {
 // state says, and a clean tree is the normal resting state of a healthy
 // agent between commits, so the git probes alone cannot see the case.
 // The remaining order matches the user's manual recovery procedure:
-// probe git, then status, log. The walk beneath the candidate
-// (worktree.NestedCheckoutRefusal) comes last because it reads the whole
-// tree. It is needed because Fix removes the candidate with --force, which
-// deletes a repository or a checkout that the candidate's own status cannot
-// see.
+// probe git, then status, log. Work beneath the candidate is not one of
+// these gates: Fix's removal (worktree.Remove) walks the candidate itself,
+// and Run reads the same walk for its report (keepNestedWork).
 // There is deliberately no stash gate: refs/stash lives in the shared
 // git-common-dir, so `git stash list` answers "does anyone in this repo
 // have a stash", never "does this worktree", and removing a worktree
@@ -732,11 +734,25 @@ func classifyNested(newGit func(string) gitWorktree, live nestedLiveness, path, 
 		f.reason = "has unpushed commits"
 		return f
 	}
-	if reason := worktree.NestedCheckoutRefusal(path); reason != "" {
-		f.reason = reason
+	f.safeToRm = true
+	return f
+}
+
+// keepNestedWork marks f, a candidate classifyNested found safe to remove,
+// not prunable when a repository or a checkout beneath it holds work, or
+// cannot be read (worktree.CheckNestedWork). Fix removes the candidate with
+// --force, which deletes what the candidate's own status cannot see, and its
+// removal (worktree.Remove) runs this walk itself just before it deletes the
+// candidate. Run reads the walk to report what Fix would keep. It comes after
+// classifyNested's gates because it reads the whole tree.
+func keepNestedWork(f nestedWorktreeFinding) nestedWorktreeFinding {
+	if !f.safeToRm {
 		return f
 	}
-	f.safeToRm = true
+	if err := worktree.CheckNestedWork(f.path); err != nil {
+		f.safeToRm = false
+		f.reason = err.Error()
+	}
 	return f
 }
 

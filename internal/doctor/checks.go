@@ -1894,9 +1894,9 @@ func (c *PackCacheCheck) Fix(_ *CheckContext) error { return nil }
 // WorktreeCheck verifies that worktree .git file pointers are valid.
 // A worktree's .git file contains "gitdir: /path/to/.git/worktrees/name".
 // If the target doesn't exist, the worktree is broken. Fix deletes a broken
-// worktree's whole folder, so a broken worktree that holds a repository or a
-// checkout with work in it beneath it (worktree.NestedCheckoutRefusal) is
-// reported as kept and left in place.
+// worktree's whole folder (worktree.RemoveBroken), which keeps a broken
+// worktree that holds a repository or a checkout with work in it beneath it,
+// so Run reports such a worktree as kept.
 type WorktreeCheck struct {
 	broken []string // broken worktrees Run found no work beneath, for Fix to remove
 }
@@ -1948,8 +1948,8 @@ func (c *WorktreeCheck) Run(ctx *CheckContext) *CheckResult {
 			if isWorktreeValid(wtPath) {
 				continue
 			}
-			if reason := worktree.NestedCheckoutRefusal(wtPath); reason != "" {
-				kept = append(kept, fmt.Sprintf("%s — kept: %s", wtPath, reason))
+			if err := worktree.CheckNestedWork(wtPath); err != nil {
+				kept = append(kept, fmt.Sprintf("%s — kept: %v", wtPath, err))
 				continue
 			}
 			c.broken = append(c.broken, wtPath)
@@ -1982,20 +1982,21 @@ func (c *WorktreeCheck) CanFix() bool { return true }
 
 // Fix removes each broken worktree the last Run found no work beneath. Before
 // each removal it checks again that the worktree is still broken, skipping one
-// that is not, and that no work has come to sit beneath it. It goes on past an
-// entry it cannot remove, so one kept worktree does not strand the rest, and
-// returns the joined errors.
+// that is not, and the removal (worktree.RemoveBroken) keeps one that work has
+// come to sit beneath. It goes on past an entry it cannot remove, so one kept
+// worktree does not strand the rest, and returns the joined errors.
 func (c *WorktreeCheck) Fix(_ *CheckContext) error {
 	var errs []error
 	for _, wtPath := range c.broken {
 		if isWorktreeValid(wtPath) {
 			continue
 		}
-		if reason := worktree.NestedCheckoutRefusal(wtPath); reason != "" {
-			errs = append(errs, fmt.Errorf("broken worktree %s no longer safe to remove: %s", wtPath, reason))
-			continue
-		}
-		if err := os.RemoveAll(wtPath); err != nil {
+		err := worktree.RemoveBroken(wtPath)
+		var kept *worktree.NestedWorkError
+		switch {
+		case errors.As(err, &kept):
+			errs = append(errs, fmt.Errorf("broken worktree %s no longer safe to remove: %s", wtPath, kept.Reason))
+		case err != nil:
 			errs = append(errs, fmt.Errorf("removing broken worktree %s: %w", wtPath, err))
 		}
 	}
