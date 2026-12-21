@@ -13,7 +13,7 @@ diff -ruN a/go/private/context.bzl b/go/private/context.bzl
 +        # without the limit it grows past 13 GB resident, more than a
 +        # 16 GB host holds beside Bazel's server. The limit makes the
 +        # collector run before the heap reaches it. Its value sits above
-+        # the largest live heap of any action here, which
++        # the largest live heap of any action in gascity's build, which
 +        # GODEBUG=gctrace=1 prints, and leaves room in 16 GB for one such
 +        # action, Bazel's server and the system. An action whose heap
 +        # stays below the limit is unaffected. Past it, the runtime caps
