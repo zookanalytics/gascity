@@ -28,6 +28,7 @@ func keeperAgent(dir string) config.Agent {
 
 func TestValidatePrunedWorkDirIsolationRefusesASharedPrunedFolder(t *testing.T) {
 	shared := ".gc/worktrees/{{.Rig}}/shared"
+	perMember := ".gc/worktrees/{{.Rig}}/{{.AgentBase}}"
 	tests := []struct {
 		name     string
 		agents   []config.Agent
@@ -96,6 +97,46 @@ func TestValidatePrunedWorkDirIsolationRefusesASharedPrunedFolder(t *testing.T) 
 				`agent "demo/crew" prunes its session folder "<city>/.gc/worktrees/demo/crew" when a session closes, and its named session "demo/lead" works in the same folder`,
 			},
 		},
+		{
+			name: "a namepool member prunes the folder another agent works in",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: perMember, MaxActiveSessions: intPtr(2), NamepoolNames: []string{"ada", "bob"}},
+				keeperAgent(".gc/worktrees/{{.Rig}}/bob"),
+			},
+			findings: []string{
+				`agent "demo/worker" prunes its session folder "<city>/.gc/worktrees/demo/bob" when a session closes, and agent "demo/keeper" works in the same folder`,
+			},
+		},
+		{
+			name: "the last numbered member max_active_sessions allows prunes the folder another agent works in",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: perMember, MaxActiveSessions: intPtr(3)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/worker-3"),
+			},
+			findings: []string{
+				`agent "demo/worker" prunes its session folder "<city>/.gc/worktrees/demo/worker-3" when a session closes, and agent "demo/keeper" works in the same folder`,
+			},
+		},
+		{
+			name: "a member of a pool with no max_active_sessions prunes a folder that holds another agent's",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: perMember},
+				keeperAgent(".gc/worktrees/{{.Rig}}/worker-12/inner"),
+			},
+			findings: []string{
+				`agent "demo/worker" prunes its session folder "<city>/.gc/worktrees/demo/worker-12" when a session closes, and agent "demo/keeper" works in "<city>/.gc/worktrees/demo/worker-12/inner" beneath it`,
+			},
+		},
+		{
+			name: "a pool seat prunes the folder a later numbered member works in",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/worker-4", MaxActiveSessions: intPtr(1)},
+				{Name: "worker", Dir: "demo", WorkDir: perMember, MaxActiveSessions: intPtr(4), PruneWorkerDir: boolPtr(false)},
+			},
+			findings: []string{
+				`agent "demo/seat" prunes its session folder "<city>/.gc/worktrees/demo/worker-4" when a session closes, and agent "demo/worker" works in the same folder`,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -148,6 +189,20 @@ func TestValidatePrunedWorkDirIsolationAcceptsFoldersNoPruneTakesFromAnother(t *
 			agents: []config.Agent{
 				{Name: "pool", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/pool/{{.AgentBase}}", MaxActiveSessions: intPtr(3)},
 				keeperAgent(".gc/worktrees/{{.Rig}}/keeper"),
+			},
+		},
+		{
+			name: "a numbered member past max_active_sessions",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/{{.AgentBase}}", MaxActiveSessions: intPtr(3)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/worker-4"),
+			},
+		},
+		{
+			name: "a namepool name past max_active_sessions",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/{{.AgentBase}}", MaxActiveSessions: intPtr(2), NamepoolNames: []string{"ada", "bob", "cy"}},
+				keeperAgent(".gc/worktrees/{{.Rig}}/cy"),
 			},
 		},
 		{
