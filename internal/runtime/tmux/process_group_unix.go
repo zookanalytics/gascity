@@ -15,6 +15,8 @@ func signalPID(pid int, signal processSignal) error {
 		sig = syscall.SIGTERM
 	case processSignalKill:
 		sig = syscall.SIGKILL
+	case processSignalChild:
+		sig = syscall.SIGCHLD
 	default:
 		return fmt.Errorf("unsupported process signal %q", signal)
 	}
