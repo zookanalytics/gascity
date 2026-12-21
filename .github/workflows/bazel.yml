@@ -506,7 +506,7 @@ jobs:
     # has no Blacksmith: ubuntu-24.04 (the header).
     runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-24.04' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
     # In mode local the runner executes every action and test itself, with no
-    # remote cache, and the integration lane runs one test at a time (the
+    # remote cache, and acceptance and integration run one test at a time (the
     # bazel test step below). On a fork's runner, GitHub's standard runner
     # for a public repository with 4 vCPU, the unit lane takes about 90 to
     # 110 minutes, and the integration lane up to about 70. A lane still
@@ -770,14 +770,14 @@ jobs:
           set -o pipefail
           read -r -a args <<<"$CMD"
           # In mode local the tests run on this job's own runner, which has 4
-          # vCPUs for the integration lane, and Bazel's default runs one test
-          # per CPU. An integration test can run a whole city, with its own
-          # supervisor and Dolt server, and four tests at once there miss the
-          # wall-clock bounds that gc and the tests set. So in mode local the
-          # integration lane runs its tests one at a time. Other lanes and
-          # other modes keep Bazel's default.
-          if [ "$MODE" = local ] && [ "$LANE" = integration ]; then
-            args+=(--local_test_jobs=1)
+          # vCPUs on a fork, and Bazel's default runs one test per CPU. An
+          # integration or acceptance test can run a whole city, with its own
+          # supervisor and Dolt server, and four such tests at once can miss
+          # the wall-clock bounds that gc and the tests set. So in mode local
+          # the integration and acceptance lanes run their tests one at a
+          # time. Other lanes and other modes keep Bazel's default.
+          if [ "$MODE" = local ]; then
+            case "$LANE" in integration|acceptance) args+=(--local_test_jobs=1) ;; esac
           fi
           rc=0
           start=$(date +%s)
