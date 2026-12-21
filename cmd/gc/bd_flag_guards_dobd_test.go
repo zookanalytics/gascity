@@ -140,8 +140,17 @@ func TestGcBdFlagGuardsForwardWhatTheyAccept(t *testing.T) {
 				if strings.Contains(got.stderr, "empty rig or role segment") {
 					t.Errorf("gc bd %q: the assignee-shape guard read a read-only argv: exit %d, stderr %q", argv, got.code, got.stderr)
 				}
-				if city.opts.storage == "" && (got.code != 0 || !got.ran) {
-					t.Errorf("gc bd %q = exit %d, ran %v, stderr %q; want it forwarded", argv, got.code, got.ran, got.stderr)
+				// gc places a verb behind its own flags, so a ready frontier
+				// is forwarded with the two exclusions gc appends to it
+				// (rewriteBdReadyInternalArgs). Any other argv is forwarded
+				// as written.
+				forwarded := got.ran
+				if argv[len(argv)-1] == "ready" {
+					rewritten := strings.Join(argv, " ") + " --exclude-type=" + sessionBeadType + " --exclude-label=" + labelOrderTracking
+					forwarded = forwarded || slices.Contains(got.reads, rewritten)
+				}
+				if city.opts.storage == "" && (got.code != 0 || !forwarded) {
+					t.Errorf("gc bd %q = exit %d, ran %v, reads %q, stderr %q; want it forwarded", argv, got.code, got.ran, got.reads, got.stderr)
 				}
 			})
 		}
