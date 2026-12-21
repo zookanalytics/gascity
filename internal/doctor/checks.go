@@ -1929,7 +1929,7 @@ func (c *WorktreeCheck) Run(ctx *CheckContext) *CheckResult {
 		return r
 	}
 
-	var total int
+	var total, unreadable int
 	var kept []string
 	for _, rigEntry := range rigEntries {
 		if !rigEntry.IsDir() {
@@ -1948,8 +1948,12 @@ func (c *WorktreeCheck) Run(ctx *CheckContext) *CheckResult {
 			if isWorktreeValid(wtPath) {
 				continue
 			}
-			if err := worktree.CheckNestedWork(wtPath); err != nil {
-				kept = append(kept, fmt.Sprintf("%s — kept: %v", wtPath, err))
+			var refusal *worktree.NestedWorkError
+			if errors.As(worktree.CheckNestedWork(wtPath), &refusal) {
+				kept = append(kept, fmt.Sprintf("%s — kept: %s", wtPath, refusal.Reason))
+				if refusal.Unreadable {
+					unreadable++
+				}
 				continue
 			}
 			c.broken = append(c.broken, wtPath)
@@ -1971,8 +1975,8 @@ func (c *WorktreeCheck) Run(ctx *CheckContext) *CheckResult {
 	r.Details = slices.Concat(c.broken, kept)
 	r.FixHint = "run gc doctor --fix to remove broken worktrees"
 	if len(kept) > 0 {
-		r.Message = fmt.Sprintf("%d broken worktree(s) (%d kept due to work beneath them)", len(c.broken)+len(kept), len(kept))
-		r.FixHint = "run gc doctor --fix to remove broken worktrees; it keeps each one with work beneath it, so move that work out first"
+		r.Message = fmt.Sprintf("%d broken worktree(s) (%d kept due to work beneath them, %d because the check cannot read them whole)", len(c.broken)+len(kept), len(kept)-unreadable, unreadable)
+		r.FixHint = "run gc doctor --fix to remove broken worktrees; it keeps each one with work beneath it, or that it cannot read whole, so move that work out, or make the folder readable, first"
 	}
 	return r
 }

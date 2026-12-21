@@ -24,18 +24,25 @@ type GitDirReader interface {
 // that does not exist leaves the checkout to other removals; a git directory
 // or a record that cannot be read keeps it.
 func ManagedRefusal(g GitDirReader) string {
+	reason, _ := managedRefusal(g)
+	return reason
+}
+
+// managedRefusal is ManagedRefusal, and also reports whether its refusal is
+// that the provenance cannot be read.
+func managedRefusal(g GitDirReader) (reason string, unreadable bool) {
 	gitDir, err := g.GitDir()
 	if err != nil {
-		return fmt.Sprintf("cannot read its worktree provenance: %v", err)
+		return fmt.Sprintf("cannot read its worktree provenance: %v", err), true
 	}
 	provenance, err := ReadProvenanceAt(gitDir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return ""
+		return "", false
 	}
 	if err != nil {
-		return fmt.Sprintf("cannot read its worktree provenance: %v", err)
+		return fmt.Sprintf("cannot read its worktree provenance: %v", err), true
 	}
-	return fmt.Sprintf("managed worktree of bead %s owned by %q; only its owner removes it (gc worktree cleanup)", provenance.BeadID, provenance.Owner)
+	return fmt.Sprintf("managed worktree of bead %s owned by %q; only its owner removes it (gc worktree cleanup)", provenance.BeadID, provenance.Owner), false
 }
 
 // NestedWorkError is the refusal CheckNestedWork returns for a tree that must
@@ -43,6 +50,10 @@ func ManagedRefusal(g GitDirReader) string {
 type NestedWorkError struct {
 	// Reason says what beneath the tree keeps it, naming its path.
 	Reason string
+	// Unreadable reports that the walk could not read what keeps the tree, a
+	// directory or a checkout beneath it, so whether work sits there is
+	// unknown, rather than that it found work there.
+	Unreadable bool
 }
 
 // Error returns the reason the tree stays.
@@ -79,6 +90,7 @@ func (e *NestedWorkError) Error() string { return e.Reason }
 func CheckNestedWork(dir string) error {
 	root := filepath.Clean(dir)
 	var refusal string
+	var unreadable bool
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -105,18 +117,23 @@ func CheckNestedWork(dir string) error {
 			return nil
 		}
 		g := git.New(checkout)
-		if reason := ManagedRefusal(g); reason != "" {
-			refusal = fmt.Sprintf("worktree %s beneath it: %s", checkout, reason)
+		if reason, unread := managedRefusal(g); reason != "" {
+			refusal, unreadable = fmt.Sprintf("worktree %s beneath it: %s", checkout, reason), unread
 			return fs.SkipAll
 		}
-		if g.HasUncommittedWork() {
-			refusal = fmt.Sprintf("checkout %s beneath it has uncommitted changes, or its state cannot be read", checkout)
+		status, err := g.StatusPorcelain()
+		switch {
+		case err != nil:
+			refusal, unreadable = fmt.Sprintf("cannot read the state of checkout %s beneath it: %v", checkout, err), true
+			return fs.SkipAll
+		case status != "":
+			refusal = fmt.Sprintf("checkout %s beneath it has uncommitted changes", checkout)
 			return fs.SkipAll
 		}
 		unreachable, err := g.HasUnreachableCommitsResult()
 		switch {
 		case err != nil:
-			refusal = fmt.Sprintf("cannot read whether checkout %s beneath it holds commits no ref reaches: %v", checkout, err)
+			refusal, unreadable = fmt.Sprintf("cannot read whether checkout %s beneath it holds commits no ref reaches: %v", checkout, err), true
 			return fs.SkipAll
 		case unreachable:
 			refusal = fmt.Sprintf("checkout %s beneath it holds commits no branch, tag or remote-tracking ref reaches", checkout)
@@ -125,10 +142,10 @@ func CheckNestedWork(dir string) error {
 		return nil
 	})
 	if err != nil {
-		return &NestedWorkError{Reason: fmt.Sprintf("cannot read every checkout beneath it: %v", err)}
+		return &NestedWorkError{Reason: fmt.Sprintf("cannot read every checkout beneath it: %v", err), Unreadable: true}
 	}
 	if refusal != "" {
-		return &NestedWorkError{Reason: refusal}
+		return &NestedWorkError{Reason: refusal, Unreadable: unreadable}
 	}
 	return nil
 }

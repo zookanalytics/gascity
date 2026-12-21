@@ -749,9 +749,11 @@ func keepNestedWork(f nestedWorktreeFinding) nestedWorktreeFinding {
 	if !f.safeToRm {
 		return f
 	}
-	if err := worktree.CheckNestedWork(f.path); err != nil {
+	var kept *worktree.NestedWorkError
+	if errors.As(worktree.CheckNestedWork(f.path), &kept) {
 		f.safeToRm = false
-		f.reason = err.Error()
+		f.reason = kept.Reason
+		f.probeErr = kept.Unreadable
 	}
 	return f
 }

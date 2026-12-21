@@ -91,6 +91,9 @@ func TestNestedWorktreePruneCheck_KeepsACandidateHoldingNestedWork(t *testing.T)
 			if c.findings[0].safeToRm || !strings.Contains(c.findings[0].reason, nested) {
 				t.Fatalf("finding = %+v, want it kept with a reason naming %s", c.findings[0], nested)
 			}
+			if c.findings[0].probeErr || r.Status != StatusOK {
+				t.Fatalf("status = %d, finding = %+v, want work found beneath the candidate, not an inspection failure", r.Status, c.findings[0])
+			}
 			if !strings.Contains(strings.Join(r.Details, "\n"), nested) {
 				t.Fatalf("details = %v, want them to name %s", r.Details, nested)
 			}
@@ -102,6 +105,46 @@ func TestNestedWorktreePruneCheck_KeepsACandidateHoldingNestedWork(t *testing.T)
 			}
 			intact(t)
 		})
+	}
+}
+
+// plantUnreadableCheckout makes path a linked worktree of a new repository
+// whose index git cannot read, so nothing can tell whether it holds work.
+func plantUnreadableCheckout(t *testing.T, path string) {
+	t.Helper()
+	other, _ := testutil.InitGitRepo(t)
+	testutil.RunGit(t, other, "worktree", "add", "--quiet", "--detach", path)
+	index := filepath.Join(testutil.RunGit(t, path, "rev-parse", "--absolute-git-dir"), "index")
+	if err := os.WriteFile(index, []byte("not an index"), 0o644); err != nil {
+		t.Fatalf("writing %s: %v", index, err)
+	}
+}
+
+// TestNestedWorktreePruneCheck_ReportsAnUnreadableWalkAsAnInspectionFailure
+// runs the check over a candidate whose ignored nested/ folder holds a
+// checkout git cannot read. The walk beneath the candidate cannot tell whether
+// that checkout holds work, so Run keeps the candidate as an inspection
+// failure and warns, where work the walk finds leaves the check OK.
+func TestNestedWorktreePruneCheck_ReportsAnUnreadableWalkAsAnInspectionFailure(t *testing.T) {
+	city := t.TempDir()
+	rig := pushedRigWithExclude(t, "worktrees/", "nested/")
+	home := filepath.Join(city, ".gc", "worktrees", "rig-a", "polecat-1")
+	testutil.RunGit(t, rig, "worktree", "add", "--quiet", "--detach", home)
+	candidate := filepath.Join(home, "worktrees", "task")
+	testutil.RunGit(t, rig, "worktree", "add", "--quiet", "--detach", candidate)
+	nested := filepath.Join(candidate, "nested", "keep")
+	plantUnreadableCheckout(t, nested)
+
+	c := NewNestedWorktreePruneCheck(config.DoctorConfig{}, noLiveWorktrees)
+	r := c.Run(&CheckContext{CityPath: city})
+	if len(c.findings) != 1 || c.findings[0].safeToRm || !c.findings[0].probeErr {
+		t.Fatalf("findings = %+v, want the candidate kept as an inspection failure", c.findings)
+	}
+	if r.Status != StatusWarning || !strings.Contains(r.Message, "1 inspection failure") {
+		t.Fatalf("status = %d, message = %q, want a warning that counts the inspection failure", r.Status, r.Message)
+	}
+	if !strings.Contains(strings.Join(r.Details, "\n"), nested) {
+		t.Fatalf("details = %v, want them to name %s", r.Details, nested)
 	}
 }
 
@@ -188,6 +231,28 @@ func TestWorktreeCheck_KeepsABrokenWorktreeHoldingNestedWork(t *testing.T) {
 			}
 			intact(t)
 		})
+	}
+}
+
+// TestWorktreeCheck_CountsAnUnreadableWorktreeApart runs the check over a
+// broken worktree holding work beneath it and one holding a checkout git
+// cannot read. Run keeps both, and its message counts the one kept for work
+// apart from the one it cannot read whole.
+func TestWorktreeCheck_CountsAnUnreadableWorktreeApart(t *testing.T) {
+	city := setupCity(t, "[workspace]\nname = \"test\"\n")
+	withWork := filepath.Join(city, ".gc", "worktrees", "myrig", "agent1")
+	brokenWorktreeAt(t, withWork)
+	testutil.PlantNestedWork(t, filepath.Join(withWork, "nested", "keep"), testutil.AllNestedWork[0])
+	unread := filepath.Join(city, ".gc", "worktrees", "myrig", "agent2")
+	brokenWorktreeAt(t, unread)
+	plantUnreadableCheckout(t, filepath.Join(unread, "nested", "keep"))
+
+	r := (&WorktreeCheck{}).Run(&CheckContext{CityPath: city})
+	if r.Status != StatusError {
+		t.Fatalf("status = %d, want Error for broken worktrees; msg=%s", r.Status, r.Message)
+	}
+	if want := "1 kept due to work beneath them, 1 because the check cannot read them whole"; !strings.Contains(r.Message, want) {
+		t.Fatalf("message = %q, want it to say %q", r.Message, want)
 	}
 }
 

@@ -15,7 +15,9 @@ import (
 // worktree with uncommitted changes, with a commit only its detached HEAD
 // reaches, whose state cannot be read, or that gc worktree ensure provisioned,
 // and so does a directory the walk cannot read. Each refusal names the path
-// that keeps the tree. A clean worktree, files that belong to no repository,
+// that keeps the tree, and is Unreadable exactly when the walk could not read
+// that path rather than found work there. A clean worktree, files that belong
+// to no repository,
 // a file named HEAD with no objects directory beside it and the tree's own
 // .git keep nothing.
 func TestCheckNestedWork(t *testing.T) {
@@ -25,6 +27,9 @@ func TestCheckNestedWork(t *testing.T) {
 		// names, or "" when the tree may go.
 		plant    func(t *testing.T, tree string) string
 		wantText string
+		// unreadable is whether the refusal says the walk could not read what
+		// keeps the tree.
+		unreadable bool
 	}{
 		{name: "nothing beneath it", plant: func(*testing.T, string) string { return "" }},
 		{
@@ -78,6 +83,21 @@ func TestCheckNestedWork(t *testing.T) {
 			wantText: "has uncommitted changes",
 		},
 		{
+			name: "a worktree of another repository whose index cannot be read",
+			plant: func(t *testing.T, tree string) string {
+				other, _ := initTestRepo(t)
+				path := filepath.Join(tree, "worktrees", "corrupt")
+				runGit(t, other, "worktree", "add", "--quiet", "--detach", path)
+				index := filepath.Join(runGit(t, path, "rev-parse", "--absolute-git-dir"), "index")
+				if err := os.WriteFile(index, []byte("not an index"), 0o644); err != nil {
+					t.Fatalf("writing %s: %v", index, err)
+				}
+				return path
+			},
+			wantText:   "cannot read the state of checkout",
+			unreadable: true,
+		},
+		{
 			name: "a worktree whose detached HEAD holds a commit no ref reaches",
 			plant: func(t *testing.T, tree string) string {
 				other, _ := initTestRepo(t)
@@ -97,7 +117,8 @@ func TestCheckNestedWork(t *testing.T) {
 				runGit(t, path, "symbolic-ref", "HEAD", "refs/heads/unborn")
 				return path
 			},
-			wantText: "cannot read whether checkout",
+			wantText:   "cannot read whether checkout",
+			unreadable: true,
 		},
 		{
 			name: "a worktree whose git directory is gone",
@@ -111,7 +132,8 @@ func TestCheckNestedWork(t *testing.T) {
 				}
 				return path
 			},
-			wantText: "cannot read its worktree provenance",
+			wantText:   "cannot read its worktree provenance",
+			unreadable: true,
 		},
 		{
 			name: "a clean worktree gc worktree ensure provisioned",
@@ -139,7 +161,8 @@ func TestCheckNestedWork(t *testing.T) {
 				t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
 				return locked
 			},
-			wantText: "cannot read every checkout beneath it",
+			wantText:   "cannot read every checkout beneath it",
+			unreadable: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -161,6 +184,9 @@ func TestCheckNestedWork(t *testing.T) {
 			}
 			if !strings.Contains(kept.Reason, tc.wantText) || !strings.Contains(kept.Reason, keeps) {
 				t.Fatalf("CheckNestedWork(%s) = %q, want it to say %q and name %s", tree, kept.Reason, tc.wantText, keeps)
+			}
+			if kept.Unreadable != tc.unreadable {
+				t.Fatalf("CheckNestedWork(%s) = %q with Unreadable %t, want %t", tree, kept.Reason, kept.Unreadable, tc.unreadable)
 			}
 		})
 	}
