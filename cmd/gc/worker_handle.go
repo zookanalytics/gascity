@@ -102,6 +102,11 @@ func workerFactoryWithAttribution(
 		}
 		searchPaths = worker.MergeSearchPaths(cfg.Daemon.ObservePaths)
 	}
+	// A launch resolves its session's template as the controller does, over
+	// this factory's provider and session store (cliLaunchTemplate).
+	resolveLaunch := func(info session.Info, now time.Time) templateResolution {
+		return cliLaunchTemplate(newAgentBuildParams(loadedCityName(cfg, cityPath), cityPath, cfg, sp, now.UTC(), store, os.Stderr), info, now)
+	}
 	return worker.NewFactory(worker.FactoryConfig{
 		Store:                   store,
 		Provider:                sp,
@@ -112,7 +117,7 @@ func workerFactoryWithAttribution(
 		UsageSink:               usageSinkForCity(cfg, cityPath),
 		ResolveTransport:        resolveTransport,
 		ResolveSessionRuntime:   workerSessionRuntimeResolverWithConfig(cityPath, cfg),
-		LaunchHints:             cliLaunchHints(cityPath, cfg),
+		LaunchHints:             cliLaunchHints(cityPath, cfg, resolveLaunch),
 		StaleKeyDetectionWaiter: waiter,
 		Pricing:                 cfg.PricingRegistry(),
 		RuntimeLeaseTTL:         session.RuntimeLeaseTTLFor(cfg),
@@ -822,13 +827,6 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	// path does; this resume resolver builds runtime.Config directly and never
 	// routes through resolveTemplate (gc-6bw8o).
 	applyWorkerOverlayHints(&runtimeHints, cfg, cityPath, info.Template, resolved)
-	// Deliver the startup prompt the way the reconciler's resume does: this
-	// resolver builds runtime.Config directly, so without it a resumed launch
-	// leaves the SessionStart hook as the only carrier of the prompt (ga-4k4zfk).
-	runtimeHints, err = startupPromptCity{path: cityPath, cfg: cfg, stderr: os.Stderr}.applyTo(info, resolved, transport, runtimeHints)
-	if err != nil {
-		return nil, err
-	}
 	return &worker.ResolvedRuntime{
 		Command:    command,
 		WorkDir:    workDir,

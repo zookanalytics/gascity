@@ -9,9 +9,10 @@ import (
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
-// FactoryConfig.LaunchHints reaches the factory's session manager: a start
-// of the manager's own that launches a session's runtime launches with the
-// hints it returns.
+// FactoryConfig.LaunchHints reaches the factory's session manager: the
+// manager's create that starts the session it creates, and a later start of
+// the manager's own, each launch the session's runtime with the hints it
+// returns.
 func TestFactoryThreadsLaunchHintsToTheManager(t *testing.T) {
 	cityPath := t.TempDir()
 	sp := runtime.NewFake()
@@ -40,8 +41,8 @@ func TestFactoryThreadsLaunchHintsToTheManager(t *testing.T) {
 	if err := factory.manager.Start(ctx, actor, info.ID, sessionpkg.BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if len(asked) != 1 || asked[0] != info.ID {
-		t.Fatalf("LaunchHints asked about %v, want [%s]", asked, info.ID)
+	if len(asked) != 2 || asked[0] != info.ID || asked[1] != info.ID {
+		t.Fatalf("LaunchHints asked about %v, want [%s %s], the create's start and the resume", asked, info.ID, info.ID)
 	}
 	var launched []string
 	for _, call := range sp.Calls {
@@ -49,7 +50,7 @@ func TestFactoryThreadsLaunchHintsToTheManager(t *testing.T) {
 			launched = append(launched, call.Config.Nudge)
 		}
 	}
-	if n := len(launched); n == 0 || launched[n-1] != "opening text" {
-		t.Fatalf("launches' first turns = %q, want the resume to type the hook's %q", launched, "opening text")
+	if len(launched) != 2 || launched[0] != "opening text" || launched[1] != "opening text" {
+		t.Fatalf("launches' first turns = %q, want the create's start and the resume each to type the hook's %q", launched, "opening text")
 	}
 }

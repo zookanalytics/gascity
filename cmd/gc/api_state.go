@@ -2343,32 +2343,26 @@ func (cs *controllerState) MaintenanceLoop() api.MaintenanceProvider {
 	return cs.maintenanceLoop
 }
 
-// ApplyStartupPrompt implements api.State: it returns hints with the startup
-// prompt of the session described by info delivered for a launch that resumes it.
-// The controller renders the prompt and applies the same delivery plan the
-// reconciler launches with, so an API-resumed session cannot diverge from it.
-func (cs *controllerState) ApplyStartupPrompt(info session.Info, resolved *config.ResolvedProvider, transport string, hints runtime.Config) (runtime.Config, error) {
-	cfg := cs.Config()
-	if cfg == nil {
-		return hints, nil
-	}
-	return startupPromptCity{path: cs.CityPath(), cfg: cfg, stderr: os.Stderr}.applyTo(info, resolved, transport, hints)
-}
-
 // PlanSessionLaunch implements api.SessionLaunchPlanner: it settles the
 // hints a session Manager start the API makes launches a session's runtime
-// with (startupPromptCity.launchHints), reading the session's work through
-// the controller's own work store and rig stores.
+// with (startupPromptCity.launchHints), resolving the session's template as
+// the controller does over the state's session provider and session store,
+// and reading the session's work through the controller's own work store and
+// rig stores.
 func (cs *controllerState) PlanSessionLaunch(ctx context.Context, info session.Info, pr session.PersistedResponse, hints runtime.Config) (runtime.Config, error) {
 	cfg := cs.Config()
 	if cfg == nil {
 		return hints, nil
 	}
+	cityPath := cs.CityPath()
+	resolve := func(info session.Info, now time.Time) templateResolution {
+		return resolveLaunchTemplate(newAgentBuildParams(loadedCityName(cfg, cityPath), cityPath, cfg, cs.SessionProvider(), now.UTC(), cs.Stores().Sessions(), os.Stderr), info, now)
+	}
 	probe := func(info session.Info) (bool, error) {
-		legs := workLegsFromCensus(cs.CityPath(), cfg, cityWorkLegOf(cs.cityWorkStore()), cs.wakeRigStores())
+		legs := workLegsFromCensus(cityPath, cfg, cityWorkLegOf(cs.cityWorkStore()), cs.wakeRigStores())
 		return liveOpenWorkProbe(newSeatWork(legs))(info)
 	}
-	return startupPromptCity{path: cs.CityPath(), cfg: cfg, stderr: os.Stderr}.launchHints(probe)(ctx, info, pr, hints)
+	return startupPromptCity{path: cityPath, cfg: cfg, resolve: resolve}.launchHints(probe)(ctx, info, pr, hints)
 }
 
 var _ api.SessionLaunchPlanner = (*controllerState)(nil)

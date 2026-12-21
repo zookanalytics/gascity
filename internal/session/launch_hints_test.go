@@ -12,14 +12,17 @@ import (
 )
 
 // launchHintsRecorder is a LaunchHints that settles a launch's first turn as
-// its own opening text and records the sessions it was asked about.
+// its own opening text and records the sessions it was asked about and
+// whether each launch began a conversation.
 type launchHintsRecorder struct {
-	asked []string
-	err   error
+	asked  []string
+	begins []bool
+	err    error
 }
 
 func (r *launchHintsRecorder) hints(_ context.Context, info Info, _ PersistedResponse, hints runtime.Config) (runtime.Config, error) {
 	r.asked = append(r.asked, info.ID)
+	r.begins = append(r.begins, hints.BeginsConversation)
 	if r.err != nil {
 		return runtime.Config{}, r.err
 	}
@@ -28,7 +31,9 @@ func (r *launchHintsRecorder) hints(_ context.Context, info Info, _ PersistedRes
 }
 
 // suspendedLaunchHintsSession is a session created and then suspended under a
-// Manager whose LaunchHints is rec, with the fake's calls cleared.
+// Manager whose LaunchHints is rec, with the fake's calls and rec's record
+// cleared. The create's own start asked rec once
+// (TestCreateSessionSettlesItsLaunchThroughLaunchHints).
 func suspendedLaunchHintsSession(t *testing.T, rec *launchHintsRecorder) (*Manager, *runtime.Fake, Info) {
 	t.Helper()
 	sp := runtime.NewFake()
@@ -37,14 +42,114 @@ func suspendedLaunchHintsSession(t *testing.T, rec *launchHintsRecorder) (*Manag
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	if len(rec.asked) != 0 {
-		t.Fatalf("CreateSession asked LaunchHints about %v; its first start plans its own launch", rec.asked)
-	}
 	if err := mgr.Suspend(context.Background(), testActor(mgr, ActorOperator), info.ID, false); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 	sp.Calls = nil
+	rec.asked, rec.begins = nil, nil
 	return mgr, sp, info
+}
+
+// TestCreateSessionSettlesItsLaunchThroughLaunchHints pins the session
+// Manager's create that starts the session it creates: it asks its
+// LaunchHints once, about the row it created, with the create's hints marked
+// as beginning a conversation, and launches with what the hook returns. A
+// launch that passes the system prompt file records the new conversation's
+// key as begun with the prompt in its system prompt, and one that does not
+// records none. A hook's error refuses the create before anything launches
+// and rolls it back.
+func TestCreateSessionSettlesItsLaunchThroughLaunchHints(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		systemPrompt bool
+		refuse       bool
+	}{
+		{name: "a launch that passes the system prompt file", systemPrompt: true},
+		{name: "a launch that types its prompt"},
+		{name: "a launch the hook refuses", refuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			sp := runtime.NewFake()
+			var asked []Info
+			var begins []bool
+			refusal := errors.New("the nudge does not render")
+			hook := func(_ context.Context, info Info, _ PersistedResponse, hints runtime.Config) (runtime.Config, error) {
+				asked = append(asked, info)
+				begins = append(begins, hints.BeginsConversation)
+				if tc.refuse {
+					return runtime.Config{}, refusal
+				}
+				hints.Nudge = "opening text for " + info.ID
+				if tc.systemPrompt {
+					hints.SystemPrompt, hints.SystemPromptFileFlag = "# Role", "--append-system-prompt-file"
+				}
+				return hints, nil
+			}
+			mgr := newTestManager(t, store, sp, WithLaunchHints(hook))
+			info, err := mgr.CreateSession(context.Background(), CreateOptions{
+				Template:  "worker",
+				Command:   "claude",
+				WorkDir:   "/tmp",
+				Provider:  "claude",
+				Resume:    ProviderResume{ResumeFlag: "--resume", SessionIDFlag: "--session-id"},
+				ExtraMeta: map[string]string{"session_origin": "manual"},
+			})
+			if tc.refuse {
+				if !errors.Is(err, refusal) {
+					t.Fatalf("CreateSession error = %v, want the hook's refusal", err)
+				}
+				for _, call := range sp.Calls {
+					if call.Method == "Start" {
+						t.Fatalf("calls = %#v, want nothing launched", sp.Calls)
+					}
+				}
+				if len(asked) != 1 {
+					t.Fatalf("LaunchHints asked about %d sessions, want the created one", len(asked))
+				}
+				b, getErr := store.Get(asked[0].ID)
+				if getErr != nil {
+					t.Fatalf("Get(%s): %v", asked[0].ID, getErr)
+				}
+				if b.Status != "closed" {
+					t.Errorf("refused create left its row %s, want it rolled back (closed)", b.Status)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			if len(asked) != 1 || asked[0].ID != info.ID || asked[0].SessionKey != info.SessionKey || !begins[0] {
+				t.Fatalf("LaunchHints asked about %d sessions (%+v), beginning a conversation %v; want the created row %s under its key, once, beginning one", len(asked), asked, begins, info.ID)
+			}
+			var launch *runtime.Config
+			for i, call := range sp.Calls {
+				if call.Method == "Start" && call.Name == info.SessionName {
+					launch = &sp.Calls[i].Config
+				}
+			}
+			if launch == nil {
+				t.Fatalf("calls = %#v, want a Start of %s", sp.Calls, info.SessionName)
+			}
+			if want := "opening text for " + info.ID; launch.Nudge != want {
+				t.Errorf("launch's first turn = %q, want the hook's %q", launch.Nudge, want)
+			}
+			if want := "claude --session-id " + info.SessionKey; launch.Command != want {
+				t.Errorf("launch command = %q, want the create's %q", launch.Command, want)
+			}
+			b, err := store.Get(info.ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			want := ""
+			if tc.systemPrompt {
+				want = info.SessionKey
+			}
+			if got := b.Metadata[SystemPromptSessionKeyMetadataKey]; got != want {
+				t.Errorf("row records system prompt conversation %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 // TestLaunchHintsSettleTheManagersOwnLaunch pins that one of the session
@@ -113,8 +218,9 @@ func TestLaunchHintsSettleTheManagersOwnLaunch(t *testing.T) {
 // TestLaunchHintsErrorRefusesTheStart pins that a LaunchHints error refuses
 // the start before anything launches.
 func TestLaunchHintsErrorRefusesTheStart(t *testing.T) {
-	rec := &launchHintsRecorder{err: errors.New("the nudge does not render")}
+	rec := &launchHintsRecorder{}
 	mgr, sp, info := suspendedLaunchHintsSession(t, rec)
+	rec.err = errors.New("the nudge does not render")
 	_, err := mgr.Send(context.Background(), testActor(mgr, ActorOperator), info.ID, "hello", "claude --resume "+info.SessionKey, runtime.Config{WorkDir: "/tmp"})
 	if !errors.Is(err, rec.err) {
 		t.Fatalf("Send error = %v, want the LaunchHints error", err)
@@ -234,6 +340,9 @@ func TestLaunchHintsSettleAStaleKeyRelaunchAgain(t *testing.T) {
 				if err := mgr.Suspend(context.Background(), testActor(mgr, ActorOperator), info.ID, false); err != nil {
 					t.Fatalf("Suspend: %v", err)
 				}
+				// The create's own start asked the hook too
+				// (TestCreateSessionSettlesItsLaunchThroughLaunchHints).
+				*rec = relaunchHintsRecorder{}
 				sp.Calls = nil
 				sp.armed = true
 				resume := "claude --resume " + info.SessionKey
@@ -319,9 +428,14 @@ func TestManagerKeysANewConversationThatHasNoKey(t *testing.T) {
 			store := beads.NewMemStore()
 			sp := runtime.NewFake()
 			opts := []ManagerOption{WithStaleKeyDetectionWaiter(immediateStaleKeyDetectionWaiter)}
+			// The hook refuses the start under test, not the create's own.
+			refusing := false
 			if tc.refuse {
-				opts = append(opts, WithLaunchHints(func(context.Context, Info, PersistedResponse, runtime.Config) (runtime.Config, error) {
-					return runtime.Config{}, errors.New("refused")
+				opts = append(opts, WithLaunchHints(func(_ context.Context, _ Info, _ PersistedResponse, hints runtime.Config) (runtime.Config, error) {
+					if refusing {
+						return runtime.Config{}, errors.New("refused")
+					}
+					return hints, nil
 				}))
 			}
 			mgr := newTestManager(t, store, sp, opts...)
@@ -342,6 +456,7 @@ func TestManagerKeysANewConversationThatHasNoKey(t *testing.T) {
 			if err := mgr.Suspend(context.Background(), testActor(mgr, ActorOperator), info.ID, false); err != nil {
 				t.Fatalf("Suspend: %v", err)
 			}
+			refusing = tc.refuse
 			sp.Calls = nil
 			command := "claude"
 			if tc.key != "" {

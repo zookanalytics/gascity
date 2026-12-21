@@ -24,10 +24,14 @@ renders the same way.
 ## The role's instructions
 
 `prompt_template` renders once per launch, and the system prompt receives the
-result as it is. Write it so that every session of the role renders the same
-bytes. A value of one session, such as `{{ .AgentName }}`, `{{ .WorkDir }}`,
-or, in a pool, `{{ .TemplateName }}`, still renders, but it makes each session
-write the whole prompt to the cache again.
+result as it is, with the agent's assigned-skills appendix after it (see
+`inject_assigned_skills` in the [configuration reference](/reference/config)).
+Every launch renders it the same way, whatever starts the session: the
+orchestrator, a `gc session` command or the API. Write it so that every
+session of the role renders the same bytes. A value of one session, such as
+`{{ .AgentName }}`, `{{ .WorkDir }}`, or, in a pool, `{{ .TemplateName }}`,
+still renders, but it makes each session write the whole prompt to the cache
+again.
 
 `gc doctor` reports a role that runs more than one session and whose prompt
 renders such a value. The `prompt-session-values` check warns and names the
@@ -97,11 +101,13 @@ starts it and whichever channel carries the role's instructions:
 The rule sends the opening text when the conversation is new, when work waits
 for the session, and when Gas City starts the session for a reason of its
 own, such as a session it keeps running or a crash it heals. A new
-conversation starts the same way whatever begins it, a `gc session` command,
-the API or a resume that fails because the provider no longer has the
-conversation: its first message is the opening text, after the prompt where
-the prompt is sent as a message. A start for your reasons alone sends none.
-Besides the static text, a session you bring back receives:
+conversation starts the same way as the orchestrator's fresh start of the
+session, whatever begins it: `gc session new`, another `gc session` command,
+a request to the API, the first request that names an on-demand named session
+(`mode = "on_demand"`), or a resume that fails because the provider no longer
+has the conversation. Its first message is the opening text, after the prompt
+where the prompt is sent as a message. A start for your reasons alone sends
+none. Besides the static text, a session you bring back receives:
 
 | You run | No work waits | Work waits |
 |---|---|---|
