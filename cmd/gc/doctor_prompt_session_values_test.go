@@ -10,12 +10,13 @@ import (
 	"github.com/gastownhall/gascity/internal/doctor"
 )
 
-// TestPromptSessionValuesCheck pins the check's verdicts: an agent that runs
-// more than one session and whose prompt rides the system prompt is reported,
-// naming the value and what takes its place, when its template renders a value
-// that differs between its sessions as their launches resolve them; an agent
-// with one session identity, one whose template renders only values every
-// session shares, and one whose prompt stays in the first turn are not.
+// TestPromptSessionValuesCheck pins the check's verdicts: an agent with more
+// than one session identity, a pool or a singleton that several named sessions
+// back, and whose prompt rides the system prompt is reported, naming the value
+// and what takes its place, when its template renders a value that differs
+// between its sessions as their launches resolve them; an agent with one
+// session identity, one whose template renders only values every session
+// shares, and one whose prompt stays in the first turn are not.
 func TestPromptSessionValuesCheck(t *testing.T) {
 	clearPromptDeliveryBudgetEnv(t)
 	off := ""
@@ -24,6 +25,7 @@ func TestPromptSessionValuesCheck(t *testing.T) {
 	for _, tc := range []struct {
 		name, template, workDir, workQuery string
 		maxActive                          *int
+		named                              []config.NamedSession
 		spec                               config.ProviderSpec
 		wantNamed                          []string
 		// wantInstead is the sentence the detail gives for each named value.
@@ -47,15 +49,26 @@ func TestPromptSessionValuesCheck(t *testing.T) {
 		{name: "a pool whose sessions share a work dir", template: "Work in {{ .WorkDir }}.", spec: config.BuiltinProviderAlias("claude")},
 		{name: "a pool rendering only shared values", template: "City {{ .CityRoot }}, rig {{ .RigName }}.", spec: config.BuiltinProviderAlias("claude")},
 		{name: "a singleton naming its agent", template: "You are {{ .AgentName }}.", maxActive: intPtr(1), spec: config.BuiltinProviderAlias("claude")},
+		{
+			name: "a singleton that two named sessions back, naming its agent", template: "You are {{ .AgentName }}.", maxActive: intPtr(1),
+			named: []config.NamedSession{{Name: "alice", Template: "worker"}, {Name: "bob", Template: "worker"}}, spec: config.BuiltinProviderAlias("claude"),
+			wantNamed:   []string{"AgentName"},
+			wantInstead: []string{"In place of AgentName, write {{.Agent}} in the agent's nudge."},
+		},
+		{
+			name: "a singleton that two named sessions back, rendering only shared values", template: "City {{ .CityRoot }}, template {{ .TemplateName }}.", maxActive: intPtr(1),
+			named: []config.NamedSession{{Name: "alice", Template: "worker"}, {Name: "bob", Template: "worker"}}, spec: config.BuiltinProviderAlias("claude"),
+		},
 		{name: "a pool whose prompt stays in the first turn", template: "You are {{ .AgentName }}.", spec: switchedOff},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath := t.TempDir()
 			tmpl := writePromptFile(t, cityPath, "prompts/worker.template.md", tc.template)
 			cfg := &config.City{
-				Workspace: config.Workspace{Name: "demo"},
-				Agents:    []config.Agent{{Name: "worker", Provider: "claude", Session: "tmux", PromptTemplate: tmpl, WorkDir: tc.workDir, WorkQuery: tc.workQuery, MaxActiveSessions: tc.maxActive}},
-				Providers: map[string]config.ProviderSpec{"claude": tc.spec},
+				Workspace:     config.Workspace{Name: "demo"},
+				Agents:        []config.Agent{{Name: "worker", Provider: "claude", Session: "tmux", PromptTemplate: tmpl, WorkDir: tc.workDir, WorkQuery: tc.workQuery, MaxActiveSessions: tc.maxActive}},
+				NamedSessions: tc.named,
+				Providers:     map[string]config.ProviderSpec{"claude": tc.spec},
 			}
 			lookPath := func(name string) (string, error) { return "/usr/bin/" + name, nil }
 			res := newPromptSessionValuesDoctorCheck(cityPath, cfg, lookPath).Run(&doctor.CheckContext{CityPath: cityPath})
@@ -105,9 +118,9 @@ func TestPromptSessionValuesOfferPlaceholdersThatRenderTheValue(t *testing.T) {
 		Agents:    []config.Agent{{Name: "worker", Dir: "my-rig", WorkDir: ".gc/worktrees/{{ .AgentBase }}", MaxActiveSessions: intPtr(3)}},
 	}
 	a := &cfg.Agents[0]
-	prompt := sessionPromptContext(cityPath, "demo", cfg, a, 2, config.QueryTopology{})
-	// The context resolveTemplate renders the nudge with for the same launch.
 	instance, qualifiedName, _ := poolDesiredRequestIdentity(a, 2)
+	prompt := sessionPromptContext(cityPath, "demo", cfg, a, promptSession{instance: instance, qualifiedName: qualifiedName}, config.QueryTopology{})
+	// The context resolveTemplate renders the nudge with for the same launch.
 	nudge := sessionSetupContextForAgent(cityPath, "demo", qualifiedName, instance, cfg.Rigs)
 	workDir, err := resolveConfiguredWorkDirPathUnvalidated(cityPath, "demo", qualifiedName, instance, cfg.Rigs)
 	if err != nil {

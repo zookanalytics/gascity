@@ -113,22 +113,25 @@ func promptSessionValuesDetail(agent string, values []promptSessionField) string
 
 // promptSessionValues names the values of one session that a's rendered
 // prompt holds, for an agent whose prompt rides the system prompt
-// (systemPromptFileFlagFor) and that runs more than one session
-// (config.Agent.SupportsMultipleSessions). It renders the prompt for two of
-// the agent's sessions, with the context their launches build, and names each
-// value whose change alone changes the bytes, or every value that differs when
-// none does alone. It returns nil when the two renders match, which they
-// always do for an agent with one session identity.
+// (systemPromptFileFlagFor) and that has more than one session identity
+// (promptSessions). It renders the prompt for two of the agent's sessions,
+// with the context their launches build, and names each value whose change
+// alone changes the bytes, or every value that differs when none does alone.
+// It returns nil when the two renders match.
 func promptSessionValues(cityPath, cityName string, cfg *config.City, a *config.Agent, resolved *config.ResolvedProvider, topo config.QueryTopology) []promptSessionField {
-	if a == nil || a.PromptTemplate == "" || suppressStartupPromptForAgent(a) || !a.SupportsMultipleSessions() {
+	if a == nil || a.PromptTemplate == "" || suppressStartupPromptForAgent(a) {
+		return nil
+	}
+	sessions := promptSessions(cfg, cityName, a)
+	if len(sessions) < 2 {
 		return nil
 	}
 	isACP := config.ResolveSessionCreateTransport(a.Session, resolved) == config.SessionTransportACP
 	if systemPromptFileFlagFor(resolved, isACP, effectiveSessionProvider(a.Session, cfg.Session.Provider)) == "" {
 		return nil
 	}
-	first := sessionPromptContext(cityPath, cityName, cfg, a, 1, topo)
-	second := sessionPromptContext(cityPath, cityName, cfg, a, 2, topo)
+	first := sessionPromptContext(cityPath, cityName, cfg, a, sessions[0], topo)
+	second := sessionPromptContext(cityPath, cityName, cfg, a, sessions[1], topo)
 	fragments := effectivePromptFragments(cfg.Workspace.GlobalFragments, a.InjectFragments, a.AppendFragments, a.InheritedAppendFragments, cfg.AgentDefaults.AppendFragments)
 	packDirs := cfg.PackDirsForRig(first.RigName)
 	render := func(ctx PromptContext) string {
@@ -215,12 +218,48 @@ var promptSessionFields = []promptSessionField{
 	},
 }
 
-// sessionPromptContext is the prompt context the launch of a's session in
-// slot renders with: the slot's instance of the agent
-// (poolDesiredRequestIdentity), its qualified name and its work dir, which
-// the unvalidated resolver computes without creating it.
-func sessionPromptContext(cityPath, cityName string, cfg *config.City, a *config.Agent, slot int, topo config.QueryTopology) PromptContext {
-	instance, qualifiedName, _ := poolDesiredRequestIdentity(a, slot)
+// promptSession is one of an agent's sessions as its launch resolves it: the
+// agent it renders with and its qualified name.
+type promptSession struct {
+	instance      *config.Agent
+	qualifiedName string
+}
+
+// promptSessions returns two of a's sessions as their launches resolve them,
+// or fewer when a has one session identity. An agent that runs more than one
+// session (config.Agent.SupportsMultipleSessions) gives two pool slots
+// (poolDesiredRequestIdentity). Any other agent gives the first two configured
+// named sessions it backs, because each of them launches under its own
+// identity (resolveConfiguredNamedSessionTemplate) whatever the agent's
+// max_active_sessions.
+func promptSessions(cfg *config.City, cityName string, a *config.Agent) []promptSession {
+	if a.SupportsMultipleSessions() {
+		sessions := make([]promptSession, 0, 2)
+		for slot := 1; slot <= 2; slot++ {
+			instance, qualifiedName, _ := poolDesiredRequestIdentity(a, slot)
+			sessions = append(sessions, promptSession{instance: instance, qualifiedName: qualifiedName})
+		}
+		return sessions
+	}
+	var sessions []promptSession
+	for i := range cfg.NamedSessions {
+		spec, ok := findNamedSessionSpec(cfg, cityName, cfg.NamedSessions[i].QualifiedName())
+		if !ok || namedSessionBackingTemplate(spec) != a.QualifiedName() {
+			continue
+		}
+		sessions = append(sessions, promptSession{instance: a, qualifiedName: spec.Identity})
+		if len(sessions) == 2 {
+			break
+		}
+	}
+	return sessions
+}
+
+// sessionPromptContext is the prompt context the launch of a's session s
+// renders with: s's instance of the agent, its qualified name and its work
+// dir, which the unvalidated resolver computes without creating it.
+func sessionPromptContext(cityPath, cityName string, cfg *config.City, a *config.Agent, s promptSession, topo config.QueryTopology) PromptContext {
+	instance, qualifiedName := s.instance, s.qualifiedName
 	ctx := buildAgentPromptContext(cityPath, cityName, instance, cfg.Rigs, topo, io.Discard)
 	ctx.AgentName = qualifiedName
 	if wd, err := resolveConfiguredWorkDirPathUnvalidated(cityPath, cityName, qualifiedName, instance, cfg.Rigs); err == nil {
