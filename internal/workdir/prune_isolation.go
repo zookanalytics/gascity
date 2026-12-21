@@ -54,7 +54,10 @@ import (
 // session prunes a folder, the check refuses a numbered pool with no
 // max_active_sessions whose work_dir does not. A folder that depends on a
 // name given at run time, such as a session made by hand under another alias,
-// is not checked. An identity whose work_dir does not expand is skipped,
+// is not checked. A link made by hand inside WorktreesRoot can hide a later
+// member of such a pool: when the member's folder links to another agent's
+// folder, whose path does not name the member, the check never resolves
+// that member. An identity whose work_dir does not expand is skipped,
 // because session startup fails on the same error and no session works
 // there. Paths compare after symlink resolution
 // (pathutil.NormalizePathForCompare).

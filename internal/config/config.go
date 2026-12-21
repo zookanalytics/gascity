@@ -4027,7 +4027,8 @@ type Agent struct {
 	// condition, through dot or a variable, or inside range, with or template,
 	// because the check cannot list that pool's folders. A folder that depends
 	// on a name given at run time, such as a session made by hand under
-	// another alias, is not checked.
+	// another alias, is not checked. A link made by hand inside .gc/worktrees
+	// can also hide a shared folder from the check.
 	PruneWorkerDir *bool `toml:"prune_worker_dir,omitempty"`
 	// TmuxAlias overrides the tmux session_name for pool and factory-created
 	// manual sessions of this agent. When unset, sessions fall back to the
