@@ -34,8 +34,9 @@ type startupPromptSource struct {
 	Prompt       string
 	// Beacon is the session's bare identity line (`[city] agent • ts`), which
 	// opens the first message of a conversation whose prompt rides the system
-	// prompt (startupOpener). A Prompt that is the Beacon alone has no
-	// instructions to carry there.
+	// prompt (startupOpener) and stays out of that system prompt
+	// (systemPrompt). A Prompt that is the Beacon alone has no instructions to
+	// carry there.
 	Beacon           string
 	IsACP            bool
 	ResolvedProvider *config.ResolvedProvider
@@ -107,23 +108,25 @@ func systemPromptFileFlagFor(rp *config.ResolvedProvider, isACP bool, runtimeNam
 // systemPromptFileFlag is systemPromptFileFlagFor for this launch, and also ""
 // for a forked session and for a prompt with nothing past the beacon.
 func (s startupPromptSource) systemPromptFileFlag() string {
-	if s.Fork || strings.TrimSpace(s.roleText()) == "" {
+	if s.Fork || s.Prompt == s.Beacon || strings.TrimSpace(s.systemPrompt()) == "" {
 		return ""
 	}
 	return systemPromptFileFlagFor(s.ResolvedProvider, s.IsACP, s.RuntimeName)
 }
 
-// roleText is what a launch whose prompt rides the system prompt writes to
-// the file: Prompt past the session's beacon line, so every session of one
-// agent passes the same bytes and a second session reads them from the
-// provider's prompt cache. The beacon opens the first message instead
-// (startupOpener). A Prompt that does not start with the beacon, as the CLI
-// and API resumes render it, is the role text whole.
-func (s startupPromptSource) roleText() string {
-	if s.Beacon == "" || !strings.HasPrefix(s.Prompt, s.Beacon) {
+// systemPrompt is the text a launch passes into the agent's system prompt:
+// Prompt without its leading beacon line and the blank line after it, or
+// Prompt as it is when it does not open with the beacon, as
+// startupPromptCity.promptFor's rendering does not. The beacon names the
+// session's start time to the second, and a request reads the provider's
+// prompt cache only as far as it matches a prefix an earlier request wrote,
+// so the beacon rides the opener (startupOpener) and the system prompt
+// changes only when the rendered prompt does.
+func (s startupPromptSource) systemPrompt() string {
+	if s.Beacon == "" {
 		return s.Prompt
 	}
-	return strings.TrimPrefix(strings.TrimPrefix(s.Prompt, s.Beacon), "\n\n")
+	return strings.TrimPrefix(s.Prompt, s.Beacon+"\n\n")
 }
 
 // configuredMode names the prompt-delivery mode the source's provider is
@@ -147,9 +150,10 @@ type startupPromptPlan struct {
 	PromptSuffix string
 	PromptFlag   string
 	Nudge        string
-	// SystemPrompt and SystemPromptFileFlag pass the rendered prompt into the
-	// agent's system prompt (runtime.Config.SystemPrompt); both are empty
-	// for a launch that keeps the prompt in its first turn.
+	// SystemPrompt and SystemPromptFileFlag pass the rendered prompt, without
+	// the beacon line (startupPromptSource.systemPrompt), into the agent's
+	// system prompt (runtime.Config.SystemPrompt); both are empty for a launch
+	// that keeps the prompt in its first turn.
 	SystemPrompt         string
 	SystemPromptFileFlag string
 	// MarkDelivered reports whether the launch sets GC_STARTUP_PROMPT_DELIVERED,
@@ -218,7 +222,7 @@ func (s startupPromptSource) systemPromptFreshPlan(flag string) (startupPromptPl
 		PromptSuffix:         first.PromptSuffix,
 		PromptFlag:           first.PromptFlag,
 		Nudge:                first.Nudge,
-		SystemPrompt:         s.roleText(),
+		SystemPrompt:         s.systemPrompt(),
 		SystemPromptFileFlag: flag,
 		MarkDelivered:        true,
 		Delivery: promptDeliveryResult{
@@ -243,7 +247,7 @@ func (s startupPromptSource) systemPromptResumePlan(flag string) startupPromptPl
 	nudge := s.resumeNudge()
 	return startupPromptPlan{
 		Nudge:                nudge,
-		SystemPrompt:         s.roleText(),
+		SystemPrompt:         s.systemPrompt(),
 		SystemPromptFileFlag: flag,
 		MarkDelivered:        true,
 		Delivery:             promptDeliveryResult{Nudge: nudge, Delivered: true, ConfiguredMode: s.configuredMode(), EffectiveMode: "system-prompt"},

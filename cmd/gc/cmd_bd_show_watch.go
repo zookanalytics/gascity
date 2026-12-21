@@ -127,7 +127,6 @@ func parseBdShowWatchArgs(bdArgs []string) (bdShowWatchRequest, bool) {
 	if !ok || (verb != "show" && verb != "view") {
 		return bdShowWatchRequest{}, false
 	}
-	prefix := bdArgs[:len(bdArgs)-len(verbArgs)-1]
 	globalValues := bdflags.GlobalValueFlags()
 	globalBools := bdflags.GlobalBoolFlags()
 
@@ -156,14 +155,6 @@ func parseBdShowWatchArgs(bdArgs []string) (bdShowWatchRequest, bool) {
 		req.Globals = append(req.Globals, args[i])
 		return 0, true
 	}
-	for i := 0; i < len(prefix); i++ {
-		skip, ok := keepGlobal(prefix, i)
-		if !ok {
-			return bdShowWatchRequest{}, false
-		}
-		i += skip
-	}
-
 	watch := false
 	var ids []string
 	for i := 0; i < len(verbArgs); i++ {

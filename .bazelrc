@@ -57,6 +57,13 @@ test --test_env=PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
 # unconditional: local, fork-cache and remote runs hash alike.
 build --extra_execution_platforms=//platforms:rbe_worker
 
+# //cmd/gc:gc_test's tags book memory for every action the target creates
+# (cmd/gc/BUILD.bazel says why). Its test shards need far less, so this takes
+# the booking off TestRunner actions. It names the key by its exact text,
+# which scripts/gc_test_memory_test.go keeps equal to the tag. A test
+# action's key includes its execution info, so the line is unconditional.
+build --modify_execution_info=TestRunner=-resources:memory:14000
+
 # Remote execution on the NativeLink farm (CI, and maintainers who opt in with
 # a client certificate: TESTING.md "Bazel cache tiers"). The executor endpoint
 # and credentials are environment-specific and deliberately NOT hardcoded here

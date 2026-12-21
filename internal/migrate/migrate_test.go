@@ -792,6 +792,65 @@ upstream = "bedrock"
 	}
 }
 
+// TestMigrateWritesAgentTomlForAPruneWorkerDirOnlyAgent guards
+// isZeroAgentConfig for prune_worker_dir: an agent whose only setting is
+// prune_worker_dir, set either way, keeps it in its agent.toml, and the
+// migrated city loads the agent with that value.
+func TestMigrateWritesAgentTomlForAPruneWorkerDirOnlyAgent(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{value: "true", want: true},
+		{value: "false", want: false},
+	} {
+		t.Run("prune_worker_dir="+tc.value, func(t *testing.T) {
+			t.Parallel()
+
+			cityDir := t.TempDir()
+			writeFile(t, cityDir, "city.toml", `
+[workspace]
+name = "legacy-city"
+
+[[agent]]
+name = "worker"
+prune_worker_dir = `+tc.value+`
+`)
+
+			if _, err := Apply(cityDir, Options{}); err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+
+			agentToml := readFile(t, filepath.Join(cityDir, "agents", "worker", "agent.toml"))
+			if line := "prune_worker_dir = " + tc.value; !strings.Contains(agentToml, line) {
+				t.Fatalf("worker agent.toml missing %q:\n%s", line, agentToml)
+			}
+
+			cfg, _, err := config.LoadWithIncludes(fsys.OSFS{}, filepath.Join(cityDir, "city.toml"))
+			if err != nil {
+				t.Fatalf("LoadWithIncludes after migration: %v", err)
+			}
+			var worker *config.Agent
+			for i := range cfg.Agents {
+				if cfg.Agents[i].Name == "worker" {
+					worker = &cfg.Agents[i]
+				}
+			}
+			if worker == nil {
+				t.Fatal("the migrated city has no worker agent")
+			}
+			if worker.PruneWorkerDir == nil {
+				t.Fatalf("worker PruneWorkerDir = nil, want %t", tc.want)
+			}
+			if *worker.PruneWorkerDir != tc.want {
+				t.Fatalf("worker PruneWorkerDir = %t, want %t", *worker.PruneWorkerDir, tc.want)
+			}
+		})
+	}
+}
+
 func TestMigrateCreatesFreshBindingWhenExistingImportHasNonDefaultSemantics(t *testing.T) {
 	t.Parallel()
 
@@ -1150,6 +1209,7 @@ func TestAgentConfigFromAgentCoversPersistedFields(t *testing.T) {
 		InstallAgentHooks:       []string{"claude"},
 		HooksInstalled:          &trueVal,
 		InjectAssignedSkills:    &trueVal,
+		PruneWorkerDir:          &trueVal,
 		SessionSetup:            []string{"setup-cmd"},
 		SessionSetupScript:      "scripts/setup.sh",
 		SessionLive:             []string{"live-cmd"},

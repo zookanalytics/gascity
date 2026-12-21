@@ -307,10 +307,10 @@ func TestBdRelocatedClassFrontierRefusalIsDecidedByTopology(t *testing.T) {
 }
 
 // TestBdSQLRelocatedClassRefusalFailsClosedOnAnUnrecognizedFlag pins the
-// direction the ambiguity resolves in. An unrecognized leading flag may or may
-// not consume the next token as its value, so the verb cannot be located; the
-// scan then judges every remaining argument rather than disengaging, because a
-// guard that a typo can switch off is not a guard.
+// direction the ambiguity resolves in. When an unrecognized leading flag leaves
+// the verb unlocated (bdRelocatedClassVerb), the scan judges every argument
+// rather than disengaging, because a guard that a typo can switch off is not a
+// guard.
 func TestBdSQLRelocatedClassRefusalFailsClosedOnAnUnrecognizedFlag(t *testing.T) {
 	split := splitCityConfig()
 	for name, tc := range map[string]struct {
@@ -1838,8 +1838,7 @@ func TestGcBdCreateFailsClosedOnAFileBackedBulkCreateOnASplitCity(t *testing.T) 
 // Only flags the PINNED bd actually registers belong here. `--profile` (renamed
 // `--cpu-profile`, now a bool) and `--server-url` (gone entirely) were dropped
 // with the v1.3.0-rc.2 bump: bd rejects both outright now, so they exercise the
-// undecidable-verb arm, whose premise — an unknown flag is one bd also rejects,
-// so nothing is minted — is documented on bdRelocatedClassCreateRefusal.
+// undecidable-verb arm, which bdRelocatedClassCreateRefusal documents.
 func TestBdCreateRefusesAnInfraShapedCreateBehindABdRootFlag(t *testing.T) {
 	for name, prefix := range map[string][]string{
 		"--database":             {"--database", "beads_other"},

@@ -216,11 +216,10 @@ var bdRelocatedClassGuardedVerbs = map[string]bdRelocatedClassScan{
 // bdSQLRelocatedClassRefusal returns early on an empty relocated
 // set, before this map is consulted at all.
 //
-// Not guarded here: a `ready` hidden behind an unrecognized root flag, which
-// bdRelocatedClassVerb cannot locate. That case already fails closed for TEXT
-// (every dialect scan runs over the remaining arguments), and bd itself rejects
-// the unknown flag before running anything, so the invocation cannot produce a
-// short answer either way.
+// Not guarded here: a `ready` that bdRelocatedClassVerb cannot locate. That
+// case already fails closed for TEXT (every dialect scan runs over the whole
+// argv), and a bd that rejects the argv exits before running anything, so the
+// invocation cannot produce a short answer either way.
 var bdRelocatedClassBlindVerbs = map[string]bool{
 	"ready": true,
 }
@@ -419,41 +418,31 @@ func bdRelocatedClassScans(verb string, resolved bool) ([]bdRelocatedClassScan, 
 	return nil, ""
 }
 
-// bdRelocatedClassVerb resolves the bd subcommand in an argv and the arguments
-// that follow it.
+// bdRelocatedClassVerb resolves the bd subcommand in an argv: the token that
+// names it, and every other token of the argv, in argv order.
 //
-// bd accepts its root flags BEFORE the subcommand (`bd --json sql ...`,
-// `bd -C /d query ...`), and `gc bd` forwards argv verbatim — extractBdScopeFlags
-// strips only --city/--rig — so indexing bdArgs[0] read a flag token as the verb
-// and disarmed this guard on an ordinary invocation of the command it protects.
-// bdflags.SplitGlobalFlags is the tree's answer to that hazard and is already
-// used by the sibling pre-flight three lines above this one in doBd.
+// bd accepts flags BEFORE the subcommand: its root flags (`bd --json sql ...`,
+// `bd -C /d query ...`), and the subcommand's own as well, because cobra hands
+// the command it runs every flag in the argv (`bd --type=molecule list` runs
+// `list --type molecule`). `gc bd` forwards argv verbatim — extractBdScopeFlags
+// strips only --city/--rig — so verbArgs carries the flags on both sides of
+// the verb, and a caller scanning it reads every flag bd hands the command.
+// bdCommandWordAt places the verb where bd's own lookup does.
 //
-// The ambiguous case fails CLOSED. An unrecognized flag may or may not consume
-// the next token as its value, so the verb cannot be located; rather than
-// disengage, the scan judges every remaining argument. A guard a typo can
-// switch off is not a guard, and the cost of the choice is bounded: only text
-// that actually names a relocated namespace in an id-shaped position refuses.
+// The ambiguous case fails CLOSED. When bd's lookup cannot place the verb (no
+// pinned build accepts the argv, or two place it differently), ok is false and
+// verbArgs is the whole argv; rather than disengage, the scan judges every
+// argument. A guard a typo can switch off is not a guard, and the cost of the
+// choice is bounded: only text that actually names a relocated namespace in an
+// id-shaped position refuses.
 func bdRelocatedClassVerb(bdArgs []string) (verb string, verbArgs []string, ok bool) {
-	globals := bdflags.GlobalValueFlags()
-	bools := bdflags.GlobalBoolFlags()
-	for i := 0; i < len(bdArgs); i++ {
-		arg := bdArgs[i]
-		if !strings.HasPrefix(arg, "-") {
-			return arg, bdArgs[i+1:], true
-		}
-		if strings.IndexByte(arg, '=') >= 0 || bools[arg] {
-			continue
-		}
-		if globals[arg] {
-			i++
-			continue
-		}
-		// Unrecognized flag: the verb is undecidable from here on, so scan
-		// everything that is left under every dialect this guard knows.
-		return "", bdArgs[i+1:], false
+	at, ok := bdCommandWordAt(bdArgs)
+	if !ok {
+		return "", bdArgs, false
 	}
-	return "", nil, false
+	verbArgs = make([]string, 0, len(bdArgs)-1)
+	verbArgs = append(verbArgs, bdArgs[:at]...)
+	return bdArgs[at], append(verbArgs, bdArgs[at+1:]...), true
 }
 
 // bdRelocatedClassCreateVerbs are the bd subcommands that MINT a bead from
@@ -823,25 +812,17 @@ func bdRelocatedClassGraphPlanClass(scopeRoot, path string) (class coordclass.Cl
 // relative to THAT root, not to the wrapper's cwd. An empty scopeRoot means no
 // root is known and relative paths resolve as the process sees them.
 //
-// An undecidable verb — a subcommand hidden behind a root flag that is in
-// NEITHER global manifest — returns no refusal, unlike the read scan's
-// fail-closed judgment of every remaining token. The premise is that a flag this
-// package does not know is one bd does not know either, so bd rejects it and
-// exits before creating anything. That premise holds only while the manifests in
-// internal/bdflags track bd's real persistent flags, and it did not hold once:
-// --profile was filed as a bool and --database, --server-url and --mem-profile
-// were in neither map, so four flags bd accepts and mints behind reached this arm
-// and switched the guard off. (Two of those four, --profile and --server-url, no
-// longer exist upstream as of v1.3.0-rc.2, so for them the premise now genuinely
-// holds; --database and --mem-profile are carried in the value manifest.)
-// The manifests are pinned exactly — value and bool
-// sets compared separately by TestGlobalValueFlagsIsComplete and
-// TestGlobalBoolFlagsIsComplete — so restoring that premise is a build failure
-// away rather than a silent fail-open, and
-// TestBdCreateRefusesAnInfraShapedCreateBehindABdRootFlag pins the composition
-// from this end. Failing closed here instead is not the cheaper answer: with no
-// verb there is no dialect either, so judging the remaining tokens under the
-// create dialect would refuse `gc bd <unknown-flag> list --type message`, a READ.
+// An undecidable verb — one bdRelocatedClassVerb cannot locate, because no
+// pinned build accepts the argv or two read it differently — returns no
+// refusal, unlike the read scan's fail-closed judgment of every token. The
+// class-must-not-flip guard (bdClassFlipGuard) judges such an argv on a split
+// city: it forwards gc bd only to a bd whose command tree matches a pinned
+// inventory, refuses an argv that build rejects, and judges a create from that
+// build's own parse. TestBdCreateRefusesAnInfraShapedCreateBehindABdRootFlag
+// pins the composition from this end. Failing closed here instead is not the
+// cheaper answer: with no verb there is no dialect either, so judging the
+// tokens under the create dialect would refuse `gc bd <unknown-flag> list
+// --type message`, a READ.
 func bdRelocatedClassCreateRefusal(cfg *config.City, scopeRoot string, bdArgs []string) (string, bool) {
 	relocated := relocatedBeadClasses(cfg)
 	if len(relocated) == 0 {
