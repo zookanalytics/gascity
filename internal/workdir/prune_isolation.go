@@ -50,20 +50,22 @@ import (
 // resolved (poolMembers). A numbered pool with no max_active_sessions has its
 // first member resolved, and each later member whose name appears in a
 // folder the check resolves (laterNumberedMembers). That finds every later
-// member whose folder meets another folder only while the pool's work_dir
-// writes the member's name verbatim (rendersNameVerbatim). So while any
-// session prunes a folder, the check refuses a numbered pool with no
-// max_active_sessions whose work_dir does not. A folder that depends on a
-// name given at run time, such as a session made by hand under another alias,
-// is not checked. A link made by hand inside WorktreesRoot can hide a later
-// member of such a pool: when the member's folder links to another agent's
-// folder, whose path does not name the member, the check never resolves
-// that member. An identity whose work_dir does not expand is skipped,
-// because session startup fails on the same error and no session works
-// there. Folders compare after symlink resolution
-// (pathutil.NormalizePathForCompare), and without letter case when the
-// volume that holds WorktreesRoot treats names that differ only in case as
-// one name (ignoresCase), as the default volumes of macOS and Windows do.
+// member whose folder meets another folder, and comes to an end, only while
+// the pool's work_dir writes the member's name verbatim (rendersNameVerbatim)
+// and never right before a digit (writesDigitAfterName). So while any session
+// prunes a folder, the check refuses a numbered pool with no
+// max_active_sessions whose work_dir reads the name any other way or writes a
+// digit right after it. A folder that depends on a name given at run time,
+// such as a session made by hand under another alias, is not checked. A link
+// made by hand inside WorktreesRoot can hide a later member of such a pool:
+// when the member's folder links to another agent's folder, whose path does
+// not name the member, the check never resolves that member. An identity
+// whose work_dir does not expand is skipped, because session startup fails on
+// the same error and no session works there. Folders compare after symlink
+// resolution (pathutil.NormalizePathForCompare), and without letter case
+// when the volume that holds WorktreesRoot treats names that differ only in
+// case as one name (ignoresCase), as the default volumes of macOS and
+// Windows do.
 // Whether a folder lies beneath WorktreesRoot is decided with case, as the
 // controller decides it before it removes a folder.
 //
@@ -127,16 +129,35 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 	// A later member of a pool with no max_active_sessions is resolved once a
 	// folder the check resolves names it, and its own folder can name a
 	// member of another such pool, so the scan repeats until it names no
-	// member the check has not resolved.
+	// member the check has not resolved. It ends because no pool it scans
+	// writes a digit right after the name: a member's folder then names only
+	// its own number and numbers the rest of its path writes, so the scan
+	// names no number that no folder held before.
 	var errs []error
-	var verbatim, unlisted []config.Agent
+	var verbatim []config.Agent
+	var unlisted []unlistedPool
 	for i := range cfg.Agents {
-		if a := cfg.Agents[i]; unlimitedNumberedPool(a) {
-			if rendersNameVerbatim(a.WorkDir) {
-				verbatim = append(verbatim, a)
-			} else {
-				unlisted = append(unlisted, a)
-			}
+		a := cfg.Agents[i]
+		if !unlimitedNumberedPool(a) {
+			continue
+		}
+		switch {
+		case !rendersNameVerbatim(a.WorkDir):
+			unlisted = append(unlisted, unlistedPool{
+				agent: a,
+				why: "can read the session's name other than as {{.Agent}} or {{.AgentBase}}, " +
+					"such as in a condition, through dot or a variable, or inside range, with or template",
+				remedy: "use the name in work_dir only as {{.Agent}} or {{.AgentBase}}",
+			})
+		case writesDigitAfterName(cityPath, cityName, a, cfg.Rigs):
+			unlisted = append(unlisted, unlistedPool{
+				agent: a,
+				why: "writes a digit right after the session's name, " +
+					"and each session's folder then names a session with a longer number",
+				remedy: "follow {{.Agent}} and {{.AgentBase}} in work_dir with a character that is not a digit",
+			})
+		default:
+			verbatim = append(verbatim, a)
 		}
 	}
 	resolved := make([]map[int]bool, len(verbatim))
@@ -153,16 +174,14 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 			add(a.QualifiedName(), a, laterNumberedMembers(a, seen, resolved[i], fold))
 		}
 	}
-	for _, a := range unlisted {
-		if len(pruned) == 0 && !prunesFolder(a, a.SupportsGenericEphemeralSessions()) {
+	for _, u := range unlisted {
+		if len(pruned) == 0 && !prunesFolder(u.agent, u.agent.SupportsGenericEphemeralSessions()) {
 			continue
 		}
 		errs = append(errs, fmt.Errorf(
-			"agent %q can run any number of pool sessions, and its work_dir %q can read the session's name other than as {{.Agent}} or {{.AgentBase}}, "+
-				"such as in a condition, through dot or a variable, or inside range, with or template, "+
-				"so gc cannot list the folders its sessions work in; set max_active_sessions on agent %q, "+
-				"or use the name in work_dir only as {{.Agent}} or {{.AgentBase}}",
-			a.QualifiedName(), a.WorkDir, a.QualifiedName(),
+			"agent %q can run any number of pool sessions, and its work_dir %q %s, "+
+				"so gc cannot list the folders its sessions work in; set max_active_sessions on agent %q, or %s",
+			u.agent.QualifiedName(), u.agent.WorkDir, u.why, u.agent.QualifiedName(), u.remedy,
 		))
 	}
 
@@ -310,17 +329,27 @@ func unlimitedNumberedPool(a config.Agent) bool {
 	return a.SupportsExpandedSessionIdentities() && len(a.NamepoolNames) == 0 && !bounded
 }
 
+// unlistedPool is an unlimited numbered pool whose folders the check cannot
+// list: why says what in its work_dir stops the listing, and remedy says how
+// to lift it other than by setting max_active_sessions.
+type unlistedPool struct {
+	agent  config.Agent
+	why    string
+	remedy string
+}
+
 // laterNumberedMembers names each member of a's unlimited numbered pool whose
-// name, "<name>-<n>", occurs in seen and whose number resolved does not hold
-// yet, and records that number in resolved. The name can end at any digit of
-// a digit run after "<name>-", because the work_dir can write a digit right
-// after the name. While the work_dir writes the member's name verbatim
-// (rendersNameVerbatim), members' folders differ only where it writes the
-// name. So the path of a folder that holds a member's folder, or lies beneath
-// it, names that member, unless the folder does the same with the first
-// member's folder, which the check resolves already. seen holds paths in the
-// form fold gives them, so the name is looked for in that form: where the
-// volume ignores letter case, a path names a member in either case.
+// name, "<name>-<n>" with n the whole digit run after "<name>-", occurs in
+// seen and whose number resolved does not hold yet, and records that number
+// in resolved. While the work_dir writes the member's name verbatim
+// (rendersNameVerbatim) and never right before a digit
+// (writesDigitAfterName), members' folders differ only where it writes the
+// name, and each name ends where its digit run ends. So the path of a folder
+// that holds a member's folder, or lies beneath it, names that member, unless
+// the folder does the same with the first member's folder, which the check
+// resolves already. seen holds paths in the form fold gives them, so the name
+// is looked for in that form: where the volume ignores letter case, a path
+// names a member in either case.
 func laterNumberedMembers(a config.Agent, seen []string, resolved map[int]bool, fold func(string) string) []sessionIdentity {
 	prefix := fold(a.Name + "-")
 	var slots []int
@@ -331,14 +360,16 @@ func laterNumberedMembers(a config.Agent, seen []string, resolved map[int]bool, 
 				break
 			}
 			rest = rest[i+len(prefix):]
-			for end := 1; end <= len(rest) && rest[end-1] >= '0' && rest[end-1] <= '9'; end++ {
-				n, err := strconv.Atoi(rest[:end])
-				if err != nil || n < 2 || resolved[n] {
-					continue
-				}
-				resolved[n] = true
-				slots = append(slots, n)
+			end := 0
+			for end < len(rest) && isDigit(rest[end]) {
+				end++
 			}
+			n, err := strconv.Atoi(rest[:end])
+			if err != nil || n < 2 || resolved[n] {
+				continue
+			}
+			resolved[n] = true
+			slots = append(slots, n)
 		}
 	}
 	sort.Ints(slots)
@@ -366,6 +397,37 @@ func rendersNameVerbatim(spec string) bool {
 		return true
 	}
 	return verbatimNodes(tmpl.Root)
+}
+
+// writesDigitAfterName reports whether a's work_dir, which writes a member's
+// name verbatim (rendersNameVerbatim), writes a digit right after it. Then
+// the folder of member n names a member whose number is n with digits after
+// it, such as member 10 in member 1's folder, whose own folder names a longer
+// number again, so the later members laterNumberedMembers finds have no end.
+// The work_dir resolves for members 1 and 2, whose folders differ only in the
+// one digit of each written name, so each character after a place where they
+// differ follows a name. A work_dir that does not expand names no folder, so
+// it reports false.
+func writesDigitAfterName(cityPath, cityName string, a config.Agent, rigs []config.Rig) bool {
+	one, err := ResolveWorkDirPathStrict(cityPath, cityName, a.QualifiedInstanceName(a.Name+"-1"), a, rigs)
+	if err != nil {
+		return false
+	}
+	two, err := ResolveWorkDirPathStrict(cityPath, cityName, a.QualifiedInstanceName(a.Name+"-2"), a, rigs)
+	if err != nil {
+		return false
+	}
+	for i := 0; i+1 < len(one) && i < len(two); i++ {
+		if one[i] != two[i] && isDigit(one[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDigit reports whether c is an ASCII digit.
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
 }
 
 // verbatimNodes reports whether list writes a session's name only through

@@ -4025,10 +4025,11 @@ type Agent struct {
 	// refuses a pool with no max_active_sessions whose work_dir can read the
 	// session's name other than as {{.Agent}} or {{.AgentBase}}, such as in a
 	// condition, through dot or a variable, or inside range, with or template,
-	// because the check cannot list that pool's folders. A folder that depends
-	// on a name given at run time, such as a session made by hand under
-	// another alias, is not checked. A link made by hand inside .gc/worktrees
-	// can also hide a shared folder from the check.
+	// or writes a digit right after the name, because the check cannot list
+	// that pool's folders. A folder that depends on a name given at run time,
+	// such as a session made by hand under another alias, is not checked. A
+	// link made by hand inside .gc/worktrees can also hide a shared folder
+	// from the check.
 	PruneWorkerDir *bool `toml:"prune_worker_dir,omitempty"`
 	// TmuxAlias overrides the tmux session_name for pool and factory-created
 	// manual sessions of this agent. When unset, sessions fall back to the

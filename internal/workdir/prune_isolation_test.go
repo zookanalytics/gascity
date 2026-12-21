@@ -31,6 +31,11 @@ func keeperAgent(dir string) config.Agent {
 func TestValidatePrunedWorkDirIsolationRefusesASharedPrunedFolder(t *testing.T) {
 	shared := ".gc/worktrees/{{.Rig}}/shared"
 	perMember := ".gc/worktrees/{{.Rig}}/{{.AgentBase}}"
+	var levels []string
+	for d := 0; d <= 9; d++ {
+		levels = append(levels, fmt.Sprintf("{{.AgentBase}}%d", d))
+	}
+	digitAtEveryLevel := ".gc/worktrees/" + strings.Join(levels, "/")
 	tests := []struct {
 		name     string
 		agents   []config.Agent
@@ -150,13 +155,25 @@ func TestValidatePrunedWorkDirIsolationRefusesASharedPrunedFolder(t *testing.T) 
 			},
 		},
 		{
-			name: "a member of a pool with no max_active_sessions whose work_dir writes a digit after the name",
+			name: "a pool with no max_active_sessions whose work_dir writes a digit right after the name",
 			agents: []config.Agent{
 				{Name: "worker", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/{{.AgentBase}}0"},
 				keeperAgent(".gc/worktrees/{{.Rig}}/worker-30"),
 			},
 			findings: []string{
-				`agent "demo/worker" prunes its session folder "<city>/.gc/worktrees/demo/worker-30" when a session closes, and agent "demo/keeper" works in the same folder`,
+				`agent "demo/worker" can run any number of pool sessions, and its work_dir ".gc/worktrees/{{.Rig}}/{{.AgentBase}}0" writes a digit right after the session's name, and each session's folder then names a session with a longer number, so gc cannot list the folders its sessions work in; set max_active_sessions on agent "demo/worker", or follow {{.Agent}} and {{.AgentBase}} in work_dir with a character that is not a digit`,
+			},
+		},
+		{
+			// Member 1's folder names members 10 to 19, theirs name 100 to
+			// 199, and so on, so a scan for the pool's later members would
+			// not end.
+			name: "a lone pool with no max_active_sessions whose work_dir writes a digit after the name at every level",
+			agents: []config.Agent{
+				{Name: "worker", WorkDir: digitAtEveryLevel},
+			},
+			findings: []string{
+				fmt.Sprintf(`agent "worker" can run any number of pool sessions, and its work_dir %q writes a digit right after the session's name`, digitAtEveryLevel),
 			},
 		},
 		{
@@ -353,6 +370,13 @@ func TestValidatePrunedWorkDirIsolationAcceptsFoldersNoPruneTakesFromAnother(t *
 			agents: []config.Agent{
 				{Name: "worker", Dir: "demo", WorkDir: `.gc/worktrees/{{.Rig}}/{{if eq .AgentBase "worker-7"}}shared{{else}}{{.AgentBase}}{{end}}`, PruneWorkerDir: boolPtr(false)},
 				keeperAgent(shared),
+			},
+		},
+		{
+			name: "a pool with no max_active_sessions whose work_dir writes a digit right after the name while no session prunes",
+			agents: []config.Agent{
+				{Name: "worker", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/{{.AgentBase}}0/{{.AgentBase}}1", PruneWorkerDir: boolPtr(false)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/worker-30"),
 			},
 		},
 		{
@@ -652,6 +676,39 @@ func TestRendersNameVerbatim(t *testing.T) {
 	for _, tt := range tests {
 		if got := rendersNameVerbatim(tt.spec); got != tt.want {
 			t.Errorf("rendersNameVerbatim(%q) = %v, want %v", tt.spec, got, tt.want)
+		}
+	}
+}
+
+func TestWritesDigitAfterName(t *testing.T) {
+	clearWorktreesRootEnv(t)
+	cityPath := t.TempDir()
+	rigs := []config.Rig{
+		{Name: "demo", Path: filepath.Join(cityPath, "repos", "demo")},
+		{Name: "7up", Path: filepath.Join(cityPath, "repos", "7up")},
+	}
+	tests := []struct {
+		dir  string
+		spec string
+		want bool
+	}{
+		{"demo", "", false},
+		{"", "", false},
+		{"demo", ".gc/worktrees/fixed1", false},
+		{"demo", ".gc/worktrees/{{.Rig}}/{{.AgentBase}}", false},
+		{"demo", ".gc/worktrees/{{.Rig}}/{{.AgentBase}}-0", false},
+		{"demo", "{{.CityRoot}}/sessions/{{.Agent}}/x1", false},
+		{"demo", "{{.NoSuchField}}", false},
+		{"demo", ".gc/worktrees/{{.Rig}}/{{.AgentBase}}0", true},
+		{"demo", ".gc/worktrees/{{.Agent}}7/inner", true},
+		{"demo", ".gc/worktrees/{{.AgentBase}}/{{.AgentBase}}1", true},
+		{"demo", ".gc/worktrees/{{if .Rig}}{{.AgentBase}}{{end}}5", true},
+		{"7up", ".gc/worktrees/{{.AgentBase}}{{.Rig}}", true},
+	}
+	for _, tt := range tests {
+		a := config.Agent{Name: "worker", Dir: tt.dir, WorkDir: tt.spec}
+		if got := writesDigitAfterName(cityPath, "test", a, rigs); got != tt.want {
+			t.Errorf("writesDigitAfterName(dir %q, work_dir %q) = %v, want %v", tt.dir, tt.spec, got, tt.want)
 		}
 	}
 }
