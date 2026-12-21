@@ -1466,8 +1466,7 @@ var bdReadVerbs = map[string]bool{
 }
 
 // bdArgsReadOnly reports whether a passthrough argv runs one of bdReadVerbs.
-// An argv whose verb cannot be found (an unrecognized flag before it) is not a
-// read.
+// An argv whose verb bdRelocatedClassVerb cannot place is not a read.
 func bdArgsReadOnly(bdArgs []string) bool {
 	verb, _, ok := bdRelocatedClassVerb(bdArgs)
 	return ok && bdReadVerbs[verb]
@@ -1549,7 +1548,7 @@ const bdDatabaseIdentifierMaxLen = 64
 // (bdflags.ParseArgs): the last occurrence wins. An argv that does not parse
 // under those flags gives no value.
 func bdArgsFlagValue(bdArgs []string, long string) string {
-	verb, _ := bdflags.SplitGlobalFlags(bdArgs)
+	verb, _, _ := bdRelocatedClassVerb(bdArgs)
 	parsed, err := bdflags.ParseArgs(append(bdflags.CommandFlagSpecs(verb), bdflags.GlobalFlagSpecs()...), bdArgs)
 	if err != nil {
 		return ""

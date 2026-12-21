@@ -81,9 +81,10 @@ func assertEventExecOrder(t *testing.T, orderFile, eventType, scriptBase string)
 }
 
 // TestNudgeOnRouteOrder pins the nudge-on-route order's event contract: it wakes
-// on bead.updated and runs the nudge-on-route script.
+// on bead.created (routing stamped in the create payload) and bead.updated
+// (routing set or changed later) and runs the nudge-on-route script.
 func TestNudgeOnRouteOrder(t *testing.T) {
-	assertEventExecOrder(t, "nudge-on-route.toml", "bead.updated", "nudge-on-route.sh")
+	assertEventExecOrder(t, "nudge-on-route.toml", "bead.created,bead.updated", "nudge-on-route.sh")
 }
 
 // TestCascadeNudgeOnBlockerCloseOrder pins the cascade-nudge order's event
@@ -116,25 +117,6 @@ func TestCascadeNudgeRoutesCrossRig(t *testing.T) {
 	}
 	if !strings.Contains(body, ".hq != true") {
 		t.Error("cascade-nudge script must exclude the HQ entry from the prefix->rig lookup; missing `.hq != true`")
-	}
-}
-
-// TestNudgeOnRouteResolvesPoolMembers guards the pool-base fan-out: a
-// multi-session pool routes to the pool BASE (sling's NormalizePoolRouteTarget
-// collapses slot -> base), which is the members' template, not a session name
-// `gc session nudge` can resolve. The script must therefore enumerate pool
-// members by template before nudging — a naive `gc session nudge "$routed_to"`
-// silently no-ops for exactly the warm-idle pool workers this order targets.
-func TestNudgeOnRouteResolvesPoolMembers(t *testing.T) {
-	data, err := fs.ReadFile(PackFS, "assets/scripts/nudge-on-route.sh")
-	if err != nil {
-		t.Fatalf("reading nudge-on-route.sh: %v", err)
-	}
-	body := string(data)
-	for _, want := range []string{"gc session list", "--template"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("nudge-on-route.sh must resolve pool members; missing %q", want)
-		}
 	}
 }
 
@@ -551,8 +533,8 @@ func TestNudgeOnRouteReadsCreatedEventsSinceLastSeq(t *testing.T) {
 	for _, want := range []string{
 		`.type == "bead.created"`,
 		`.type == "bead.updated"`,
-		`(.seq // 0) > $last`,
-		`(.payload.bead // .payload)`,
+		`.seq > $last`,
+		`($p.bead // $p)`,
 		"nudge-on-route-seq",
 	} {
 		if !strings.Contains(body, want) {

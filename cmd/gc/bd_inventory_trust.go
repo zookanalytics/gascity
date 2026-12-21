@@ -599,7 +599,8 @@ type bdSplitRefusalPayload struct {
 // log. Best-effort: a log that cannot be opened loses the event, never the
 // refusal.
 func recordBdSplitRefusal(cityPath, scopeRoot string, bdArgs []string, g bdClassGuard) {
-	verb, _, _ := bdRelocatedClassVerb(bdArgs)
+	args, _ := stripGCOwnFlags(bdArgs)
+	verb, _, _ := bdRelocatedClassVerb(args)
 	reason := bdTruncateUTF8(g.refusal, 400)
 	payload, err := json.Marshal(bdSplitRefusalPayload{
 		Kind: g.kind, Path: g.path, Verb: verb, Scope: scopeRoot,

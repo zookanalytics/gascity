@@ -1252,9 +1252,6 @@ cmd/gc/ready_federation.go	rigLegsExcludingCityName	raw-param	1
 cmd/gc/ready_federation.go	rigLegsExcludingCityName	raw-result	1
 cmd/gc/ready_work_api.go	readyWorkScopedStore	raw-var	1
 cmd/gc/reconcile_effect_close.go	closeReleases	raw-field	1
-cmd/gc/reconcile_effect_close.go	closeReleases.pruneLiveness	raw-param	1
-cmd/gc/reconcile_effect_close.go	closeReleases.workDirInUse	raw-param	1
-cmd/gc/reconcile_effect_close.go	storePruneLiveness	raw-param	1
 cmd/gc/reconcile_effect_metadata.go	aliasAvailability	mint	1
 cmd/gc/reconcile_effects_registry.go	effectReads	raw-field	2
 cmd/gc/reconcile_fenced_store.go	_	raw-var	1
