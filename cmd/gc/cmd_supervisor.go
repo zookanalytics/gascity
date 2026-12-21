@@ -39,6 +39,7 @@ import (
 	"github.com/gastownhall/gascity/internal/supervisor"
 	"github.com/gastownhall/gascity/internal/telemetry"
 	"github.com/gastownhall/gascity/internal/transcriptmeta"
+	workdirutil "github.com/gastownhall/gascity/internal/workdir"
 	"github.com/gastownhall/gascity/internal/workspacesvc"
 	"github.com/spf13/cobra"
 )
@@ -3129,6 +3130,9 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	}
 	if err := config.ValidateRigFederationLayout(cityPath, cfg); err != nil {
 		return fmt.Errorf("validate rigs: %w", err)
+	}
+	if err := workdirutil.ValidatePrunedWorkDirIsolation(cityPath, cfg); err != nil {
+		return fmt.Errorf("validate agents: %w", err)
 	}
 	for _, w := range config.RigFederationWarnings(cfg.Rigs) {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: %s\n", cityName, w) //nolint:errcheck // best-effort stderr

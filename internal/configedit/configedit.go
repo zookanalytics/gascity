@@ -20,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
+	"github.com/gastownhall/gascity/internal/workdir"
 	"github.com/gastownhall/gascity/internal/workspacesvc"
 )
 
@@ -163,6 +164,9 @@ func (e *Editor) cityRoot() string {
 
 func validateCityForEdit(cityRoot string, cfg *config.City) error {
 	if err := config.ValidateAgents(cfg.Agents); err != nil {
+		return fmt.Errorf("%w: agents: %w", ErrValidation, err)
+	}
+	if err := workdir.ValidatePrunedWorkDirIsolation(cityRoot, cfg); err != nil {
 		return fmt.Errorf("%w: agents: %w", ErrValidation, err)
 	}
 	if err := config.ValidateRigs(cfg.Rigs, config.EffectiveHQPrefix(cfg)); err != nil {

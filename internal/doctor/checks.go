@@ -137,6 +137,11 @@ func (c *ConfigValidCheck) Run(ctx *CheckContext) *CheckResult {
 		r.Message = fmt.Sprintf("rig validation: %v", err)
 		return r
 	}
+	if err := workdir.ValidatePrunedWorkDirIsolation(cityPath, c.cfg); err != nil {
+		r.Status = StatusError
+		r.Message = fmt.Sprintf("agent validation: %v", err)
+		return r
+	}
 	if err := config.ValidateWebhooks(c.cfg.Webhooks); err != nil {
 		r.Status = StatusError
 		r.Message = fmt.Sprintf("webhook validation: %v", err)

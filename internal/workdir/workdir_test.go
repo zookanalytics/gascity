@@ -230,11 +230,10 @@ func TestResolveWorkDirPathStrictIsolatesDynamicInstancesOfDirlessWorkDirlessAge
 }
 
 // TestResolveWorkDirPathStrictDoesNotAutoIsolateExplicitPoolAgents locks in
-// the exclusion ga-2c8f5o's fix carries alongside the isolation above: an
-// agent that explicitly signals it may run more than one concurrent instance
-// is left to ValidatePoolWorkDirIsolation's config-time rejection instead of
-// being silently auto-isolated here, which would otherwise mask that
-// misconfiguration.
+// the exclusion beside the isolation above: an agent that explicitly signals
+// it may run more than one concurrent instance keeps the path its config gives
+// every instance, which ValidatePoolWorkDirIsolation reports, instead of being
+// auto-isolated here.
 func TestResolveWorkDirPathStrictDoesNotAutoIsolateExplicitPoolAgents(t *testing.T) {
 	cityPath := t.TempDir()
 	a := config.Agent{Name: "drifter", MaxActiveSessions: intPtr(3)}
@@ -252,7 +251,7 @@ func TestResolveWorkDirPathStrictDoesNotAutoIsolateExplicitPoolAgents(t *testing
 
 	if instancePath != basePath {
 		t.Fatalf("explicit pool agent %q got auto-isolated by ResolveWorkDirPathStrict (base=%q instance=%q); "+
-			"ValidatePoolWorkDirIsolation is responsible for rejecting this misconfiguration, not this fallback",
+			"an explicit pool keeps the path its config gives, which ValidatePoolWorkDirIsolation reports",
 			a.QualifiedName(), basePath, instancePath)
 	}
 }
