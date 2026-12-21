@@ -916,6 +916,17 @@ type emptyListingKey struct {
 // wedged store answering empty-with-nil returns for a root that has steps. One
 // answer cannot tell the two apart, so an empty listing converges a root only
 // when the previous sweep, over the same store fan, listed that root empty too.
+//
+// A wedge that lasts two consecutive sweeps still stamps a root that has steps,
+// and no sweep visits a closed, stamped root again, a restart's first sweep
+// included. Nothing notices such a stamp. It withholds only a completion fact
+// that neither the close path nor the delta pass recorded, such as one lost to
+// a crash between a step's close and its journal append. Once the store answers
+// again, clearing the stamp heals it, as
+// beadmeta.CompletionFactsConvergedMetadataKey says. A delta pass heals it too,
+// but only when an observed event names the root and the pass reads the root's
+// store. completionReconcileInputs in cmd/gc decides which stores the
+// controller's delta pass reads.
 type emptyListingRecord struct {
 	// previous holds the roots the last complete sweep listed empty, and fan
 	// a copy of the store fan that sweep ran over.

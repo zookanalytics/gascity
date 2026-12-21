@@ -277,7 +277,9 @@ const (
 	//
 	// Step surgery on a closed, stamped root that no observed event names (the
 	// controller was down, or the write emitted no bead.closed) is not
-	// re-verified automatically. Clear the stamp
+	// re-verified automatically, and neither is a stamp that a wedged store's
+	// empty listings on two consecutive sweeps left on a root that has steps.
+	// Clear the stamp
 	// (gc bd update <root> --unset-metadata gc.completion_facts_converged) or
 	// reopen the root, and the next sweep re-proves it. Any change to what the
 	// stamp proves must rename this key, so every root reads as unstamped and
