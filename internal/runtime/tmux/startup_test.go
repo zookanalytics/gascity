@@ -3571,20 +3571,32 @@ func TestTmuxStartOpsRunSetupCommandUsesGC_DIRAsWorkingDirectory(t *testing.T) {
 }
 
 func TestPaneDeadInfoParsesStatusAndSignal(t *testing.T) {
-	tm := NewTmux()
-	exec := &fakeExecutor{out: "pane\t139|SIGSEGV\n"}
-	tm.exec = exec
+	// Rows tmux 3.4 printed on Linux for a marked agent pane, ending in the
+	// server's pid: an exit reports only its status, and a death by signal
+	// only the signal, as a number.
+	cases := []struct {
+		name, row, status, signal string
+	}{
+		{"exit", "agent\t1|75||2960\n", "75", ""},
+		{"signal", "agent\t1||15|2976\n", "", "15"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := NewTmux()
+			exec := &fakeExecutor{out: tc.row}
+			tm.exec = exec
 
-	status, signal := tm.PaneDeadInfo("mayor")
-	if status != "139" || signal != "SIGSEGV" {
-		t.Fatalf("PaneDeadInfo = (%q, %q), want (139, SIGSEGV)", status, signal)
-	}
-	if len(exec.calls) == 0 {
-		t.Fatal("no tmux call recorded")
-	}
-	last := exec.calls[len(exec.calls)-1]
-	if joined := strings.Join(last, " "); !strings.Contains(joined, "#{pane_dead_status}|#{pane_dead_signal}") {
-		t.Fatalf("display-message args = %v, want pane_dead format", last)
+			status, signal := tm.PaneDeadInfo("mayor")
+			if status != tc.status || signal != tc.signal {
+				t.Fatalf("PaneDeadInfo = (%q, %q), want (%q, %q)", status, signal, tc.status, tc.signal)
+			}
+			if len(exec.calls) != 1 {
+				t.Fatalf("tmux calls = %d, want 1", len(exec.calls))
+			}
+			if joined := strings.Join(exec.calls[0], " "); !strings.Contains(joined, "#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}|#{pid}") {
+				t.Fatalf("list-panes args = %v, want the pane_dead format", exec.calls[0])
+			}
+		})
 	}
 }
 
@@ -3593,6 +3605,85 @@ func TestPaneDeadInfoErrorReturnsEmpty(t *testing.T) {
 	tm.exec = &fakeExecutor{err: errors.New("no such pane")}
 	if status, signal := tm.PaneDeadInfo("mayor"); status != "" || signal != "" {
 		t.Fatalf("PaneDeadInfo = (%q, %q), want empty on error", status, signal)
+	}
+}
+
+// tmux before 3.6 built with utempter can lose the SIGCHLD of a pane's
+// process, and reports the pane dead with no exit facts until a SIGCHLD has it
+// reap the process.
+func TestPaneDeadInfoSendsServerSIGCHLDForUnrecordedExitFacts(t *testing.T) {
+	const serverPID = 4242
+	const live, dead, reaped = "agent\t0|||4242\n", "agent\t1|||4242\n", "agent\t1|75||4242\n"
+	cases := []struct {
+		name   string
+		row    string // what tmux prints until a SIGCHLD reaches it
+		reaps  bool   // whether a SIGCHLD has tmux record the exit facts
+		status string
+		reads  int
+	}{
+		{"live pane", live, false, "", 1},
+		{"reaped once SIGCHLD reaches tmux", dead, true, "75", 2},
+		{"facts that never come", dead, false, "", int(paneExitFactsWait/paneExitFactsPoll) + 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := NewTmux()
+			exec := &fakeExecutor{out: tc.row}
+			tm.exec = exec
+			var paused time.Duration
+			tm.exitFactsSleep = func(d time.Duration) { paused += d }
+			var sent []int
+			tm.serverSIGCHLD = func(pid int) error {
+				sent = append(sent, pid)
+				if tc.reaps {
+					exec.out = reaped
+				}
+				return nil
+			}
+
+			status, signal := tm.PaneDeadInfo("mayor")
+			if status != tc.status || signal != "" {
+				t.Fatalf("PaneDeadInfo = (%q, %q), want (%q, \"\")", status, signal, tc.status)
+			}
+			if got := len(exec.calls); got != tc.reads {
+				t.Fatalf("tmux reads = %d, want %d", got, tc.reads)
+			}
+			if len(sent) != tc.reads-1 {
+				t.Fatalf("SIGCHLD sent %d times, want %d: one before each read again", len(sent), tc.reads-1)
+			}
+			for _, pid := range sent {
+				if pid != serverPID {
+					t.Fatalf("SIGCHLD sent to pid %d, want the server's pid %d", pid, serverPID)
+				}
+			}
+			if want := time.Duration(tc.reads-1) * paneExitFactsPoll; paused != want {
+				t.Fatalf("paused %v between reads, want %v", paused, want)
+			}
+		})
+	}
+}
+
+// kill(2) reads a pid of 0 as the caller's process group and -1 as every
+// process it may signal, so a row with no usable server pid sends nothing.
+func TestPaneDeadInfoSendsNoSIGCHLDWithoutServerPID(t *testing.T) {
+	for _, pid := range []string{"", "0", "-1", "x"} {
+		t.Run("pid="+pid, func(t *testing.T) {
+			tm := NewTmux()
+			exec := &fakeExecutor{out: "agent\t1|||" + pid + "\n"}
+			tm.exec = exec
+			tm.exitFactsSleep = func(time.Duration) {}
+			tm.serverSIGCHLD = func(got int) error {
+				t.Fatalf("SIGCHLD sent to pid %d", got)
+				return nil
+			}
+
+			if status, signal := tm.PaneDeadInfo("mayor"); status != "" || signal != "" {
+				t.Fatalf("PaneDeadInfo = (%q, %q), want empty", status, signal)
+			}
+			if want := int(paneExitFactsWait/paneExitFactsPoll) + 1; len(exec.calls) != want {
+				t.Fatalf("tmux reads = %d, want %d", len(exec.calls), want)
+			}
+		})
 	}
 }
 

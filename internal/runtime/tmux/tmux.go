@@ -565,6 +565,15 @@ type Tmux struct {
 	// one so the pauses take no wall time.
 	backgroundStopSleep func(context.Context, time.Duration) error
 
+	// exitFactsSleep pauses between PaneDeadInfo's reads of a dead pane whose
+	// exit status and signal tmux has not recorded. Nil selects time.Sleep;
+	// tests inject one so the pauses take no wall time.
+	exitFactsSleep func(time.Duration)
+
+	// serverSIGCHLD sends SIGCHLD to the tmux server's pid for PaneDeadInfo.
+	// Nil selects signalPID; tests inject one that stands in for the server.
+	serverSIGCHLD func(pid int) error
+
 	// codexRolloutHeld returns the one Codex rollout the process tree rooted
 	// at a pane's PID holds open, or "" (see heldCodexRollout). Nil selects
 	// heldCodexRollout; tests inject one so no live process table is read.
@@ -4755,23 +4764,66 @@ func (t *Tmux) isPaneDead(target string, noStart bool) (bool, error) {
 	}
 }
 
+// paneExitFactsWait bounds PaneDeadInfo's wait for the exit facts of a dead
+// pane, and paneExitFactsPoll spaces its reads. tmux records the facts in the
+// turn of its event loop that handles SIGCHLD, far sooner than
+// paneExitFactsWait. The bound is for facts that never come: tmux 3.2 has no
+// #{pane_dead_signal}, and a process that outlives its terminal is reaped
+// only when it exits.
+const (
+	paneExitFactsWait = time.Second
+	paneExitFactsPoll = 10 * time.Millisecond
+)
+
 // PaneDeadInfo returns the exit status and terminating signal of a dead pane
 // (a remain-on-exit corpse) for the target session's agent pane. tmux
 // reports these via #{pane_dead_status} (exit code) and #{pane_dead_signal}
-// (signal name/number). Both are best-effort: empty strings when the pane is
-// not dead or tmux cannot report them, so callers can record whatever is
-// available without failing.
+// (signal name/number) once SIGCHLD has it reap the pane's process.
+//
+// tmux before 3.6 built with utempter can lose that SIGCHLD. When a pane's
+// terminal closes, tmux removes the pane's utmp record, and libutempter sets
+// SIGCHLD to its default action, which discards it, while its helper runs. A
+// process that exits in that window stays unreaped until another child of
+// the server exits, and tmux before 3.7 reports its pane dead all the while.
+// So a pane reported dead with neither fact has PaneDeadInfo send the server
+// SIGCHLD, as tmux 3.6 sends itself after removing a record, and read the
+// pane again, until a fact appears or paneExitFactsWait runs out. A pid that
+// names some other process does no harm: SIGCHLD's default action is to
+// ignore it.
+//
+// Both facts are best-effort: empty strings when the pane is not dead or tmux
+// cannot report them, so callers can record whatever is available without
+// failing.
 func (t *Tmux) PaneDeadInfo(session string) (status, signal string) {
-	out, err := t.readAgentPane(t.run, session, "#{pane_dead_status}|#{pane_dead_signal}")
-	if err != nil {
-		return "", ""
+	sleep := t.exitFactsSleep
+	if sleep == nil {
+		sleep = time.Sleep
 	}
-	parts := strings.SplitN(strings.TrimSpace(out), "|", 2)
-	status = strings.TrimSpace(parts[0])
-	if len(parts) == 2 {
-		signal = strings.TrimSpace(parts[1])
+	sigchld := t.serverSIGCHLD
+	if sigchld == nil {
+		sigchld = func(pid int) error { return signalPID(pid, processSignalChild) }
 	}
-	return status, signal
+	for paused := time.Duration(0); ; paused += paneExitFactsPoll {
+		out, err := t.readAgentPane(t.run, session, "#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}|#{pid}")
+		if err != nil {
+			return "", ""
+		}
+		fields := strings.SplitN(strings.TrimSpace(out), "|", 4)
+		for len(fields) < 4 {
+			fields = append(fields, "")
+		}
+		dead := strings.TrimSpace(fields[0]) == "1"
+		status, signal = strings.TrimSpace(fields[1]), strings.TrimSpace(fields[2])
+		if !dead || status != "" || signal != "" || paused >= paneExitFactsWait {
+			return status, signal
+		}
+		// The next read shows whether the send worked, so its error is not
+		// needed.
+		if pid, err := strconv.Atoi(strings.TrimSpace(fields[3])); err == nil && pid > 0 {
+			_ = sigchld(pid)
+		}
+		sleep(paneExitFactsPoll)
+	}
 }
 
 func (t *Tmux) sessionPanesDead(session string) (bool, error) {
