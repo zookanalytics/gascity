@@ -21,7 +21,7 @@ none requires per-city configuration.
 | `spawn-storm-detect` | cooldown | Detect beads repeatedly bouncing back to pool |
 | `prune-branches` | cooldown | Clean stale `gc/*` branches from all rigs |
 | `binding-snapshot` | cooldown 6h | Snapshot a split city's infrastructure binding (`gc storage snapshot --binding --keep 4` into the pack state dir); does nothing on a city with no binding |
-| **`nudge-on-route`** | **event `bead.updated`** | **Nudge the target session when a bead is routed to it** |
+| **`nudge-on-route`** | **event `bead.created,bead.updated`** | **Nudge a session once when a bead is handed to it** |
 | **`cascade-nudge-on-blocker-close`** | **event `bead.closed`** | **Nudge dependents' assignees or routed targets when a blocker bead closes** |
 | **`notify-on-human-gate-creation`** | **event `bead.created`** | **Mail + nudge the addressee when a human gate bead is created** |
 | **`renudge-stale-human-gates`** | **cooldown 5m** | **Re-mail + re-nudge the addressee of a human gate left open past a staleness threshold** |
@@ -35,41 +35,14 @@ The **event-driven nudge orders** are documented in detail below.
 **Why.** `gc sling` does not nudge warm-idle workers (issue #1129, closed by
 design: cities that reuse warm workers were told to *"introduce orders that
 trigger on new beads being created and manually nudge the workers in the warm
-set"*). Without that nudge, a bead whose `metadata.gc.routed_to` is newly set
-or changed sits unclaimed against any worker not currently in an active turn
-cycle. This order ships that workaround.
+set"*). A session reads its hook only in a turn, so an idle session does not
+learn of a bead handed to it until something gives it one. This order tells
+the session once for each hand-off: each time a bead's assignee or route comes
+to name it, whoever wrote the change.
 
-**Event contract.** Triggers on `bead.updated`. For each event whose bead
-carries a non-empty `metadata.gc.routed_to`, nudges that target with
-`check for assigned work`.
-
-`routed_to` may be a concrete session **or** a pool base. Sling collapses a
-multi-session slot to the pool base (`NormalizePoolRouteTarget`), so a
-pool-routed bead's `routed_to` is the members' `template`, not a name
-`gc session nudge` can resolve. The script handles both: it enumerates the
-pool's active members via `gc session list --template <routed_to>` and nudges
-each, falling back to a direct `gc session nudge <routed_to>` when the target
-has no members (a single-session agent or an explicit slot). Without this,
-nudges to a pool base silently no-op — defeating the warm-idle pool wake this
-order exists to provide.
-
-**Idempotence.** A `(bead, routed_to)` pair is nudged at most once. The
-reconciler re-emits `bead.updated` for an actively-routed bead, so the dedup
-state's last-seen timestamp is refreshed on every sighting and the pair is
-never pruned-then-renudged while the routing is live.
-
-**Dedup state.** `$GC_PACK_STATE_DIR/nudge-on-route-state.json` — a JSON object
-mapping `"<bead>|<routed_to>"` to an ISO timestamp. `GC_PACK_STATE_DIR`
-resolves per city + pack, so multi-city installs never cross-pollinate. Entries
-older than the retention window are pruned on each run.
-
-**Configuration** (all optional, via `[order.env]` or the controller env):
-
-| Variable | Default | Meaning |
-| -------- | ------- | ------- |
-| `GC_NUDGE_ON_ROUTE_LOOKBACK` | `2m` | Event lookback window |
-| `GC_NUDGE_ON_ROUTE_RETENTION` | `1h` | Dedup-entry retention (Ns/Nm/Nh) |
-| `GC_NUDGE_ON_ROUTE_MESSAGE` | `check for assigned work` | Nudge text |
+What counts as a hand-off, which targets are nudged and how, the state the
+order keeps and the settings it reads are documented in its script,
+`assets/scripts/nudge-on-route.sh`.
 
 ## `cascade-nudge-on-blocker-close`
 
@@ -111,10 +84,9 @@ pool base (`NormalizePoolRouteTarget`), which is the members' `template`,
 not a name `gc session nudge` can resolve. The order enumerates the pool's
 active members via `gc session list --template <routed_to>` and nudges each,
 falling back to a direct `gc session nudge <routed_to>` when the target has
-no members (a single-session agent or an explicit slot) — the same
-resolution `nudge-on-route` applies at route time. A dependent with both an
-assignee and a route is nudged at its assignee only: a claimed bead belongs
-to its session.
+no members (a single-session agent or an explicit slot). A dependent with
+both an assignee and a route is nudged at its assignee only: a claimed bead
+belongs to its session.
 
 Either way, it skips a dependent that a `blocks` blocker still holds as gc's
 readiness rule judges it

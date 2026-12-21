@@ -18,9 +18,8 @@ import (
 // absorbs the row and emits bead.updated with Actor "cache-reconcile"
 // (cmd/gc/api_state.go wires onChange straight to events.Recorder.Record).
 //
-// That matters because bead.updated is the trigger of the one core order keyed on it,
-// internal/bootstrap/packs/core/orders/nudge-on-route.toml. If this test fails, an
-// externally claimed bead stops waking a warm-idle worker.
+// The core order internal/bootstrap/packs/core/orders/nudge-on-route.toml reads this
+// event to learn of a bead handed over outside gc.
 func TestReconcileEmitsBeadUpdatedForAnExternallyClaimedBead(t *testing.T) {
 	t.Parallel()
 
