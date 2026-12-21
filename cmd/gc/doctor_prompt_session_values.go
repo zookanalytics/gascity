@@ -77,7 +77,7 @@ func (c *promptSessionValuesDoctorCheck) Run(_ *doctor.CheckContext) *doctor.Che
 	if len(details) > 0 {
 		return warnCheck(name,
 			"one or more agents' system prompts differ between their sessions, so no session reads its prompt from the provider's prompt cache",
-			"move each named value from the prompt template to the agent's nudge, which renders with the session's values in its first message",
+			"take each named value out of the prompt template as its detail says (gc doctor --verbose prints the details)",
 			details)
 	}
 	return okCheck(name, "every agent's system prompt is the same for each of its sessions")
@@ -95,9 +95,20 @@ func reportPromptSessionValues(cityPath, cityName string, cfg *config.City, a *c
 }
 
 // promptSessionValuesDetail is the report line for agent's prompt, which
-// renders values (promptSessionValues).
-func promptSessionValuesDetail(agent string, values []string) string {
-	return fmt.Sprintf("%s: system prompt differs between its sessions: the prompt template renders %s, which belongs in the agent's nudge, where it renders with each session's values in the first message", agent, strings.Join(values, ", "))
+// renders values (promptSessionValues): it names each value and what takes
+// its place outside the prompt template.
+func promptSessionValuesDetail(agent string, values []promptSessionField) string {
+	names := make([]string, len(values))
+	for i, v := range values {
+		names[i] = v.name
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s: system prompt differs between its sessions, because the prompt template renders %s.", agent, strings.Join(names, ", "))
+	for _, v := range values {
+		b.WriteString(" " + v.instead)
+	}
+	b.WriteString(" The nudge renders with each session's values in its first message (docs/guides/what-an-agent-reads.md).")
+	return b.String()
 }
 
 // promptSessionValues names the values of one session that a's rendered
@@ -108,7 +119,7 @@ func promptSessionValuesDetail(agent string, values []string) string {
 // value whose change alone changes the bytes, or every value that differs when
 // none does alone. It returns nil when the two renders match, which they
 // always do for an agent with one session identity.
-func promptSessionValues(cityPath, cityName string, cfg *config.City, a *config.Agent, resolved *config.ResolvedProvider, topo config.QueryTopology) []string {
+func promptSessionValues(cityPath, cityName string, cfg *config.City, a *config.Agent, resolved *config.ResolvedProvider, topo config.QueryTopology) []promptSessionField {
 	if a == nil || a.PromptTemplate == "" || suppressStartupPromptForAgent(a) || !a.SupportsMultipleSessions() {
 		return nil
 	}
@@ -127,16 +138,16 @@ func promptSessionValues(cityPath, cityName string, cfg *config.City, a *config.
 	if base == render(second) {
 		return nil
 	}
-	var alone, differing []string
+	var alone, differing []promptSessionField
 	for _, f := range promptSessionFields {
 		if *f.at(&first) == *f.at(&second) {
 			continue
 		}
-		differing = append(differing, f.name)
+		differing = append(differing, f)
 		probe := first
 		*f.at(&probe) = *f.at(&second)
 		if render(probe) != base {
-			alone = append(alone, f.name)
+			alone = append(alone, f)
 		}
 	}
 	if len(alone) > 0 {
@@ -145,22 +156,63 @@ func promptSessionValues(cityPath, cityName string, cfg *config.City, a *config.
 	return differing
 }
 
-// promptSessionFields are the PromptContext values a launch fills from the
-// session it starts, named as a template writes them.
-var promptSessionFields = []struct {
-	name string
-	at   func(*PromptContext) *string
-}{
-	{"AgentName", func(c *PromptContext) *string { return &c.AgentName }},
-	{"TemplateName", func(c *PromptContext) *string { return &c.TemplateName }},
-	{"WorkDir", func(c *PromptContext) *string { return &c.WorkDir }},
-	{"Branch", func(c *PromptContext) *string { return &c.Branch }},
-	{"DefaultBranch", func(c *PromptContext) *string { return &c.DefaultBranch }},
-	{"WorkQuery", func(c *PromptContext) *string { return &c.WorkQuery }},
-	{"AssignedInProgressQuery", func(c *PromptContext) *string { return &c.AssignedInProgressQuery }},
-	{"AssignedReadyQuery", func(c *PromptContext) *string { return &c.AssignedReadyQuery }},
-	{"RoutedPoolQuery", func(c *PromptContext) *string { return &c.RoutedPoolQuery }},
-	{"SlingQuery", func(c *PromptContext) *string { return &c.SlingQuery }},
+// promptSessionField is a PromptContext value a launch fills from the session
+// it starts, named as a template writes it, with what takes its place outside
+// the prompt template: the nudge's placeholder for the same value
+// (SessionSetupContext), or, where the nudge has none, how the agent reads it.
+type promptSessionField struct {
+	name    string
+	at      func(*PromptContext) *string
+	instead string
+}
+
+// promptSessionFields are the values promptSessionValues compares.
+var promptSessionFields = []promptSessionField{
+	{
+		"AgentName", func(c *PromptContext) *string { return &c.AgentName },
+		"In place of AgentName, write {{.Agent}} in the agent's nudge.",
+	},
+	// A pool instance renders with its instance's agent, whose Name is the
+	// instance name (poolDesiredRequestIdentity).
+	{
+		"TemplateName", func(c *PromptContext) *string { return &c.TemplateName },
+		"In place of TemplateName, write {{.AgentBase}} in the agent's nudge. It names the pool instance, with its binding in front for an agent from an imported pack.",
+	},
+	{
+		"WorkDir", func(c *PromptContext) *string { return &c.WorkDir },
+		"In place of WorkDir, write {{.WorkDir}} in the agent's nudge.",
+	},
+	{
+		"Branch", func(c *PromptContext) *string { return &c.Branch },
+		"The nudge has no placeholder for Branch, so have the nudge tell the agent to read it with `git branch --show-current`.",
+	},
+	// A rig's recorded default_branch wins over the work dir's probe
+	// (defaultBranchForRig), so sessions differ here only on a rig that
+	// records none, where the nudge's {{.DefaultBranch}} is empty.
+	{
+		"DefaultBranch", func(c *PromptContext) *string { return &c.DefaultBranch },
+		"The nudge's {{.DefaultBranch}} is the rig's recorded default_branch, which this rig lacks, so set default_branch on the agent's rig, and every session renders the same DefaultBranch.",
+	},
+	{
+		"WorkQuery", func(c *PromptContext) *string { return &c.WorkQuery },
+		"The nudge has no placeholder for WorkQuery, so have the nudge tell the agent to run `gc hook`, which runs its work_query.",
+	},
+	{
+		"AssignedInProgressQuery", func(c *PromptContext) *string { return &c.AssignedInProgressQuery },
+		"The nudge has no placeholder for AssignedInProgressQuery, so have the nudge tell the agent to run `gc hook`, which runs its work_query.",
+	},
+	{
+		"AssignedReadyQuery", func(c *PromptContext) *string { return &c.AssignedReadyQuery },
+		"The nudge has no placeholder for AssignedReadyQuery, so have the nudge tell the agent to run `gc hook`, which runs its work_query.",
+	},
+	{
+		"RoutedPoolQuery", func(c *PromptContext) *string { return &c.RoutedPoolQuery },
+		"The nudge has no placeholder for RoutedPoolQuery, so have the nudge tell the agent to run `gc hook`, which runs its work_query.",
+	},
+	{
+		"SlingQuery", func(c *PromptContext) *string { return &c.SlingQuery },
+		"The nudge has no placeholder for SlingQuery, so have the nudge tell the agent to run `gc sling`, which runs the target's sling_query.",
+	},
 }
 
 // sessionPromptContext is the prompt context the launch of a's session in
