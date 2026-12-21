@@ -9,6 +9,7 @@ go_library(
         "git.go",
         "loopback_port.go",
         "loopback_probe.go",
+        "nested_work.go",
         "path.go",
         "timeout.go",
     ],

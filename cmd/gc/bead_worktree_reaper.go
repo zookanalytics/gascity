@@ -18,6 +18,7 @@ import (
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/sling"
 	"github.com/gastownhall/gascity/internal/workdir"
+	"github.com/gastownhall/gascity/internal/worktree"
 )
 
 // reapDecision records one worktree the reaper acted on or declined to act on,
@@ -36,7 +37,8 @@ type reapDecision struct {
 // the worktrees removed (or, in dry-run, the ones that would be removed);
 // Protected holds worktrees left in place with the reason (too young/quarantined,
 // referenced by a non-terminal bead in another molecule, live process, active
-// session, unsafe git state, or an indeterminate age/liveness/borrow-veto scan).
+// session, unsafe git state, work a repository or a checkout beneath the tree
+// holds, or an indeterminate age/liveness/borrow-veto scan).
 type reapReport struct {
 	Reaped    []reapDecision
 	Protected []reapDecision
@@ -82,6 +84,10 @@ type reapReport struct {
 //     because a merge queue that deletes the merged branch from origin leaves
 //     every merged bead's HEAD permanently unreached by any remote ref
 //     (gastownhall/gascity ga-uh1m). A failed probe protects the tree.
+//  7. Nested work: no repository, and no checkout holding work, beneath the
+//     tree (worktree.NestedCheckoutRefusal). `git worktree remove` deletes
+//     ignored paths even without --force, so gate 6 cannot see what an
+//     ignored path holds.
 //
 // When dryRun is true the reaper performs all discovery and classification and
 // emits bead.worktree.reap_skipped events describing what it would reap and
@@ -315,6 +321,11 @@ func reapClosedBeadWorktrees(
 				case hasUncommitted || hasUnreachable:
 					reason = fmt.Sprintf("unsafe git state: uncommitted=%v unreachable=%v", hasUncommitted, hasUnreachable)
 				}
+			}
+
+			// Nested work goes last because its walk reads the whole tree.
+			if reason == "" {
+				reason = worktree.NestedCheckoutRefusal(worktreePath)
 			}
 
 			branch, _ := git.New(worktreePath).CurrentBranch()

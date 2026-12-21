@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/workdir"
 	"github.com/gastownhall/gascity/internal/workspacesvc"
+	"github.com/gastownhall/gascity/internal/worktree"
 )
 
 // --- Core checks ---
@@ -1891,9 +1893,12 @@ func (c *PackCacheCheck) Fix(_ *CheckContext) error { return nil }
 
 // WorktreeCheck verifies that worktree .git file pointers are valid.
 // A worktree's .git file contains "gitdir: /path/to/.git/worktrees/name".
-// If the target doesn't exist, the worktree is broken.
+// If the target doesn't exist, the worktree is broken. Fix deletes a broken
+// worktree's whole folder, so a broken worktree that holds a repository or a
+// checkout with work in it beneath it (worktree.NestedCheckoutRefusal) is
+// reported as kept and left in place.
 type WorktreeCheck struct {
-	broken []string // populated by Run for Fix to use
+	broken []string // broken worktrees Run found no work beneath, for Fix to remove
 }
 
 // Name returns the check identifier.
@@ -1925,6 +1930,7 @@ func (c *WorktreeCheck) Run(ctx *CheckContext) *CheckResult {
 	}
 
 	var total int
+	var kept []string
 	for _, rigEntry := range rigEntries {
 		if !rigEntry.IsDir() {
 			continue
@@ -1939,13 +1945,18 @@ func (c *WorktreeCheck) Run(ctx *CheckContext) *CheckResult {
 			}
 			total++
 			wtPath := filepath.Join(wtRoot, rigEntry.Name(), agentEntry.Name())
-			if !isWorktreeValid(wtPath) {
-				c.broken = append(c.broken, wtPath)
+			if isWorktreeValid(wtPath) {
+				continue
 			}
+			if reason := worktree.NestedCheckoutRefusal(wtPath); reason != "" {
+				kept = append(kept, fmt.Sprintf("%s — kept: %s", wtPath, reason))
+				continue
+			}
+			c.broken = append(c.broken, wtPath)
 		}
 	}
 
-	if len(c.broken) == 0 {
+	if len(c.broken) == 0 && len(kept) == 0 {
 		r.Status = StatusOK
 		if total == 0 {
 			r.Message = fmt.Sprintf("no agent worktrees under %s", wtRoot)
@@ -1956,23 +1967,39 @@ func (c *WorktreeCheck) Run(ctx *CheckContext) *CheckResult {
 	}
 
 	r.Status = StatusError
-	r.Message = fmt.Sprintf("%d broken worktree(s)", len(c.broken))
-	r.Details = c.broken
+	r.Message = fmt.Sprintf("%d broken worktree(s)", len(c.broken)+len(kept))
+	r.Details = slices.Concat(c.broken, kept)
 	r.FixHint = "run gc doctor --fix to remove broken worktrees"
+	if len(kept) > 0 {
+		r.Message = fmt.Sprintf("%d broken worktree(s) (%d kept due to work beneath them)", len(c.broken)+len(kept), len(kept))
+		r.FixHint = "run gc doctor --fix to remove broken worktrees; it keeps each one with work beneath it, so move that work out first"
+	}
 	return r
 }
 
 // CanFix returns true — broken worktrees can be removed.
 func (c *WorktreeCheck) CanFix() bool { return true }
 
-// Fix removes broken worktree directories found by the last Run.
+// Fix removes each broken worktree the last Run found no work beneath. Before
+// each removal it checks again that the worktree is still broken, skipping one
+// that is not, and that no work has come to sit beneath it. It goes on past an
+// entry it cannot remove, so one kept worktree does not strand the rest, and
+// returns the joined errors.
 func (c *WorktreeCheck) Fix(_ *CheckContext) error {
+	var errs []error
 	for _, wtPath := range c.broken {
+		if isWorktreeValid(wtPath) {
+			continue
+		}
+		if reason := worktree.NestedCheckoutRefusal(wtPath); reason != "" {
+			errs = append(errs, fmt.Errorf("broken worktree %s no longer safe to remove: %s", wtPath, reason))
+			continue
+		}
 		if err := os.RemoveAll(wtPath); err != nil {
-			return fmt.Errorf("removing broken worktree %s: %w", wtPath, err)
+			errs = append(errs, fmt.Errorf("removing broken worktree %s: %w", wtPath, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // isWorktreeValid reads a worktree's .git file and checks whether the

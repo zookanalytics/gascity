@@ -72,6 +72,10 @@ const (
 	CleanupErrorUnreachable = "unreachable_commits"
 	// CleanupErrorUnmerged reports a HEAD not contained in the requested base.
 	CleanupErrorUnmerged = "unmerged_commits"
+	// CleanupErrorNestedCheckout reports a repository or a checkout beneath the
+	// worktree that holds work its removal would lose, or a directory beneath
+	// it that cannot be read (NestedCheckoutRefusal).
+	CleanupErrorNestedCheckout = "nested_checkout"
 	// CleanupErrorRemove reports a safe git worktree remove failure.
 	CleanupErrorRemove = "remove_failed"
 	// CleanupErrorPrune reports incomplete post-removal registration pruning.
@@ -403,8 +407,10 @@ func Ensure(spec Spec) (Report, error) {
 // Cleanup removes a managed worktree only after proving that the exact
 // canonical path is registered to the requested repository and that its
 // durable provenance matches the caller's complete ownership spec. It then
-// fails closed for dirty, unpushed, or unmerged work. Removal is never forced
-// and never falls back to recursive filesystem deletion.
+// fails closed for dirty, unpushed, or unmerged work, and for work a
+// repository or a checkout beneath the worktree holds (NestedCheckoutRefusal).
+// Removal is never forced and never falls back to recursive filesystem
+// deletion.
 //
 // A path that is absent and has no matching worktree registration is an
 // idempotent success. A missing path with a stale registration is ambiguous:
@@ -498,6 +504,9 @@ func Cleanup(spec Spec) (CleanupReport, error) {
 	if !merged {
 		return cleanupFailure(report, CleanupErrorUnmerged,
 			fmt.Sprintf("worktree HEAD is not merged into local base %q at %s", spec.Base, baseSHA))
+	}
+	if reason := NestedCheckoutRefusal(spec.Path); reason != "" {
+		return cleanupFailure(report, CleanupErrorNestedCheckout, fmt.Sprintf("worktree %s: %s", spec.Path, reason))
 	}
 
 	if err := repoGit.WorktreeRemove(spec.Path, false); err != nil {

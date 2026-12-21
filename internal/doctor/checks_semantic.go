@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/workdir"
+	"github.com/gastownhall/gascity/internal/worktree"
 )
 
 // --- Duration reasonableness check ---
@@ -413,17 +414,18 @@ type nestedLiveness struct {
 
 // NestedWorktreePruneCheck identifies nested git worktrees inside agent
 // home worktrees that are safely reclaimable: nothing live working in
-// them, no uncommitted changes, no unpushed commits. These reproduce
-// from the remote via `git worktree add path origin/<branch>`, so removing the local
+// them, no uncommitted changes, no unpushed commits, and no repository or
+// checkout holding work beneath them. These reproduce from the remote via
+// `git worktree add path origin/<branch>`, so removing the local
 // directory is non-destructive.
 //
 // The rule is mechanical, never role-coupled: any nested worktree that
 // no live process or session is working in, whose branch tip is
-// reachable from a remote, and whose working tree is clean is
-// reclaimable, regardless of which agent created it. Liveness is a fact
-// about runtime state — which directory a running process occupies —
-// in the same way an unpushed commit is a fact about git state; it identifies no
-// role by name.
+// reachable from a remote, whose working tree is clean and that holds no
+// work beneath it is reclaimable, regardless of which agent created it.
+// Liveness is a fact about runtime state — which directory a running
+// process occupies — in the same way an unpushed commit is a fact about
+// git state; it identifies no role by name.
 type NestedWorktreePruneCheck struct {
 	cfg config.DoctorConfig
 	// newGit produces a gitWorktree handle for a given path. Production
@@ -638,7 +640,7 @@ func (c *NestedWorktreePruneCheck) Run(ctx *CheckContext) *CheckResult {
 	details = append(details, safe...)
 	details = append(details, unsafe...)
 	r.Details = details
-	r.FixHint = "run `gc doctor --fix` to remove safely-prunable nested worktrees (mechanical: only those with nothing live working in them, a clean work tree, no unpushed commits)"
+	r.FixHint = "run `gc doctor --fix` to remove safely-prunable nested worktrees (mechanical: only those with nothing live working in them, a clean work tree, no unpushed commits and no work beneath them)"
 	return r
 }
 
@@ -650,8 +652,8 @@ func (c *NestedWorktreePruneCheck) CanFix() bool { return true }
 // broken worktree does not strand the rest — operators run --fix to
 // reclaim disk, and partial success is more useful than zero progress.
 // Returns the joined errors of all failed removals, or nil on full
-// success. Worktrees marked unsafe (uncommitted / unpushed)
-// are never touched.
+// success. Worktrees marked unsafe (uncommitted, unpushed or holding
+// work beneath them) are never touched.
 func (c *NestedWorktreePruneCheck) Fix(_ *CheckContext) error {
 	// Re-gather rather than reuse Run's snapshot: a session can start in a
 	// candidate between the classify and the removal, which is precisely the
@@ -690,7 +692,11 @@ func (c *NestedWorktreePruneCheck) Fix(_ *CheckContext) error {
 // state says, and a clean tree is the normal resting state of a healthy
 // agent between commits, so the git probes alone cannot see the case.
 // The remaining order matches the user's manual recovery procedure:
-// probe git, then status, log.
+// probe git, then status, log. The walk beneath the candidate
+// (worktree.NestedCheckoutRefusal) comes last because it reads the whole
+// tree. It is needed because Fix removes the candidate with --force, which
+// deletes a repository or a checkout that the candidate's own status cannot
+// see.
 // There is deliberately no stash gate: refs/stash lives in the shared
 // git-common-dir, so `git stash list` answers "does anyone in this repo
 // have a stash", never "does this worktree", and removing a worktree
@@ -724,6 +730,10 @@ func classifyNested(newGit func(string) gitWorktree, live nestedLiveness, path, 
 	}
 	if hasUnpushed {
 		f.reason = "has unpushed commits"
+		return f
+	}
+	if reason := worktree.NestedCheckoutRefusal(path); reason != "" {
+		f.reason = reason
 		return f
 	}
 	f.safeToRm = true

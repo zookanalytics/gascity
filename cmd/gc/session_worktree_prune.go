@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,7 +29,6 @@ type gitProbe interface {
 	CurrentBranch() (string, error)
 	HasUncommittedWork() bool
 	HasUnpushedCommitsResult() (bool, error)
-	HasUnreachableCommitsResult() (bool, error)
 	StatusPorcelain() (string, error)
 	WorktreeList() ([]git.Worktree, error)
 	WorktreeRemove(path string, force bool) error
@@ -41,28 +39,12 @@ type gitProbe interface {
 var newGitProbe = func(workDir string) gitProbe { return git.New(workDir) }
 
 // managedWorktreeRefusal reports why the prune must leave the worktree gp
-// probes, or "" when the worktree is the closing session's own. A worktree
-// whose private git directory holds the provenance a completed
-// `gc worktree ensure` published is a managed worktree: the provenance names
-// the one owner that provisioned it, and only that owner removes it, through
-// `gc worktree cleanup` with the attempt id that created it. A closing
-// session is never that owner, even when the controller started it inside the
-// worktree because its work bead names one (verifiedPoolTriggerWorkDir). Only
-// a record that does not exist makes the worktree the session's; a git dir or
-// record that cannot be read keeps the worktree.
+// probes because `gc worktree ensure` provisioned it (worktree.ManagedRefusal),
+// or "" when the worktree is the closing session's own. A closing session is
+// never a managed worktree's owner, even when the controller started it inside
+// the worktree because its work bead names one (verifiedPoolTriggerWorkDir).
 func managedWorktreeRefusal(gp gitProbe) string {
-	gitDir, err := gp.GitDir()
-	if err != nil {
-		return fmt.Sprintf("cannot read its worktree provenance: %v", err)
-	}
-	provenance, err := worktree.ReadProvenanceAt(gitDir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return ""
-	}
-	if err != nil {
-		return fmt.Sprintf("cannot read its worktree provenance: %v", err)
-	}
-	return fmt.Sprintf("managed worktree of bead %s owned by %q; only its owner removes it (gc worktree cleanup)", provenance.BeadID, provenance.Owner)
+	return worktree.ManagedRefusal(gp)
 }
 
 // Reason codes recorded in a .worktree-stale marker's reason= header field
@@ -198,115 +180,6 @@ func closedSessionPrunesWorkerDir(info sessionpkg.Info, cfg *config.City) bool {
 		return *agent.PruneWorkerDir
 	}
 	return isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info)
-}
-
-// nestedCheckoutRefusal reports why workerDir must stay because a repository
-// or a checkout beneath it holds work that removing the folder would lose, or
-// "" when none does. `git worktree remove --force` deletes everything under
-// the folder, ignored paths included, and the folder's own status cannot see
-// what an ignored path holds, so the walk reads every directory beneath the
-// folder, whichever repository it belongs to.
-//
-// A repository stored beneath the folder keeps it, because removing the folder
-// deletes that repository with every commit, branch and stash in it. The walk
-// knows a repository by its git directory, whatever its name (isGitDir): a
-// clone's .git, a bare clone, or the git directory a checkout's .git file
-// points at.
-//
-// A worktree (a `.git` file) keeps the folder while it has uncommitted
-// changes, while its HEAD holds a commit no branch, tag or remote-tracking ref
-// reaches, or while either cannot be read. Its commits live in its
-// repository, which keeps the folder itself when it is stored beneath it, but
-// a commit only a detached HEAD reaches goes once git prunes the removed
-// worktree and collects what nothing reaches. A
-// worktree `gc worktree ensure` provisioned keeps the folder too, as
-// managedWorktreeRefusal keeps the folder itself, because only its owner
-// removes it, and the provisioner refuses a path inside a registered worktree
-// of its own repository only. A session started by hand can cut a change's
-// worktree, of any repository, inside its own folder.
-//
-// A directory the walk cannot read keeps the folder. Ignored files that belong
-// to no repository, such as build output and caches, go with it.
-func nestedCheckoutRefusal(workerDir string) string {
-	root := filepath.Clean(workerDir)
-	var refusal string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if path == root {
-			return nil
-		}
-		if d.IsDir() {
-			if path == filepath.Join(root, ".git") {
-				return fs.SkipDir // the folder's own repository
-			}
-			repo, err := isGitDir(path)
-			if err != nil {
-				return err
-			}
-			if repo {
-				refusal = fmt.Sprintf("repository %s beneath it would be deleted with every commit in it", path)
-				return fs.SkipAll
-			}
-			return nil
-		}
-		checkout := filepath.Dir(path)
-		if d.Name() != ".git" || checkout == root {
-			return nil
-		}
-		gp := newGitProbe(checkout)
-		if reason := managedWorktreeRefusal(gp); reason != "" {
-			refusal = fmt.Sprintf("worktree %s beneath it: %s", checkout, reason)
-			return fs.SkipAll
-		}
-		if gp.HasUncommittedWork() {
-			refusal = fmt.Sprintf("checkout %s beneath it has uncommitted changes, or its state cannot be read", checkout)
-			return fs.SkipAll
-		}
-		unreachable, err := gp.HasUnreachableCommitsResult()
-		switch {
-		case err != nil:
-			refusal = fmt.Sprintf("cannot read whether checkout %s beneath it holds commits no ref reaches: %v", checkout, err)
-			return fs.SkipAll
-		case unreachable:
-			refusal = fmt.Sprintf("checkout %s beneath it holds commits no branch, tag or remote-tracking ref reaches", checkout)
-			return fs.SkipAll
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Sprintf("cannot read every checkout beneath it: %v", err)
-	}
-	return refusal
-}
-
-// isGitDir reports whether dir is a repository's git directory: one named
-// .git, or one that carries HEAD beside an objects directory, as a bare
-// repository does, whatever its name. A probe that fails for any reason but a
-// missing entry returns its error.
-func isGitDir(dir string) (bool, error) {
-	if filepath.Base(dir) == ".git" {
-		return true, nil
-	}
-	head, err := os.Lstat(filepath.Join(dir, "HEAD"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if head.IsDir() {
-		return false, nil
-	}
-	objects, err := os.Stat(filepath.Join(dir, "objects"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return objects.IsDir(), nil
 }
 
 // writeWorktreeStaleMarker records why workerDir was left in place instead of
@@ -526,7 +399,7 @@ func formatDirtyBlock(dirtyPaths string) string {
 //     worker_dir, or the liveness scan is indeterminate (fails closed)
 //   - the worktree has uncommitted changes or unpushed commits
 //   - a repository or a git checkout beneath it holds work the removal would
-//     lose, or the folder cannot be read whole (nestedCheckoutRefusal)
+//     lose, or the folder cannot be read whole (worktree.NestedCheckoutRefusal)
 //   - the worktree's repository cannot list its worktrees
 //   - another open session records the folder when the open sessions are
 //     listed again just before the removal, or that list does not read
@@ -590,7 +463,7 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 		writeWorktreeStaleMarker(gp, workerDir, worktreeStaleReasonUnpushedCommits, stderr)
 		return false
 	}
-	if reason := nestedCheckoutRefusal(workerDir); reason != "" {
+	if reason := worktree.NestedCheckoutRefusal(workerDir); reason != "" {
 		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %s\n", workerDir, reason) //nolint:errcheck
 		return false
 	}
@@ -668,7 +541,7 @@ func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg
 		writeWorktreeStaleMarker(gp, workerDir, worktreeStaleReasonUnpushedCommits, stderr)
 		return
 	}
-	if reason := nestedCheckoutRefusal(workerDir); reason != "" {
+	if reason := worktree.NestedCheckoutRefusal(workerDir); reason != "" {
 		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %s\n", workerDir, reason) //nolint:errcheck
 		return
 	}
