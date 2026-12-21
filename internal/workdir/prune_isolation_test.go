@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -571,12 +572,24 @@ func TestValidatePrunedWorkDirIsolationComparesFoldersThroughSymlinks(t *testing
 // prune check learns when it asks the volume that holds the worktrees root.
 func tempVolumeIgnoresCase(t *testing.T) bool {
 	t.Helper()
+	return tempVolumeTakesAsOne(t, "Probe", "PROBE")
+}
+
+// tempVolumeTakesAsOne reports whether the volume that holds the test's
+// temporary folders finds a folder made there under the name made when it is
+// looked up under the name other.
+func tempVolumeTakesAsOne(t *testing.T, made, other string) bool {
+	t.Helper()
 	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "Probe"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, made), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err := os.Stat(filepath.Join(dir, "PROBE"))
-	return err == nil
+	here, err := os.Stat(filepath.Join(dir, made))
+	if err != nil {
+		t.Fatal(err)
+	}
+	there, err := os.Stat(filepath.Join(dir, other))
+	return err == nil && os.SameFile(here, there)
 }
 
 func TestValidatePrunedWorkDirIsolationComparesFoldersInTheVolumesLetterCase(t *testing.T) {
@@ -645,6 +658,143 @@ func TestValidatePrunedWorkDirIsolationComparesFoldersInTheVolumesLetterCase(t *
 				t.Fatalf("error does not report %q:\n%s", tt.want, msg)
 			}
 		})
+	}
+}
+
+func TestValidatePrunedWorkDirIsolationComparesTheSpellingsTheVolumeTakesForOneName(t *testing.T) {
+	const keeps = `when a session closes, and agent "demo/keeper" works in the same folder`
+	tests := []struct {
+		name   string
+		agents []config.Agent
+		// made and other are the two spellings the case turns on. Where the
+		// volume that holds the test's city takes them for one name, the
+		// check refuses the config with want. Where it keeps them apart, the
+		// config loads. A case with no want loads on every volume.
+		made, other string
+		want        string
+		// worktrees, when set, moves the worktrees root to this folder of the
+		// city.
+		worktrees string
+	}{
+		{
+			name: "a pool seat prunes the folder another agent names with a letter's decomposed form",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/caf\u00e9", MaxActiveSessions: intPtr(1)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/cafe\u0301"),
+			},
+			made:  "caf\u00e9",
+			other: "cafe\u0301",
+			want:  fmt.Sprintf(`agent "demo/seat" prunes its session folder %q %s`, "<city>/.gc/worktrees/demo/caf\u00e9", keeps),
+		},
+		{
+			name: "another agent works beneath the pruned folder, named with a letter's composed form",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/cafe\u0301", MaxActiveSessions: intPtr(1)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/caf\u00e9/inner"),
+			},
+			made:  "cafe\u0301",
+			other: "caf\u00e9",
+			want: fmt.Sprintf(`agent "demo/seat" prunes its session folder %q when a session closes, and agent "demo/keeper" works in %q beneath it`,
+				"<city>/.gc/worktrees/demo/cafe\u0301", "<city>/.gc/worktrees/demo/caf\u00e9/inner"),
+		},
+		{
+			name: "a pool seat prunes the folder another agent names with ss for \u00df",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/ma\u00dfe", MaxActiveSessions: intPtr(1)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/MASSE"),
+			},
+			made:  "ma\u00dfe",
+			other: "MASSE",
+			want:  fmt.Sprintf(`agent "demo/seat" prunes its session folder %q %s`, "<city>/.gc/worktrees/demo/ma\u00dfe", keeps),
+		},
+		{
+			// Case folding alone writes these two Cherokee letters apart,
+			// and lower case after it writes both as the small letter.
+			name: "a pool seat prunes the folder another agent names with a Cherokee small letter",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/\u13a0", MaxActiveSessions: intPtr(1)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/\uab70"),
+			},
+			made:  "\u13a0",
+			other: "\uab70",
+			want:  fmt.Sprintf(`agent "demo/seat" prunes its session folder %q %s`, "<city>/.gc/worktrees/demo/\u13a0", keeps),
+		},
+		{
+			name: "a pool seat prunes the folder another agent names in other case and with a letter's decomposed form",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/Caf\u00c9", MaxActiveSessions: intPtr(1)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/cafe\u0301"),
+			},
+			made:  "Caf\u00c9",
+			other: "cafe\u0301",
+			want:  fmt.Sprintf(`agent "demo/seat" prunes its session folder %q %s`, "<city>/.gc/worktrees/demo/Caf\u00c9", keeps),
+		},
+		{
+			// Case folding writes İ as i and a combining dot, so İ and i
+			// stay two names.
+			name: "a pool seat beside another agent whose folder's name differs in a dotted capital I",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: ".gc/worktrees/{{.Rig}}/d\u0130r", MaxActiveSessions: intPtr(1)},
+				keeperAgent(".gc/worktrees/{{.Rig}}/dir"),
+			},
+			made:  "d\u0130r",
+			other: "dir",
+		},
+		{
+			// The controller removes a folder only when its path lies
+			// beneath the worktrees root as written, so it never removes
+			// this one.
+			name: "a folder beneath the worktrees root only with a letter's other form is not pruned",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: "cafe\u0301/{{.Rig}}/shared", MaxActiveSessions: intPtr(1)},
+				keeperAgent("cafe\u0301/{{.Rig}}/shared"),
+			},
+			made:      "caf\u00e9",
+			other:     "cafe\u0301",
+			worktrees: "caf\u00e9",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearWorktreesRootEnv(t)
+			cityPath := t.TempDir()
+			if tt.worktrees != "" {
+				t.Setenv("GC_WORKTREES_DIR", filepath.Join(cityPath, tt.worktrees))
+			}
+			one := tempVolumeTakesAsOne(t, tt.made, tt.other)
+			cfg := &config.City{Agents: tt.agents, Rigs: demoRigs(cityPath)}
+
+			err := ValidatePrunedWorkDirIsolation(cityPath, cfg)
+			switch {
+			case one && tt.want != "":
+				if err == nil {
+					t.Fatalf("ValidatePrunedWorkDirIsolation = nil on a volume that takes %+q and %+q for one name, want a refusal", tt.made, tt.other)
+				}
+				if msg := withoutCityPath(err.Error(), cityPath); !strings.Contains(msg, tt.want) {
+					t.Fatalf("error does not report %q:\n%s", tt.want, msg)
+				}
+			case runtime.GOOS != "darwin" && tempVolumeIgnoresCase(t):
+				// Outside macOS a volume that ignores letter case can compare
+				// case by narrower rules than Unicode case folding, and the
+				// check then refuses two names such a volume keeps apart.
+			case err != nil:
+				t.Fatalf("ValidatePrunedWorkDirIsolation = %v, want nil (the volume takes %+q and %+q for one name: %v)",
+					withoutCityPath(err.Error(), cityPath), tt.made, tt.other, one)
+			}
+		})
+	}
+}
+
+func TestVolumeFoldPutsALettersUnicodeFormsInOneOnlyOnMacOS(t *testing.T) {
+	root := t.TempDir()
+	for _, tt := range []struct {
+		goos string
+		want bool
+	}{{"darwin", true}, {"linux", false}, {"windows", false}} {
+		fold := volumeFold(root, tt.goos)
+		if got := fold("caf\u00e9") == fold("cafe\u0301"); got != tt.want {
+			t.Errorf("volumeFold(root, %q) compares a composed and a decomposed \u00e9 as one = %v, want %v", tt.goos, got, tt.want)
+		}
 	}
 }
 

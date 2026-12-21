@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // ValidatePrunedWorkDirIsolation refuses a config in which sessions that
@@ -62,12 +65,13 @@ import (
 // not name the member, the check never resolves that member. An identity
 // whose work_dir does not expand is skipped, because session startup fails on
 // the same error and no session works there. Folders compare after symlink
-// resolution (pathutil.NormalizePathForCompare), and without letter case
-// when the volume that holds WorktreesRoot treats names that differ only in
-// case as one name (ignoresCase), as the default volumes of macOS and
-// Windows do.
-// Whether a folder lies beneath WorktreesRoot is decided with case, as the
-// controller decides it before it removes a folder.
+// resolution (pathutil.NormalizePathForCompare), in the form volumeFold gives
+// them, so that two spellings the volume that holds WorktreesRoot takes for
+// one name compare as one, such as names that differ only in letter case on
+// the default volumes of macOS and Windows, or only in whether a letter such
+// as é is written composed, on macOS. Whether a folder lies beneath
+// WorktreesRoot is decided on the paths as written, as the controller decides
+// it before it removes a folder.
 //
 // Every finding is reported. Each names the agent that prunes the folder, the
 // folder, and the agent or named session that works in it. A rig's copy of a
@@ -78,10 +82,7 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 	}
 	cityName := CityName(cityPath, cfg)
 	root := pathutil.NormalizePathForCompare(WorktreesRoot(cityPath))
-	fold := func(path string) string { return path }
-	if ignoresCase(root) {
-		fold = strings.ToLower
-	}
+	fold := volumeFold(root, runtime.GOOS)
 
 	type folder struct {
 		agent string
@@ -100,10 +101,10 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 			if err != nil {
 				continue
 			}
-			norm := pathutil.NormalizePathForCompare(path)
-			f := folder{agent: agent, id: id, path: path, key: fold(norm)}
+			canonical := pathutil.NormalizePathForCompare(path)
+			f := folder{agent: agent, id: id, path: path, key: fold(canonical)}
 			used = append(used, f)
-			if id.prunes && norm != root && lexicallyWithin(root, norm) {
+			if id.prunes && canonical != root && lexicallyWithin(root, canonical) {
 				pruned = append(pruned, f)
 			}
 		}
@@ -539,6 +540,38 @@ func lexicallyWithin(root, candidate string) bool {
 	}
 	rel, err := filepath.Rel(root, candidate)
 	return err == nil && !pathutil.IsOutsideDir(rel)
+}
+
+// volumeFold returns the function that writes a path in the form the check
+// compares it in, so that two spellings the volume that holds root takes for
+// one name compare as one. goos names the operating system the check runs on.
+// Where the volume ignores letter case (ignoresCase), a path is case-folded
+// by Unicode's rules and then put in lower case. That is how APFS compares
+// names where it ignores case: ß and ss are one name there, as are σ and ς,
+// while İ and i are two. A volume elsewhere that ignores letter case can
+// compare it by narrower rules, and the check then refuses two names that
+// volume keeps apart, which costs a refused config and loses no folder. On
+// macOS a path is also put in Unicode normalization form C, because the
+// volumes macOS formats take a letter written as one composed character,
+// such as é, and the same letter written as a base letter and a combining
+// mark for one name. Elsewhere the two forms compare as written, because a
+// volume there can keep them apart. The volume is not asked whether it takes
+// the two forms for one name, as it is asked about letter case, because the
+// question needs an existing folder whose name has a composed letter, and the
+// path to the worktrees root seldom has one.
+func volumeFold(root, goos string) func(string) string {
+	foldCase := ignoresCase(root)
+	oneForm := goos == "darwin"
+	caser := cases.Fold()
+	return func(path string) string {
+		if foldCase {
+			path = strings.ToLower(caser.String(path))
+		}
+		if oneForm {
+			path = norm.NFC.String(path)
+		}
+		return path
+	}
 }
 
 // ignoresCase reports whether the volume that holds path treats two names
