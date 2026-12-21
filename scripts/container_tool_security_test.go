@@ -890,10 +890,11 @@ func TestTrivyIgnoreRejectsPathPatternAndUnscopedWaivers(t *testing.T) {
 
 // TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools enforces that the rebuilt-from-
 // source tools (bd, dolt, gh) carry no waiver at all. They are rebuilt with the Go
-// 1.27.5 toolchain, which fixes every stdlib CVE listed, and Dockerfile.base forces
-// x/crypto, x/net, x/text and thrift forward in the gh and Dolt builds the same way
-// it forces grpc, so a waiver on those paths would let the scan gate mask a regressed
-// rebuild instead of proving the fix holds. The surviving reviewed waivers are the
+// 1.27.5 toolchain, which fixes every stdlib CVE listed, and with patched modules
+// forced forward. Dockerfile.base names the modules its gh and Dolt builds force,
+// and Dockerfile.agent names the ones its bd build forces. A waiver on a rebuilt
+// tool's path would let the scan gate mask a regressed rebuild instead of proving
+// the fix holds. The surviving reviewed waivers are the
 // two kubectl entries the pinned release does not clear (CVE-2026-97044 and
 // CVE-2026-97047, both x/net); kubectl is an upstream-signed
 // prebuilt this repo installs rather than builds, so nothing here can move its
