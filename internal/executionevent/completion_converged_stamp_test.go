@@ -6,6 +6,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/events"
 )
 
@@ -621,4 +622,50 @@ func TestCompletionBackstopTwoSweepWedgeStampHealsByDeltaPassOrStampClear(t *tes
 		}
 		assertSweepRestamps(t, backing, journal, rootID)
 	})
+}
+
+// TestCompletionBackstopRestartSweepLeavesConvergedRootsUntouched: a city start
+// runs its first sweep on a fresh backstop, whatever the sweep's reason. Over
+// closed, stamped roots that sweep lists the roots and nothing more. It lists no
+// root's steps, emits no completion fact and makes no store write, even when its
+// journal no longer holds the roots' facts, as when they closed before the
+// journal's retained window.
+func TestCompletionBackstopRestartSweepLeavesConvergedRootsUntouched(t *testing.T) {
+	const n = 3
+	backing, rootIDs, _ := closedCompletionCorpus(t, n)
+	converging := &CompletionBackstop{}
+	journal := events.NewFake()
+	// The first sweep emits every fact, and the second reads them back and stamps.
+	for range 2 {
+		converging.Pass(journal, []beads.GraphStore{{Store: backing}}, "execution-reconcile")
+	}
+	for _, id := range rootIDs {
+		assertStamped(t, backing, id, "seed: two sweeps")
+	}
+
+	retained := events.NewFake()
+	recorder := beadstest.NewOpRecordingStore(backing)
+	r := (&CompletionBackstop{}).Pass(retained, []beads.GraphStore{{Store: recorder}}, "execution-reconcile")
+	if !r.SweepComplete || r.RootsVisited != 0 || r.RootsSkippedConverged != n || r.Emitted != 0 {
+		t.Errorf("first sweep after a restart = %+v, want %d converged roots skipped and nothing visited or emitted", r, n)
+	}
+	for _, op := range recorder.Ops() {
+		switch op.Kind {
+		case beadstest.OpList:
+			if root := op.Query.Metadata[beadmeta.RootBeadIDMetadataKey]; root != "" {
+				t.Errorf("the first sweep after a restart listed the steps of converged root %s", root)
+			}
+		case beadstest.OpGet, beadstest.OpReady, beadstest.OpGetLocalString, beadstest.OpPing,
+			beadstest.OpDepList, beadstest.OpDepListBatch, beadstest.OpDepMetadata:
+		default:
+			t.Errorf("the first sweep after a restart made a %s write to bead %q", op.Kind, op.ID)
+		}
+	}
+	recorded, err := retained.List(events.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recorded) != 0 {
+		t.Fatalf("the first sweep after a restart recorded %d event(s), want none", len(recorded))
+	}
 }
