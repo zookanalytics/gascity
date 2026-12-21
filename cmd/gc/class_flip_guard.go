@@ -237,23 +237,21 @@ var bdGCOwnFlags = map[string]string{
 }
 
 // stripGCOwnFlags removes the verb's gc-only flag from argv and reports
-// whether it was given.
+// whether it was given. The verb is read from argv without the flag: bd does
+// not know gc's flag, so no pinned build accepts an argv that still carries
+// it, and bdRelocatedClassVerb could not place a verb given after a command's
+// own flag.
 func stripGCOwnFlags(argv []string) ([]string, bool) {
-	verb, _, ok := bdRelocatedClassVerb(argv)
-	flag, has := bdGCOwnFlags[verb]
-	if !ok || !has {
-		return argv, false
-	}
-	out := make([]string, 0, len(argv))
-	found := false
-	for _, a := range argv {
-		if a == flag {
-			found = true
+	for verb, flag := range bdGCOwnFlags {
+		if !slices.Contains(argv, flag) {
 			continue
 		}
-		out = append(out, a)
+		out := slices.DeleteFunc(slices.Clone(argv), func(a string) bool { return a == flag })
+		if got, _, ok := bdRelocatedClassVerb(out); ok && got == verb {
+			return out, true
+		}
 	}
-	return out, found
+	return argv, false
 }
 
 // batchScriptClassProblem returns why a bd batch script would write a bead
