@@ -323,7 +323,7 @@ func effectiveInjectAssignedSkills(agent *config.Agent) bool {
 //
 // The fragment names no session: it is part of the prompt every session of
 // the agent shares, which rides Claude's system prompt as the same bytes for
-// each of them (startupPromptSource.roleText). A session learns its own name
+// each of them (startupPromptSource.systemPrompt). A session learns its own name
 // from the beacon line that opens its first message and from its environment
 // (GC_SESSION_NAME, GC_ALIAS).
 func buildAssignedSkillsPromptFragment(

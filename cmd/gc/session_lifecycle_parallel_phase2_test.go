@@ -446,74 +446,63 @@ func TestReconcilerSystemPromptConversationRecordAndWakeOpener(t *testing.T) {
 	})
 }
 
-// A caller's wake reads the session's assigned work live where the start
-// prepares its launch (liveOpenWorkProbe): legacy's prepare through the
-// reconcile's dispatch option sources, and v2's through prepareRow. Work
-// routed after the pass read the seat still types the opener into a
-// system-prompt conversation, and a session with no work assigned resumes
-// with nothing typed.
+// A caller's wake reads the session's assigned work live where v2's start
+// prepares its launch (prepareRow, over liveOpenWorkProbe). Work routed after
+// the pass read the seat still types the opener into a system-prompt
+// conversation, and a session with no work assigned resumes with nothing
+// typed.
 func TestCallerWakeReadsAssignedWorkLiveAtTheStart(t *testing.T) {
 	prevProbe := staleResumeKeyProbe
 	staleResumeKeyProbe = func([]string, string, string, string) (present, probeable bool) { return true, true }
 	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
 
-	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
 	tc := phase2ProviderCaseForFamily(t, "claude")
-	for _, path := range []string{"legacy", "v2"} {
-		for _, routed := range []bool{false, true} {
-			name := path + "/no work routed"
-			if routed {
-				name = path + "/work routed after the pass read the seat"
-			}
-			t.Run(name, func(t *testing.T) {
-				store := beads.NewMemStore()
-				session, err := store.Create(beads.Bead{Title: "phase2-claude", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{
-					"session_name": "phase2-claude", "template": "worker",
-					"started_config_hash": "already-started", "session_key": "k1", sessionpkg.SystemPromptSessionKeyMetadataKey: "k1",
-				}})
-				if err != nil {
-					t.Fatalf("Create session bead: %v", err)
-				}
-				info := sessiontest.SeedBead(t, session)
-				sw := testSeatWork("", nil, store, nil)
-				if has, err := sessionHasOpenAssignedWorkForConfigInfo(sw, info); err != nil || has {
-					t.Fatalf("the pass's read = %v (err %v), want no work yet", has, err)
-				}
-				if routed {
-					if _, err := store.Create(beads.Bead{Title: "routed task", Type: "task", Assignee: session.ID}); err != nil {
-						t.Fatalf("Create work bead: %v", err)
-					}
-					if has, err := sessionHasOpenAssignedWorkForConfigInfo(sw, info); err != nil || has {
-						t.Fatalf("the pass's snapshot after the routing = %v (err %v), want it stale, so only a live read finds the work", has, err)
-					}
-				}
-				tp := phase2TemplateParams(t, tc, "Worker role prompt")
-				var prepared *preparedStart
-				switch path {
-				case "legacy":
-					prepared, err = prepareStartCandidateForCity(startCandidate{info: info, tp: tp, callerWake: true},
-						"", "", &config.City{}, nil, store, &clock.Fake{Time: now}, io.Discard, nil, reconcileDispatchOptionSources(startExecutionOptions{}, sw))
-				case "v2":
-					reads := effectReads{city: store, legs: sw.Legs()}
-					w := &World{Env: &reconcileEnv{Cfg: &config.City{}}}
-					launch, choiceErr := launchWorkDirChoiceOf(reads, w, info, tp)
-					if choiceErr != nil {
-						t.Fatalf("launchWorkDirChoiceOf: %v", choiceErr)
-					}
-					prepared, err = prepareRow(reads, w, info, tp, launch, sessTranscriptPresent, true)
-				}
-				if err != nil {
-					t.Fatalf("%s prepare: %v", path, err)
-				}
-				want := ""
-				if routed {
-					want = phase2Beacon(prepared) + "\n\nnudge-claude"
-				}
-				if prepared.cfg.Nudge != want || prepared.cfg.PromptSuffix != "" {
-					t.Fatalf("caller's wake = suffix %q, nudge %q; want nudge %q", prepared.cfg.PromptSuffix, prepared.cfg.Nudge, want)
-				}
-			})
+	for _, routed := range []bool{false, true} {
+		name := "no work routed"
+		if routed {
+			name = "work routed after the pass read the seat"
 		}
+		t.Run(name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			session, err := store.Create(beads.Bead{Title: "phase2-claude", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{
+				"session_name": "phase2-claude", "template": "worker",
+				"started_config_hash": "already-started", "session_key": "k1", sessionpkg.SystemPromptSessionKeyMetadataKey: "k1",
+			}})
+			if err != nil {
+				t.Fatalf("Create session bead: %v", err)
+			}
+			info := sessiontest.SeedBead(t, session)
+			sw := testSeatWork("", nil, store, nil)
+			if has, err := sessionHasOpenAssignedWorkForConfigInfo(sw, info); err != nil || has {
+				t.Fatalf("the pass's read = %v (err %v), want no work yet", has, err)
+			}
+			if routed {
+				if _, err := store.Create(beads.Bead{Title: "routed task", Type: "task", Assignee: session.ID}); err != nil {
+					t.Fatalf("Create work bead: %v", err)
+				}
+				if has, err := sessionHasOpenAssignedWorkForConfigInfo(sw, info); err != nil || has {
+					t.Fatalf("the pass's snapshot after the routing = %v (err %v), want it stale, so only a live read finds the work", has, err)
+				}
+			}
+			tp := phase2TemplateParams(t, tc, "Worker role prompt")
+			reads := effectReads{city: store, legs: sw.Legs()}
+			w := &World{Env: &reconcileEnv{Cfg: &config.City{}}}
+			launch, err := launchWorkDirChoiceOf(reads, w, info, tp)
+			if err != nil {
+				t.Fatalf("launchWorkDirChoiceOf: %v", err)
+			}
+			prepared, err := prepareRow(reads, w, info, tp, launch, sessTranscriptPresent, true)
+			if err != nil {
+				t.Fatalf("prepareRow: %v", err)
+			}
+			want := ""
+			if routed {
+				want = phase2Beacon(prepared) + "\n\nnudge-claude"
+			}
+			if prepared.cfg.Nudge != want || prepared.cfg.PromptSuffix != "" {
+				t.Fatalf("caller's wake = suffix %q, nudge %q; want nudge %q", prepared.cfg.PromptSuffix, prepared.cfg.Nudge, want)
+			}
+		})
 	}
 }
 

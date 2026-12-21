@@ -2040,7 +2040,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// Starts and launch-drift relaunches read the same dispatch option sources, so
 	// a relaunch applies the trigger-bead pins its fresh start would.
 	dispatchSources := reconcileDispatchOptionSources(reconcileOpts, sw)
-	effectiveStartOptions = append(append([]startExecutionOption(nil), effectiveStartOptions...), withClaimedWorkProbe(dispatchSources.claimedWork), withOpenWorkProbe(dispatchSources.openWork))
+	effectiveStartOptions = append(append([]startExecutionOption(nil), effectiveStartOptions...), withClaimedWorkProbe(dispatchSources.claimedWork))
 	if startupTimeout <= 0 && cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 	}
@@ -4958,7 +4958,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				tp:         target.tp,
 				order:      len(startCandidates),
 				configured: configuredNames[name],
-				callerWake: wakeRestsOnCaller(decision.Reason, decision.HasAssignedWork || decision.AssignedWorkBeadID != "", explicitWakePendingInfo(target.info)),
 			})
 		}
 
@@ -7524,9 +7523,6 @@ func reconcileDispatchOptionSources(opts startExecutionOptions, sw *SeatWork) di
 	sources := opts.dispatchOptionSources
 	if sources.claimedWork == nil {
 		sources.claimedWork = reachableClaimedWorkProbe(sw)
-	}
-	if sources.openWork == nil {
-		sources.openWork = liveOpenWorkProbe(sw)
 	}
 	return sources
 }

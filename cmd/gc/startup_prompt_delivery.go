@@ -116,8 +116,7 @@ func (s startupPromptSource) systemPromptFileFlag() string {
 
 // systemPrompt is the text a launch passes into the agent's system prompt:
 // Prompt without its leading beacon line and the blank line after it, or
-// Prompt as it is when it does not open with the beacon, as
-// startupPromptCity.promptFor's rendering does not. The beacon names the
+// Prompt as it is when it does not open with the beacon. The beacon names the
 // session's start time to the second, and a request reads the provider's
 // prompt cache only as far as it matches a prefix an earlier request wrote,
 // so the beacon rides the opener (startupOpener) and the system prompt

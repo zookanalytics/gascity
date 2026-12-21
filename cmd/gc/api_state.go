@@ -2359,7 +2359,7 @@ func (cs *controllerState) ApplyStartupPrompt(info session.Info, resolved *confi
 // hints a session Manager start the API makes launches a session's runtime
 // with (startupPromptCity.launchHints), reading the session's work through
 // the controller's own work store and rig stores.
-func (cs *controllerState) PlanSessionLaunch(ctx context.Context, info session.Info, hints runtime.Config) (runtime.Config, error) {
+func (cs *controllerState) PlanSessionLaunch(ctx context.Context, info session.Info, pr session.PersistedResponse, hints runtime.Config) (runtime.Config, error) {
 	cfg := cs.Config()
 	if cfg == nil {
 		return hints, nil
@@ -2368,7 +2368,7 @@ func (cs *controllerState) PlanSessionLaunch(ctx context.Context, info session.I
 		legs := workLegsFromCensus(cs.CityPath(), cfg, cityWorkLegOf(cs.cityWorkStore()), cs.wakeRigStores())
 		return liveOpenWorkProbe(newSeatWork(legs))(info)
 	}
-	return startupPromptCity{path: cs.CityPath(), cfg: cfg, stderr: os.Stderr}.launchHints(probe)(ctx, info, hints)
+	return startupPromptCity{path: cs.CityPath(), cfg: cfg, stderr: os.Stderr}.launchHints(probe)(ctx, info, pr, hints)
 }
 
 var _ api.SessionLaunchPlanner = (*controllerState)(nil)

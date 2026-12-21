@@ -272,7 +272,7 @@ type WakeStartRefuser interface {
 // waiting for the session sends ahead of the caller's message. Optional for
 // the same reason as WebhookDispatchProvider.
 type SessionLaunchPlanner interface {
-	PlanSessionLaunch(ctx context.Context, info session.Info, hints runtime.Config) (runtime.Config, error)
+	PlanSessionLaunch(ctx context.Context, info session.Info, pr session.PersistedResponse, hints runtime.Config) (runtime.Config, error)
 }
 
 // SessionListWakeReasoner is an optional State capability: the reasons the

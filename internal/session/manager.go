@@ -1058,16 +1058,19 @@ func WithTransportPolicyResolver(resolver func(template, provider string) (strin
 // LaunchHints settles the hints one of the Manager's own starts launches a
 // session's runtime with. The start calls it under its runtime lease, once it
 // has found the runtime down and is about to launch it, with the session as
-// its row reads under that lease and the hints the start's caller built, and
-// launches with what it returns. An error refuses the start before anything
+// its row reads under that lease, info and pr, and the hints the start's
+// caller built, and launches with what it returns. The hints'
+// BeginsConversation says whether the launch begins a new conversation or
+// resumes the session's. An error refuses the start before anything
 // launches. When the start's resume dies at startup and the stale-key
 // recovery relaunches the session as a new conversation, the start calls it
 // again, with the session as that recovery left it and the hints the start's
-// caller built, and launches the new conversation with what it returns. An
-// error then refuses the relaunch. A start that finds the runtime up launches
-// nothing and does not call it, and neither does the controller's
-// runtime-only start (StartRuntimeOnly), whose caller settles its own hints.
-type LaunchHints func(ctx context.Context, info Info, hints runtime.Config) (runtime.Config, error)
+// caller built, marked as beginning a conversation, and launches the new
+// conversation with what it returns. An error then refuses the relaunch. A
+// start that finds the runtime up launches nothing and does not call it, and
+// neither does the controller's runtime-only start (StartRuntimeOnly), whose
+// caller settles its own hints.
+type LaunchHints func(ctx context.Context, info Info, pr PersistedResponse, hints runtime.Config) (runtime.Config, error)
 
 // WithLaunchHints installs f as the Manager's LaunchHints. A nil f launches
 // with the caller's hints as they are.
@@ -2742,6 +2745,14 @@ func sessionNameFor(beadID string) string {
 	return "s-" + strings.ReplaceAll(beadID, "/", "--")
 }
 
+// ResumesConversation reports whether BuildResumeCommand(info) resumes the
+// session's conversation: info names its session key and a way to resume it,
+// an explicit ResumeCommand or a ResumeFlag. Otherwise BuildResumeCommand
+// returns the stored command, which begins a new conversation.
+func ResumesConversation(info Info) bool {
+	return info.SessionKey != "" && (info.ResumeCommand != "" || info.ResumeFlag != "")
+}
+
 // BuildResumeCommand constructs the resume command from stored session info.
 // Priority: explicit ResumeCommand (with {{.SessionKey}} expansion) >
 // ResumeFlag/ResumeStyle auto-construction > stored command as-is.
@@ -2751,7 +2762,7 @@ func BuildResumeCommand(info Info) string {
 		return strings.ReplaceAll(info.ResumeCommand, "{{.SessionKey}}", info.SessionKey)
 	}
 
-	if info.ResumeFlag == "" || info.SessionKey == "" {
+	if !ResumesConversation(info) {
 		// Provider doesn't support resume or no key — use stored command.
 		if info.ResumeFlag != "" {
 			// The provider CAN resume but we never captured a session key, so

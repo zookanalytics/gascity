@@ -325,7 +325,7 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			wantMarked: true,
 		},
 		{
-			name:       "a prompt with no beacon, as the CLI and API resumes render it, rides the file whole",
+			name:       "a prompt with no beacon rides the file whole",
 			src:        src(func(s *startupPromptSource) { s.Prompt = body; s.ConversationHasSystemPrompt = true }),
 			launch:     startupPromptResumeLaunch,
 			wantNudge:  defaultOpener,

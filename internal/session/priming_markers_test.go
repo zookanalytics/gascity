@@ -203,12 +203,14 @@ func TestSystemPromptSessionKeyAfterStart(t *testing.T) {
 	}
 }
 
-// A session Manager start records no conversation as begun with the rendered
-// prompt in its system prompt: one that passes the system prompt file leaves
-// the record, and one that passes none clears it, since a compaction in that
-// life would leave the conversation's recorded system prompt without the
-// prompt.
-func TestManagerStartKeepsTheSystemPromptRecordOnlyWithTheFile(t *testing.T) {
+// A session Manager start writes the system prompt record as
+// SystemPromptSessionKeyAfterStart decides: a start that begins a
+// conversation (runtime.Config.BeginsConversation) and passes the system
+// prompt file records the conversation's key, a resume that passes the file
+// leaves the record, and a start that passes none clears it, since a
+// compaction in that life would leave the conversation's recorded system
+// prompt without the prompt.
+func TestManagerStartWritesTheSystemPromptRecord(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
 	mgr := newTestManager(t, store, sp, WithStaleKeyDetectionWaiter(immediateStaleKeyDetectionWaiter))
@@ -246,5 +248,23 @@ func TestManagerStartKeepsTheSystemPromptRecordOnlyWithTheFile(t *testing.T) {
 	resume(runtime.Config{WorkDir: "/tmp"})
 	if got := record(); got != "" {
 		t.Fatalf("record after a start that passed no system prompt file = %q, want it cleared", got)
+	}
+	begin := func(hints runtime.Config) {
+		t.Helper()
+		if err := sp.Stop(info.SessionName); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		hints.BeginsConversation = true
+		if err := mgr.Start(context.Background(), testActor(mgr, ActorOperator), info.ID, "claude --session-id k1", hints); err != nil {
+			t.Fatalf("Start(new conversation): %v", err)
+		}
+	}
+	begin(runtime.Config{WorkDir: "/tmp", SystemPrompt: "# Role", SystemPromptFileFlag: "--append-system-prompt-file"})
+	if got := record(); got != "k1" {
+		t.Fatalf("record after a start that began a conversation with the system prompt file = %q, want k1", got)
+	}
+	begin(runtime.Config{WorkDir: "/tmp"})
+	if got := record(); got != "" {
+		t.Fatalf("record after a start that began a conversation with no system prompt file = %q, want it cleared", got)
 	}
 }

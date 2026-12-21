@@ -1649,6 +1649,13 @@ type Config struct {
 	// Excluded from every fingerprint.
 	FreshOnly bool
 
+	// BeginsConversation reports that Command begins a new conversation,
+	// not a resume of the session's own. The session Manager reads it for
+	// a start's opening text and its record of the conversation
+	// (session.LaunchHints); no provider reads it. The zero value is a
+	// resume. Excluded from every fingerprint.
+	BeginsConversation bool
+
 	// ProgramStatus is the session's OSC 7501 capture declaration, derived
 	// from the provider's program_status binding, the city switch and the
 	// transport. The zero value declares nothing. Excluded from every

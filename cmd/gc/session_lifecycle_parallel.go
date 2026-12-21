@@ -198,11 +198,10 @@ type startCandidate struct {
 	// start with no session row, which has none.
 	inc sessionpkg.Incarnation
 
-	// callerWake reports that the awake decision woke the session for a
-	// caller's reasons alone (wakeRestsOnCaller), so a resume of a
-	// conversation whose prompt rides the system prompt types nothing. Every
-	// start not taught it (a heal, a respawn, a drift relaunch) keeps false and
-	// types the opener.
+	// callerWake reports that v2's start rests on a caller's wake alone
+	// (startRestsOnCaller), so a resume of a conversation whose prompt rides
+	// the system prompt types nothing unless work waits. A start that does not
+	// set it, every legacy reconciler start included, types the opener.
 	callerWake bool
 
 	// reuseExistingRuntime means preparation found an already-live, attributed
@@ -651,14 +650,6 @@ func withTriggerBeadResolver(resolve warmClaimTriggerResolver) startExecutionOpt
 func withClaimedWorkProbe(probe claimedWorkProbe) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.dispatchOptionSources.claimedWork = probe
-	}
-}
-
-// withOpenWorkProbe installs the live assigned-work read a resume for a
-// caller's wake makes before it types nothing (dispatchOptionSources.openWork).
-func withOpenWorkProbe(probe openWorkProbe) startExecutionOption {
-	return func(opts *startExecutionOptions) {
-		opts.dispatchOptionSources.openWork = probe
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -19,7 +18,7 @@ type launchHintsRecorder struct {
 	err   error
 }
 
-func (r *launchHintsRecorder) hints(_ context.Context, info Info, hints runtime.Config) (runtime.Config, error) {
+func (r *launchHintsRecorder) hints(_ context.Context, info Info, _ PersistedResponse, hints runtime.Config) (runtime.Config, error) {
 	r.asked = append(r.asked, info.ID)
 	if r.err != nil {
 		return runtime.Config{}, r.err
@@ -131,22 +130,25 @@ func TestLaunchHintsErrorRefusesTheStart(t *testing.T) {
 }
 
 // relaunchHintsRecorder is a LaunchHints that answers as the rule does: a
-// launch that continues a conversation (a session key on the row) gets the
-// caller's first turn with "+resume" after it, and one that begins a new
-// conversation gets it with "+opening". It records the session key each call
-// saw and the first turn each call was handed.
+// launch that resumes a conversation gets the caller's first turn with
+// "+resume" after it, and one that begins a new conversation
+// (runtime.Config.BeginsConversation) gets it with "+opening". It records the
+// session key each call saw, whether each call began a conversation, and the
+// first turn each call was handed.
 type relaunchHintsRecorder struct {
 	keys   []string
+	begins []bool
 	handed []string
 }
 
-func (r *relaunchHintsRecorder) hints(_ context.Context, info Info, hints runtime.Config) (runtime.Config, error) {
+func (r *relaunchHintsRecorder) hints(_ context.Context, info Info, _ PersistedResponse, hints runtime.Config) (runtime.Config, error) {
 	r.keys = append(r.keys, info.SessionKey)
+	r.begins = append(r.begins, hints.BeginsConversation)
 	r.handed = append(r.handed, hints.Nudge)
-	if strings.TrimSpace(info.SessionKey) != "" {
-		hints.Nudge += "+resume"
-	} else {
+	if hints.BeginsConversation {
 		hints.Nudge += "+opening"
+	} else {
+		hints.Nudge += "+resume"
 	}
 	return hints, nil
 }
@@ -185,11 +187,14 @@ func (p *staleKeyResumeProvider) IsRunning(name string) bool {
 // TestLaunchHintsSettleAStaleKeyRelaunchAgain pins that one of the Manager's
 // own starts whose resume dies at startup, and which the stale-key recovery
 // relaunches as a new conversation, settles the relaunch again: it asks the
-// launch hook about the session as the recovery left it, with the hints the
-// start's caller built and not the ones the first settle returned, launches
-// the new conversation with what the hook returns, and sends the caller's
-// message after it. Both ways a resume dies at startup take the recovery: a
-// Start that reports the death, and a runtime gone by the stale-key check.
+// launch hook about the session as the recovery left it, under a new session
+// key, with the hints the start's caller built and not the ones the first
+// settle returned, marked as beginning a conversation. It launches the new
+// conversation under that key with what the hook returns, records the
+// conversation as begun with the rendered prompt in its system prompt, and
+// sends the caller's message after it. Both ways a resume dies at startup
+// take the recovery: a Start that reports the death, and a runtime gone by
+// the stale-key check.
 func TestLaunchHintsSettleAStaleKeyRelaunchAgain(t *testing.T) {
 	for _, death := range []struct {
 		name       string
@@ -208,7 +213,8 @@ func TestLaunchHintsSettleAStaleKeyRelaunchAgain(t *testing.T) {
 			t.Run(death.name+", "+start.name, func(t *testing.T) {
 				rec := &relaunchHintsRecorder{}
 				sp := &staleKeyResumeProvider{Fake: runtime.NewFake(), dieOnStart: death.dieOnStart}
-				mgr := newTestManager(t, beads.NewMemStore(), sp, WithLaunchHints(rec.hints), WithStaleKeyDetectionWaiter(immediateStaleKeyDetectionWaiter))
+				store := beads.NewMemStore()
+				mgr := newTestManager(t, store, sp, WithLaunchHints(rec.hints), WithStaleKeyDetectionWaiter(immediateStaleKeyDetectionWaiter))
 				info, err := mgr.CreateSession(context.Background(), CreateOptions{
 					Template: "worker",
 					Command:  "claude",
@@ -231,7 +237,7 @@ func TestLaunchHintsSettleAStaleKeyRelaunchAgain(t *testing.T) {
 				sp.Calls = nil
 				sp.armed = true
 				resume := "claude --resume " + info.SessionKey
-				caller := runtime.Config{WorkDir: "/tmp", Nudge: "static"}
+				caller := runtime.Config{WorkDir: "/tmp", Nudge: "static", SystemPrompt: "# Role", SystemPromptFileFlag: "--append-system-prompt-file"}
 				if start.message != "" {
 					_, err = mgr.Send(context.Background(), testActor(mgr, ActorOperator), info.ID, start.message, resume, caller)
 				} else {
@@ -241,7 +247,10 @@ func TestLaunchHintsSettleAStaleKeyRelaunchAgain(t *testing.T) {
 					t.Fatalf("start: %v", err)
 				}
 				if want := []string{info.SessionKey, ""}; !slices.Equal(rec.keys, want) {
-					t.Fatalf("LaunchHints saw session keys %q, want the resume's then the relaunch's %q", rec.keys, want)
+					t.Fatalf("LaunchHints saw session keys %q, want the resume's, then none, as the clear leaves the row (%q)", rec.keys, want)
+				}
+				if want := []bool{false, true}; !slices.Equal(rec.begins, want) {
+					t.Fatalf("LaunchHints saw launches beginning a conversation %v, want the resume's then the relaunch's %v", rec.begins, want)
 				}
 				if want := []string{"static", "static"}; !slices.Equal(rec.handed, want) {
 					t.Errorf("LaunchHints was handed first turns %q, want the caller's both times %q", rec.handed, want)
@@ -259,8 +268,16 @@ func TestLaunchHintsSettleAStaleKeyRelaunchAgain(t *testing.T) {
 					t.Fatalf("calls = %#v, want a Start of %s", sp.Calls, info.SessionName)
 				}
 				relaunch := sp.Calls[relaunchAt].Config
-				if strings.Contains(relaunch.Command, "--resume") {
-					t.Errorf("relaunch command = %q, want a fresh start", relaunch.Command)
+				newKey := relaunchKey(t, store, info.ID, info.SessionKey)
+				if want := "claude --session-id " + newKey; relaunch.Command != want {
+					t.Errorf("relaunch command = %q, want a fresh start under the new key (%q)", relaunch.Command, want)
+				}
+				b, err := store.Get(info.ID)
+				if err != nil {
+					t.Fatalf("Get: %v", err)
+				}
+				if b.Metadata[SystemPromptSessionKeyMetadataKey] != newKey {
+					t.Errorf("row records system prompt conversation %q, want the relaunch's %q", b.Metadata[SystemPromptSessionKeyMetadataKey], newKey)
 				}
 				if want := "static+opening"; relaunch.Nudge != want {
 					t.Errorf("relaunch's first turn = %q, want %q", relaunch.Nudge, want)
@@ -274,4 +291,113 @@ func TestLaunchHintsSettleAStaleKeyRelaunchAgain(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestManagerKeysANewConversationThatHasNoKey pins that one of the Manager's
+// own starts that begins a conversation (runtime.Config.BeginsConversation)
+// on a row with no session key, whose provider takes a session-id flag,
+// mints a key, as the controller's start keys a new conversation: it records
+// the key as the row's session_key, launches under it with the flag, and
+// records the conversation as begun with the rendered prompt in its system
+// prompt, since the launch passes the system prompt file. The start's mint
+// records the key, so a start its launch hook refuses leaves the row with
+// none. A start whose row has a key, and a resume, launch the command they
+// were given.
+func TestManagerKeysANewConversationThatHasNoKey(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		begins bool
+		key    string
+		refuse bool
+	}{
+		{name: "a new conversation with no key", begins: true},
+		{name: "a new conversation its launch hook refuses", begins: true, refuse: true},
+		{name: "a new conversation with a key", begins: true, key: "k1"},
+		{name: "a resume with no key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			sp := runtime.NewFake()
+			opts := []ManagerOption{WithStaleKeyDetectionWaiter(immediateStaleKeyDetectionWaiter)}
+			if tc.refuse {
+				opts = append(opts, WithLaunchHints(func(context.Context, Info, PersistedResponse, runtime.Config) (runtime.Config, error) {
+					return runtime.Config{}, errors.New("refused")
+				}))
+			}
+			mgr := newTestManager(t, store, sp, opts...)
+			info, err := mgr.CreateSession(context.Background(), CreateOptions{
+				Template:  "worker",
+				Command:   "claude",
+				WorkDir:   "/tmp",
+				Provider:  "claude",
+				Resume:    ProviderResume{ResumeFlag: "--resume", SessionIDFlag: "--session-id"},
+				ExtraMeta: map[string]string{"session_origin": "manual"},
+			})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			if err := store.SetMetadata(info.ID, "session_key", tc.key); err != nil {
+				t.Fatalf("SetMetadata(session_key): %v", err)
+			}
+			if err := mgr.Suspend(context.Background(), testActor(mgr, ActorOperator), info.ID, false); err != nil {
+				t.Fatalf("Suspend: %v", err)
+			}
+			sp.Calls = nil
+			command := "claude"
+			if tc.key != "" {
+				command += " --session-id " + tc.key
+			}
+			hints := runtime.Config{WorkDir: "/tmp", SystemPrompt: "# Role", SystemPromptFileFlag: "--append-system-prompt-file", BeginsConversation: tc.begins}
+			err = mgr.Start(context.Background(), testActor(mgr, ActorOperator), info.ID, command, hints)
+			if tc.refuse != (err != nil) {
+				t.Fatalf("Start: %v, want a refusal %v", err, tc.refuse)
+			}
+			launched := ""
+			for _, call := range sp.Calls {
+				if call.Method == "Start" && call.Name == info.SessionName {
+					launched = call.Config.Command
+				}
+			}
+			b, err := store.Get(info.ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			key, record := b.Metadata["session_key"], b.Metadata[SystemPromptSessionKeyMetadataKey]
+			switch {
+			case tc.refuse:
+				if key != "" || launched != "" || record != "" {
+					t.Errorf("launched %q, row key %q, record %q; want nothing launched and no key or record", launched, key, record)
+				}
+			case tc.begins && tc.key == "":
+				if key == "" || launched != "claude --session-id "+key || record != key {
+					t.Errorf("launched %q, row key %q, record %q; want a minted key, launched under it and recorded", launched, key, record)
+				}
+			case tc.begins:
+				if key != tc.key || launched != command || record != tc.key {
+					t.Errorf("launched %q, row key %q, record %q; want %q under the row's key %q, recorded", launched, key, record, command, tc.key)
+				}
+			default:
+				if key != "" || launched != command || record != "" {
+					t.Errorf("launched %q, row key %q, record %q; want %q with no key and no record", launched, key, record, command)
+				}
+			}
+		})
+	}
+}
+
+// relaunchKey is the session key the row records for the new conversation a
+// Manager start's stale-key relaunch began (keyNewConversation), which the
+// relaunch's mint records. It fails t when the row records no key, or still
+// records stale.
+func relaunchKey(t *testing.T, store beads.Store, id, stale string) string {
+	t.Helper()
+	b, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("Get bead: %v", err)
+	}
+	key := b.Metadata["session_key"]
+	if key == "" || key == stale {
+		t.Fatalf("session_key = %q, want a new key for the relaunch's conversation, not %q", key, stale)
+	}
+	return key
 }

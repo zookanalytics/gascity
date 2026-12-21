@@ -96,9 +96,12 @@ starts it and whichever channel carries the role's instructions:
 
 The rule sends the opening text when the conversation is new, when work waits
 for the session, and when Gas City starts the session for a reason of its
-own, such as a session it keeps running or a crash it heals. A start for your
-reasons alone sends none. Besides the static text, a session you bring back
-receives:
+own, such as a session it keeps running or a crash it heals. A new
+conversation starts the same way whatever begins it, a `gc session` command,
+the API or a resume that fails because the provider no longer has the
+conversation: its first message is the opening text, after the prompt where
+the prompt is sent as a message. A start for your reasons alone sends none.
+Besides the static text, a session you bring back receives:
 
 | You run | No work waits | Work waits |
 |---|---|---|
@@ -110,13 +113,9 @@ until input arrives. Whether work waits is read when the session starts, so
 a script that assigns work to an agent and then wakes it gets the opening
 text, and the agent takes the work.
 
-A city on the legacy session reconciler (the `session_reconciler` setting)
-has one exception. When it brings a session back for your reasons alone, no
-work waits, and the resume fails because the provider no longer has the
-conversation, the new conversation it starts gets no opening text. Where the
-prompt rides the system prompt, that conversation receives nothing and waits
-for input. Otherwise it receives the static text alone. No log line names
-that restart, so you see it at that moment, as a new conversation.
+On a city that runs the legacy session reconciler (the `session_reconciler`
+setting), every start that reconciler makes sends the opening text, so a
+session it wakes for your reasons alone receives the opening text too.
 
 The instructions hold across all of this. Every launch, a resume included,
 passes them as the system prompt, so they hold after a compaction, after a

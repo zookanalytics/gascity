@@ -14,7 +14,7 @@ type launchPlanningState struct {
 	asked []string
 }
 
-func (s *launchPlanningState) PlanSessionLaunch(_ context.Context, info session.Info, hints runtime.Config) (runtime.Config, error) {
+func (s *launchPlanningState) PlanSessionLaunch(_ context.Context, info session.Info, _ session.PersistedResponse, hints runtime.Config) (runtime.Config, error) {
 	s.asked = append(s.asked, info.ID)
 	return hints, nil
 }
@@ -28,7 +28,7 @@ func TestWorkerFactoryLaunchHintsAreTheStatesLaunchPlanner(t *testing.T) {
 	if hook == nil {
 		t.Fatal("launchHints() = nil for a State that plans launches")
 	}
-	if _, err := hook(context.Background(), session.Info{ID: "gc-1"}, runtime.Config{}); err != nil || len(planning.asked) != 1 || planning.asked[0] != "gc-1" {
+	if _, err := hook(context.Background(), session.Info{ID: "gc-1"}, session.PersistedResponse{}, runtime.Config{}); err != nil || len(planning.asked) != 1 || planning.asked[0] != "gc-1" {
 		t.Fatalf("hook asked the State about %v (err %v), want [gc-1]", planning.asked, err)
 	}
 	if hook := (&Server{state: newFakeState(t)}).launchHints(); hook != nil {

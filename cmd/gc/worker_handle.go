@@ -745,16 +745,9 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	if cfg == nil {
 		return nil, nil
 	}
-	resolved, configuredTransport := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, sessionKind, metadata)
-	if resolved == nil {
-		return nil, nil
-	}
-	transport := resolvedWorkerRuntimeTransport(info, resolved, configuredTransport, metadata)
-	if transport == "" && startedConfigHashProvesWorkerACPTransport(cityPath, cfg, info, sessionKind, resolved, metadata, configuredTransport) {
-		transport = "acp"
-	}
-	if transport == "" && legacyWorkerACPTransportAmbiguous(resolved, configuredTransport, info.Command, metadata) {
-		return nil, fmt.Errorf("legacy session transport is ambiguous: recreate the stopped session or resume it while ACP metadata can still be persisted")
+	resolved, transport, err := resolveWorkerLaunchProvider(cityPath, cfg, info, sessionKind, metadata)
+	if err != nil || resolved == nil {
+		return nil, err
 	}
 
 	command := resolvedWorkerRuntimeCommandForTransport(cityPath, resolved, transport, info.Command, info.Provider, metadata)
@@ -849,6 +842,24 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 			SessionIDFlag: resolved.SessionIDFlag,
 		},
 	}, nil
+}
+
+// resolveWorkerLaunchProvider is the provider and transport a worker launch
+// of the session described by info and its persisted metadata runs with, or
+// a nil provider when none resolves.
+func resolveWorkerLaunchProvider(cityPath string, cfg *config.City, info session.Info, sessionKind string, metadata map[string]string) (*config.ResolvedProvider, string, error) {
+	resolved, configuredTransport := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, sessionKind, metadata)
+	if resolved == nil {
+		return nil, "", nil
+	}
+	transport := resolvedWorkerRuntimeTransport(info, resolved, configuredTransport, metadata)
+	if transport == "" && startedConfigHashProvesWorkerACPTransport(cityPath, cfg, info, sessionKind, resolved, metadata, configuredTransport) {
+		transport = "acp"
+	}
+	if transport == "" && legacyWorkerACPTransportAmbiguous(resolved, configuredTransport, info.Command, metadata) {
+		return nil, "", fmt.Errorf("legacy session transport is ambiguous: recreate the stopped session or resume it while ACP metadata can still be persisted")
+	}
+	return resolved, transport, nil
 }
 
 func resolvedWorkerRuntimeProviderLabel(resolved *config.ResolvedProvider, transport string, info session.Info) string {

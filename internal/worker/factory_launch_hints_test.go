@@ -16,7 +16,7 @@ func TestFactoryThreadsLaunchHintsToTheManager(t *testing.T) {
 	cityPath := t.TempDir()
 	sp := runtime.NewFake()
 	var asked []string
-	factory, err := NewFactory(FactoryConfig{CityPath: cityPath, Store: beads.NewMemStore(), Provider: sp, LaunchHints: func(_ context.Context, info sessionpkg.Info, hints runtime.Config) (runtime.Config, error) {
+	factory, err := NewFactory(FactoryConfig{CityPath: cityPath, Store: beads.NewMemStore(), Provider: sp, LaunchHints: func(_ context.Context, info sessionpkg.Info, _ sessionpkg.PersistedResponse, hints runtime.Config) (runtime.Config, error) {
 		asked = append(asked, info.ID)
 		hints.Nudge = "opening text"
 		return hints, nil

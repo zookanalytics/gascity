@@ -291,6 +291,27 @@ func (m *Manager) clearStaleResumeMetadata(id string, b *beads.Bead) error {
 	return nil
 }
 
+// keyNewConversation is command keyed for the new conversation a start of
+// session id, row b, begins, and the key. When b records no session key and
+// names its provider's session-id flag (session_id_flag), and command carries
+// no such flag, it generates a key and returns command with the flag and the
+// key, as the controller's start keys a new conversation, so the start can
+// record the conversation (SystemPromptSessionKeyAfterStart). Otherwise it
+// returns command as it is and no key. It writes nothing: the start's mint
+// records the key (mintStart), so a start refused before it mints leaves the
+// row without one.
+func keyNewConversation(id string, b beads.Bead, command string) (string, string, error) {
+	flag := strings.TrimSpace(b.Metadata["session_id_flag"])
+	if flag == "" || strings.TrimSpace(b.Metadata["session_key"]) != "" || stripSessionIDFlagArg(command, flag) != command {
+		return command, "", nil
+	}
+	key, err := GenerateSessionKey()
+	if err != nil {
+		return "", "", fmt.Errorf("keying the new conversation of session %s: %w", id, err)
+	}
+	return command + " " + flag + " " + key, key, nil
+}
+
 // retainsCommittedConversation reports whether a failed resume must keep the
 // conversation rather than start fresh: PreserveConversationOnRuntimeLoss
 // retains the row, and its conversation is committed (a provider key and the
@@ -359,19 +380,22 @@ func (m *Manager) retainFailedResume(id, sessName string, env map[string]string,
 // a relaunch that starts replaces it with its own (takeStartupTurn), and
 // one that does not leaves it, since that launch may still stand.
 //
-// cfg is the config the failed start launched with. launch is a Manager
-// start's own config before its launch hook settled it: the relaunch begins
-// a new conversation, so it settles launch again against the row the clear
-// leaves (settleLaunch) and launches with that, whatever the failed resume's
-// settle decided. A nil launch, the runtime-only start's, relaunches with cfg,
-// whose hints its caller settled.
+// failed is the config the failed start launched with, and a relaunch that
+// starts leaves in it the config the relaunch launched with. launch is a
+// Manager start's own config before its launch hook settled it, and comes
+// with inc: the relaunch begins a new conversation, keyed as
+// keyNewConversation keys one and recorded by the relaunch's mint, so it
+// settles launch again against the row the clear leaves (settleLaunch),
+// marked as beginning a conversation, and launches with that, whatever the
+// failed resume's settle decided. A nil launch, the runtime-only start's,
+// relaunches with failed, whose hints its caller settled.
 func (m *Manager) retryFreshStartAfterStaleKey(
 	ctx context.Context,
 	id string,
 	b *beads.Bead,
 	sessName,
 	resumeCommand string,
-	cfg runtime.Config,
+	failed *runtime.Config,
 	launch *runtime.Config,
 	startErr error,
 	unroute func(),
@@ -379,6 +403,7 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 	inc *Incarnation,
 	turn *startupTurn,
 ) (bool, error) {
+	cfg := *failed
 	if retainsCommittedConversation(infoFromPersistedBead(*b)) {
 		return false, m.retainFailedResume(id, sessName, cfg.Env, startErr, unroute)
 	}
@@ -476,9 +501,18 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 		}
 		return false, err
 	}
+	var newKey string
 	if launch != nil {
 		relaunch := *launch
-		relaunch.Command = freshCmd
+		relaunch.BeginsConversation = true
+		keyed, key, err := keyNewConversation(id, *b, freshCmd)
+		if err != nil {
+			if unroute != nil {
+				unroute()
+			}
+			return false, fmt.Errorf("fresh start after stale key: %w", err)
+		}
+		relaunch.Command, newKey = keyed, key
 		settled, err := m.settleLaunch(ctx, id, *b, relaunch)
 		if err != nil {
 			if unroute != nil {
@@ -508,7 +542,7 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 	var next Incarnation
 	if inc != nil {
 		var err error
-		if next, err = m.mintStart(ctx, lease, inc.By, b, false); err != nil {
+		if next, err = m.mintStart(ctx, lease, inc.By, b, false, newKey); err != nil {
 			if unroute != nil {
 				unroute()
 			}
@@ -535,11 +569,14 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 	// The relaunch replaced the launch turn came from: its own first turn,
 	// if it handed one back, is the one that stands.
 	*turn = m.takeStartupTurn(sessName, cfg.Env[runtime.InstanceTokenEnv])
+	*failed = cfg
 	return true, nil
 }
 
 // mintStart mints the incarnation a Manager start of row b runs under, under
-// lease, with nothing beyond the identity keys; consumeReset also consumes
+// lease, with nothing beyond the identity keys and, when key is set, the
+// session key of the conversation the start begins (keyNewConversation),
+// landing in the same CAS; consumeReset also consumes
 // the continuation reset b records in the same CAS (the epoch bumped, the
 // marker cleared), as commitPendingContinuationReset does, when the mint's
 // read still records it. The start was decided on b, so a reset recorded
@@ -549,21 +586,28 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 // clear it, and left behind it would read as a restart still in flight once
 // a stale-key recovery records the reset marker again. What it wrote is
 // folded onto b.
-func (m *Manager) mintStart(ctx context.Context, lease *RuntimeLease, by ActorKind, b *beads.Bead, consumeReset bool) (Incarnation, error) {
+func (m *Manager) mintStart(ctx context.Context, lease *RuntimeLease, by ActorKind, b *beads.Bead, consumeReset bool, key string) (Incarnation, error) {
 	expect := infoFromPersistedBead(*b)
-	inc, err := m.PersistedStore().MintIncarnation(ctx, lease, MintRequest{
+	req := MintRequest{
 		Expect: expect, By: by, Now: m.now(),
 		FreshContext: func(fresh Info) bool {
 			return consumeReset && strings.TrimSpace(fresh.ContinuationResetPending) != ""
 		},
 		ConsumeResetCommit: true,
-	})
+	}
+	keyed := MetadataPatch{}
+	if key != "" {
+		keyed["session_key"] = key
+		req.Patch = func(Info, Incarnation) MetadataPatch { return keyed }
+	}
+	inc, err := m.PersistedStore().MintIncarnation(ctx, lease, req)
 	if err != nil {
 		return Incarnation{}, err
 	}
 	if b.Metadata == nil {
 		b.Metadata = make(map[string]string)
 	}
+	maps.Copy(b.Metadata, keyed)
 	maps.Copy(b.Metadata, inc.IdentityPatch())
 	return inc, nil
 }
@@ -975,6 +1019,17 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = b.Metadata["work_dir"]
 	}
+	// newKey is the key of a conversation the start begins on a row that has
+	// none, which the start's mint records.
+	var newKey string
+	if !upAndAlive && cfg.BeginsConversation {
+		keyed, key, err := keyNewConversation(id, b, cfg.Command)
+		if err != nil {
+			releaseRoute(unroute)
+			return err
+		}
+		cfg.Command, resumeCommand, newKey = keyed, keyed, key
+	}
 	// launch is the start's own config before the launch hook settles it, which
 	// a stale-key relaunch settles again for the conversation it begins.
 	launch := cfg
@@ -1007,7 +1062,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 			releaseRoute(unroute)
 			return fmt.Errorf("pre-start orphan cleanup: %w", orphanErr)
 		}
-		minted, err := m.mintStart(ctx, lease, by.Kind, &b, strings.TrimSpace(b.Metadata["continuation_reset_pending"]) != "")
+		minted, err := m.mintStart(ctx, lease, by.Kind, &b, strings.TrimSpace(b.Metadata["continuation_reset_pending"]) != "", newKey)
 		if err != nil {
 			releaseRoute(unroute)
 			return err
@@ -1021,7 +1076,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 			// it falls through to the plain failure below instead of the
 			// stale-key recovery.
 			case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsProviderCapacity(err):
-				retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, &launch, err, unroute, lease, inc, &turn)
+				retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, &cfg, &launch, err, unroute, lease, inc, &turn)
 				if retryErr != nil {
 					return retryErr
 				}
@@ -1085,7 +1140,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 			return upErr
 		}
 		if !up {
-			retried, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, &launch, nil, unroute, lease, inc, &turn)
+			retried, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, &cfg, &launch, nil, unroute, lease, inc, &turn)
 			if err != nil {
 				return err
 			}
@@ -1103,10 +1158,10 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 		binding = m.startedRuntimeBindingPatch(sessName)
 	}
 	// The Manager launches in cfg.WorkDir, the session's own work dir and
-	// never a task work_dir, so a start it made clears a recorded one. It
-	// records no conversation as begun with the rendered prompt in its system
-	// prompt, so a start that passed the system prompt file leaves that record
-	// and one that passed none clears it (SystemPromptSessionKeyAfterStart).
+	// never a task work_dir, so a start it made clears a recorded one. A start
+	// that began a conversation (cfg.BeginsConversation) and passed the system
+	// prompt file records that conversation's key, and any other start keeps
+	// or clears the record as SystemPromptSessionKeyAfterStart decides.
 	if started {
 		if record := LaunchTaskWorkDirPatch(infoFromPersistedBead(b), ""); len(record) > 0 {
 			if binding == nil {
@@ -1118,7 +1173,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 		if cfg.SystemPrompt != "" && cfg.SystemPromptFileFlag != "" {
 			passed = b.Metadata["session_key"]
 		}
-		if record := SystemPromptSessionKeyPatch(SystemPromptSessionKeyAfterStart(infoFromPersistedBead(b), false, passed)); len(record) > 0 {
+		if record := SystemPromptSessionKeyPatch(SystemPromptSessionKeyAfterStart(infoFromPersistedBead(b), cfg.BeginsConversation, passed)); len(record) > 0 {
 			if binding == nil {
 				binding = MetadataPatch{}
 			}
@@ -1177,7 +1232,7 @@ func (m *Manager) settleLaunch(ctx context.Context, id string, b beads.Bead, cfg
 	if m.launchHints == nil {
 		return cfg, nil
 	}
-	settled, err := m.launchHints(ctx, infoFromPersistedBead(b), cfg)
+	settled, err := m.launchHints(ctx, infoFromPersistedBead(b), PersistedResponseFromBead(b), cfg)
 	if err != nil {
 		return runtime.Config{}, fmt.Errorf("settling the launch of session %s: %w", id, err)
 	}
@@ -1432,7 +1487,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 		// A capacity refusal says nothing about the resume key; it takes the
 		// plain failure path, not the stale-key recovery (see ensureRunning).
 		case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsProviderCapacity(err):
-			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, nil, err, unroute, nil, nil, &turn)
+			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, &cfg, nil, err, unroute, nil, nil, &turn)
 			if retryErr != nil {
 				return retryErr
 			}
@@ -1466,7 +1521,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 			return upErr
 		}
 		if !up {
-			if _, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, nil, nil, unroute, nil, nil, &turn); err != nil {
+			if _, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, &cfg, nil, nil, unroute, nil, nil, &turn); err != nil {
 				return err
 			}
 		}
