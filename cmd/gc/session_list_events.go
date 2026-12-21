@@ -61,8 +61,9 @@ func (cs *controllerState) servedSessionRow(id string) (beads.Bead, bool, error)
 // cache's own, a one-shot CLI's, a bd hook's, the cache's inferred ones), so
 // the fold in session.ListTransitions is what makes each open-set transition
 // one event however often the ledger repeats it, and what keeps a stale one
-// from announcing a transition the session store does not show. id is the
-// event's validated bead id.
+// from announcing a transition the session store does not show. A close is
+// also handed to the worker_dir reclaim (reclaimClosedSessionWorkerDir). id is
+// the event's validated bead id.
 func (cs *controllerState) recordSessionListEvent(evt events.Event, id string) {
 	change, ok := sessionListBeadChange(evt.Type)
 	if !ok {
@@ -90,6 +91,7 @@ func (cs *controllerState) recordSessionListEvent(evt events.Event, id string) {
 		eventType, payload = events.SessionCreated, api.SessionCreatedPayloadFor(transition.Session)
 	case session.ListChangeClosed:
 		eventType, payload = events.SessionClosed, api.SessionClosedPayloadFor(transition.Session, transition.CloseReason)
+		cs.reclaimClosedSessionWorkerDir(transition.Session)
 	default:
 		return
 	}
