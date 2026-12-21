@@ -1558,8 +1558,7 @@ var bdReadVerbs = map[string]bool{
 }
 
 // bdArgsReadOnly reports whether a passthrough argv runs one of bdReadVerbs.
-// An argv whose verb cannot be found (an unrecognized flag before it) is not a
-// read.
+// An argv whose verb bdRelocatedClassVerb cannot place is not a read.
 func bdArgsReadOnly(bdArgs []string) bool {
 	verb, _, ok := bdRelocatedClassVerb(bdArgs)
 	return ok && bdReadVerbs[verb]
