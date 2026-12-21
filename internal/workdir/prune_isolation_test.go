@@ -1,12 +1,14 @@
 package workdir
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 func boolPtr(b bool) *bool { return &b }
@@ -189,6 +191,38 @@ func TestValidatePrunedWorkDirIsolationRefusesASharedPrunedFolder(t *testing.T) 
 				`agent "demo/x" prunes its session folder "<city>/.gc/worktrees/demo/cx-5" when a session closes, and agent "demo/cx" works in the same folder`,
 			},
 		},
+		{
+			name: "a named session of a generic rig agent works in the folder another agent prunes",
+			agents: []config.Agent{
+				{Name: "seat", Dir: "demo", WorkDir: shared, MaxActiveSessions: intPtr(1)},
+				{Name: "keeper", Scope: "rig", WorkDir: shared, PruneWorkerDir: boolPtr(false)},
+			},
+			named: []config.NamedSession{{Template: "keeper", Dir: "demo"}},
+			findings: []string{
+				`agent "demo/seat" prunes its session folder "<city>/.gc/worktrees/demo/shared" when a session closes, and agent "keeper" works in the same folder`,
+			},
+		},
+		{
+			name: "a named session of a generic rig agent prunes the folder another agent works in",
+			agents: []config.Agent{
+				{Name: "lead", Scope: "rig", WorkDir: shared, MaxActiveSessions: intPtr(1), PruneWorkerDir: boolPtr(true)},
+				keeperAgent(shared),
+			},
+			named: []config.NamedSession{{Template: "lead", Dir: "demo"}},
+			findings: []string{
+				`agent "lead" prunes its session folder "<city>/.gc/worktrees/demo/shared" when a session closes, and agent "demo/keeper" works in the same folder; set prune_worker_dir = false on agent "lead", or give each a work_dir of its own`,
+			},
+		},
+		{
+			name: "a generic rig agent's pool instances prune the folder of its named session in a rig",
+			agents: []config.Agent{
+				{Name: "crew", Scope: "rig", WorkDir: ".gc/worktrees/crew", MaxActiveSessions: intPtr(3)},
+			},
+			named: []config.NamedSession{{Name: "lead", Template: "crew", Dir: "demo"}},
+			findings: []string{
+				`agent "crew" prunes its session folder "<city>/.gc/worktrees/crew" when a session closes, and its named session "demo/lead" works in the same folder`,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -300,6 +334,13 @@ func TestValidatePrunedWorkDirIsolationAcceptsFoldersNoPruneTakesFromAnother(t *
 				keeperAgent(shared),
 			},
 		},
+		{
+			name: "a generic rig agent whose sessions all prune one folder, its named session's included",
+			agents: []config.Agent{
+				{Name: "lead", Scope: "rig", WorkDir: ".gc/worktrees/lead", MaxActiveSessions: intPtr(1), PruneWorkerDir: boolPtr(true)},
+			},
+			named: []config.NamedSession{{Template: "lead", Dir: "demo"}},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -311,6 +352,65 @@ func TestValidatePrunedWorkDirIsolationAcceptsFoldersNoPruneTakesFromAnother(t *
 				t.Fatalf("ValidatePrunedWorkDirIsolation = %v, want nil", withoutCityPath(err.Error(), cityPath))
 			}
 		})
+	}
+}
+
+// TestValidatePrunedWorkDirIsolationRefusesALoadedNamedSessionOfAGenericRigAgent
+// loads a city whose named session's template is a scope = "rig" agent with
+// no dir, which the loader keeps without a rig and config.FindAgent copies
+// into the named session's rig when the session starts.
+func TestValidatePrunedWorkDirIsolationRefusesALoadedNamedSessionOfAGenericRigAgent(t *testing.T) {
+	clearWorktreesRootEnv(t)
+	cityPath := t.TempDir()
+	files := map[string]string{
+		"city.toml": `[workspace]
+name = "test"
+
+[[rigs]]
+name = "demo"
+
+[[agent]]
+name = "seat"
+dir = "demo"
+start_command = "true"
+max_active_sessions = 1
+work_dir = ".gc/worktrees/{{.Rig}}/shared"
+
+[[agent]]
+name = "keeper"
+scope = "rig"
+start_command = "true"
+prune_worker_dir = false
+work_dir = ".gc/worktrees/{{.Rig}}/shared"
+
+[[named_session]]
+template = "keeper"
+dir = "demo"
+`,
+		"pack.toml":     "[pack]\nname = \"test\"\nschema = 1\n",
+		".gc/site.toml": fmt.Sprintf("[[rig]]\nname = \"demo\"\npath = %q\n", filepath.Join(cityPath, "repos", "demo")),
+	}
+	for name, body := range files {
+		path := filepath.Join(cityPath, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, _, err := config.LoadWithIncludes(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		t.Fatalf("LoadWithIncludes: %v", err)
+	}
+
+	err = ValidatePrunedWorkDirIsolation(cityPath, cfg)
+	want := `agent "demo/seat" prunes its session folder "<city>/.gc/worktrees/demo/shared" when a session closes, and agent "keeper" works in the same folder`
+	if err == nil {
+		t.Fatalf("ValidatePrunedWorkDirIsolation = nil, want an error reporting %q", want)
+	}
+	if msg := withoutCityPath(err.Error(), cityPath); !strings.Contains(msg, want) {
+		t.Fatalf("error does not report %q:\n%s", want, msg)
 	}
 }
 

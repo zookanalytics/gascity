@@ -31,6 +31,7 @@ go_test(
     embed = [":workdir"],
     deps = [
         "//internal/config",
+        "//internal/fsys",
         "//internal/testenv",
     ],
 )

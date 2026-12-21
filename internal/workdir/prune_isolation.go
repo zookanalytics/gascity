@@ -33,10 +33,13 @@ import (
 //
 // Each agent's folders resolve through ResolveWorkDirPathStrict, the path
 // session startup uses, under the city name CityName gives, for every
-// identity the config gives a session of the agent: its own, each named
-// session it backs, and the members of its pool when it runs numbered
-// instances (sessionIdentities). A namepool's members, and a numbered pool's
-// up to its max_active_sessions, are each resolved (poolMembers). A numbered
+// identity the config gives a session of the agent: its own and the members
+// of its pool when it runs numbered instances (sessionIdentities). A named
+// session's folder resolves under its own identity with the agent the runtime
+// starts it with, the one config.FindAgent returns for its template
+// (session.FindNamedSessionSpec): the configured agent, or a rig's copy of a
+// generic scope = "rig" agent. A namepool's members, and a numbered pool's up
+// to its max_active_sessions, are each resolved (poolMembers). A numbered
 // pool with no max_active_sessions has its first member resolved, and each
 // later member whose name appears in a folder the check resolves
 // (laterNumberedMembers). That finds every later member whose folder meets
@@ -50,7 +53,8 @@ import (
 // resolution (pathutil.NormalizePathForCompare).
 //
 // Every finding is reported. Each names the agent that prunes the folder, the
-// folder, and the agent or named session that works in it.
+// folder, and the agent or named session that works in it. A rig's copy of a
+// generic agent goes by the generic agent's name (agentEntryName).
 func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 	if cfg == nil || !cfg.Daemon.AutoPruneWorkerDirEnabled() {
 		return nil
@@ -65,13 +69,13 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 		key   string
 	}
 	var pruned, used []folder
-	add := func(a config.Agent, ids []sessionIdentity) {
+	add := func(agent string, a config.Agent, ids []sessionIdentity) {
 		for _, id := range ids {
 			path, err := ResolveWorkDirPathStrict(cityPath, cityName, id.name, a, cfg.Rigs)
 			if err != nil {
 				continue
 			}
-			f := folder{agent: a.QualifiedName(), id: id, path: path, key: pathutil.NormalizePathForCompare(path)}
+			f := folder{agent: agent, id: id, path: path, key: pathutil.NormalizePathForCompare(path)}
 			used = append(used, f)
 			if id.prunes && f.key != root && lexicallyWithin(root, f.key) {
 				pruned = append(pruned, f)
@@ -79,7 +83,15 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 		}
 	}
 	for i := range cfg.Agents {
-		add(cfg.Agents[i], sessionIdentities(cfg.Agents[i], cfg.NamedSessions))
+		add(cfg.Agents[i].QualifiedName(), cfg.Agents[i], sessionIdentities(cfg.Agents[i], cfg.NamedSessions))
+	}
+	for i := range cfg.NamedSessions {
+		named := &cfg.NamedSessions[i]
+		a := config.FindAgent(cfg, named.TemplateQualifiedName())
+		if a == nil {
+			continue
+		}
+		add(agentEntryName(cfg, a), *a, []sessionIdentity{{name: named.QualifiedName(), named: true, prunes: prunesFolder(*a, false)}})
 	}
 
 	// A later member of a pool with no max_active_sessions is resolved once a
@@ -108,7 +120,7 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 		}
 		scanned = len(used)
 		for i, a := range verbatim {
-			add(a, laterNumberedMembers(a, seen, resolved[i]))
+			add(a.QualifiedName(), a, laterNumberedMembers(a, seen, resolved[i]))
 		}
 	}
 	for _, a := range unlisted {
@@ -171,6 +183,23 @@ func ValidatePrunedWorkDirIsolation(cityPath string, cfg *config.City) error {
 	return errors.Join(errs...)
 }
 
+// agentEntryName names the agent a stands for in a finding: a's own name when
+// a is one of cfg.Agents, else the name of the generic scope = "rig" agent
+// that config.FindAgent copies into a named session's rig. That agent holds
+// the copy's prune_worker_dir and work_dir, so a finding names it as the
+// agent to change, and its own sessions and its copies' sessions are one
+// agent's sessions to the check.
+func agentEntryName(cfg *config.City, a *config.Agent) string {
+	for i := range cfg.Agents {
+		if &cfg.Agents[i] == a {
+			return a.QualifiedName()
+		}
+	}
+	generic := *a
+	generic.Dir = ""
+	return generic.QualifiedName()
+}
+
 // sessionIdentity is a name a session of an agent runs under, whether a
 // configured named session runs under it, and whether that session prunes
 // its folder when it closes.
@@ -180,39 +209,34 @@ type sessionIdentity struct {
 	prunes bool
 }
 
-// sessionIdentities lists the identities a's config gives its sessions: its
-// own, each named session it backs, and the pool members poolMembers names
-// when it runs numbered instances (SupportsExpandedSessionIdentities).
-// Session startup resolves a named session's work_dir under the named
-// session's identity, and a pool slot's under its member's name.
+// sessionIdentities lists the identities a's config gives its sessions other
+// than its named sessions: its own, unless a named session runs under it, and
+// the pool members poolMembers names when it runs numbered instances
+// (SupportsExpandedSessionIdentities). Session startup resolves a pool slot's
+// work_dir under its member's name.
 //
 // With prune_worker_dir set, every one of those sessions prunes its folder or
 // none does. Unset, a pool session prunes its folder and any other keeps it.
 // An agent that runs numbered instances runs its pool sessions under member
 // names. A single-identity agent runs its pool seat under its own identity,
-// unless a named session backs the agent: the reconciler collapses that seat
-// onto the named session, which keeps its folder.
+// unless a named session of the same template backs the agent: the
+// reconciler collapses that seat onto the named session, which keeps its
+// folder.
 func sessionIdentities(a config.Agent, named []config.NamedSession) []sessionIdentity {
 	own := a.QualifiedName()
 	expands := a.SupportsExpandedSessionIdentities()
 	pool := a.SupportsGenericEphemeralSessions()
 
-	ownNamed := false
-	var namedIdentities []string
+	backed, ownNamed := false, false
 	for i := range named {
-		if named[i].TemplateQualifiedName() != own {
-			continue
-		}
-		if name := named[i].QualifiedName(); name == own {
-			ownNamed = true
-		} else {
-			namedIdentities = append(namedIdentities, name)
+		if named[i].TemplateQualifiedName() == own {
+			backed = true
+			ownNamed = ownNamed || named[i].QualifiedName() == own
 		}
 	}
-	backed := ownNamed || len(namedIdentities) > 0
-	ids := []sessionIdentity{{name: own, named: ownNamed, prunes: prunesFolder(a, pool && !expands && !backed)}}
-	for _, name := range namedIdentities {
-		ids = append(ids, sessionIdentity{name: name, named: true, prunes: prunesFolder(a, false)})
+	var ids []sessionIdentity
+	if !ownNamed {
+		ids = append(ids, sessionIdentity{name: own, prunes: prunesFolder(a, pool && !expands && !backed)})
 	}
 	if expands {
 		for _, member := range poolMembers(a) {
