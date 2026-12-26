@@ -902,6 +902,10 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	if err := workdirutil.ValidatePrunedWorkDirIsolation(cityPath, cfg); err != nil {
+		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	// Reserved coordination-class prefixes refuse a split city (its binding
 	// mints in that namespace, R10) and stay a non-fatal advisory for a city
 	// that relocates nothing.

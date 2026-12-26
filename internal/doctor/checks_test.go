@@ -4846,3 +4846,21 @@ func TestDoltServerCheck_UnreachableManagedDoltNamesItsInfraScope(t *testing.T) 
 		})
 	}
 }
+
+func TestConfigValidCheck_PrunedSharedWorkDir(t *testing.T) {
+	for _, key := range []string{"GC_WORKTREES_DIR", "T3CODE_WORKTREES_DIR", "T3CODE_HOME"} {
+		t.Setenv(key, "")
+	}
+	one, keep := 1, false
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test"},
+		Agents: []config.Agent{
+			{Name: "seat", WorkDir: ".gc/worktrees/shared", MaxActiveSessions: &one},
+			{Name: "keeper", WorkDir: ".gc/worktrees/shared", PruneWorkerDir: &keep},
+		},
+	}
+	r := NewConfigValidCheck(cfg).Run(&CheckContext{CityPath: t.TempDir()})
+	if r.Status != StatusError || !strings.Contains(r.Message, `agent validation: agent "seat" prunes its session folder`) {
+		t.Errorf("status = %d, msg = %q; want the pruned shared work_dir error", r.Status, r.Message)
+	}
+}

@@ -3079,3 +3079,24 @@ provider = "sqlite-beads"
 		}
 	}
 }
+
+func TestEdit_RefusesAPrunedSharedWorkDir(t *testing.T) {
+	for _, key := range []string{"GC_WORKTREES_DIR", "T3CODE_WORKTREES_DIR", "T3CODE_HOME"} {
+		t.Setenv(key, "")
+	}
+	dir := t.TempDir()
+	path := writeTOML(t, dir, minimalCity())
+	ed := configedit.NewEditor(fsys.OSFS{}, path)
+
+	err := ed.Edit(func(cfg *config.City) error {
+		one, keep := 1, false
+		cfg.Agents = append(cfg.Agents,
+			config.Agent{Name: "seat", Provider: "claude", WorkDir: ".gc/worktrees/shared", MaxActiveSessions: &one},
+			config.Agent{Name: "keeper", Provider: "claude", WorkDir: ".gc/worktrees/shared", PruneWorkerDir: &keep},
+		)
+		return nil
+	})
+	if !errors.Is(err, configedit.ErrValidation) || !strings.Contains(err.Error(), `agents: agent "seat" prunes its session folder`) {
+		t.Fatalf("Edit error = %v, want ErrValidation refusing the pruned shared work_dir", err)
+	}
+}

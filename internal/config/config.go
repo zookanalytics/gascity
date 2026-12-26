@@ -4017,7 +4017,19 @@ type Agent struct {
 	// folder whenever the other agent has no open session, with every file
 	// git ignores in it, such as build output and caches, and nothing reports
 	// that loss. An agent that starts in the folder while it is being removed
-	// finds it gone.
+	// finds it gone. gc refuses to load a config in which a session prunes a
+	// folder another agent works in, a folder that holds another agent's, or
+	// the folder of a named session that keeps it. The check covers the
+	// folders the config sets: each agent's own, each named session's and a
+	// pool's instances'. While any session prunes its folder, gc also
+	// refuses a pool with no max_active_sessions whose work_dir can read the
+	// session's name other than as {{.Agent}} or {{.AgentBase}}, such as in a
+	// condition, through dot or a variable, or inside range, with or template,
+	// or writes a digit right after the name, because the check cannot list
+	// that pool's folders. A folder that depends on a name given at run time,
+	// such as a session made by hand under another alias, is not checked. A
+	// link made by hand inside .gc/worktrees can also hide a shared folder
+	// from the check.
 	PruneWorkerDir *bool `toml:"prune_worker_dir,omitempty"`
 	// TmuxAlias overrides the tmux session_name for pool and factory-created
 	// manual sessions of this agent. When unset, sessions fall back to the

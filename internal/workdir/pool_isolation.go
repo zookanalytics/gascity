@@ -61,9 +61,10 @@ func ValidatePoolWorkDirIsolation(cityPath, cityName string, agents []config.Age
 // active session — as opposed to merely defaulting to an unset
 // max_active_sessions, which SupportsExpandedSessionIdentities treats as
 // "unlimited" for identity-discovery purposes but which is also the
-// ordinary shape of a default singleton/named-session agent. Isolation
-// enforcement needs the narrower, explicit-only reading so it does not hard
-// fail every minimally-configured agent that never opted into pooling.
+// ordinary shape of a default singleton/named-session agent.
+// ValidatePoolWorkDirIsolation takes the narrower, explicit-only reading so it
+// does not report every minimally-configured agent that never opted into
+// pooling.
 //
 // Exported for reuse by callers outside this package that need the same
 // narrow "explicit pool signal" reading — e.g. cmd/gc's MCP-projection

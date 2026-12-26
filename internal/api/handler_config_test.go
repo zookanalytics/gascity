@@ -759,3 +759,34 @@ func TestHandleConfigValidate_RefusesGuardedRigSharingADirectory(t *testing.T) {
 		t.Fatalf("response = %+v, want the shared-directory error", resp)
 	}
 }
+
+func TestHandleConfigValidate_PrunedSharedWorkDir(t *testing.T) {
+	for _, key := range []string{"GC_WORKTREES_DIR", "T3CODE_WORKTREES_DIR", "T3CODE_HOME"} {
+		t.Setenv(key, "")
+	}
+	fs := newFakeState(t)
+	one, keep := 1, false
+	fs.cfg.Agents = append(fs.cfg.Agents,
+		config.Agent{Name: "seat", Provider: "test-agent", WorkDir: ".gc/worktrees/shared", MaxActiveSessions: &one},
+		config.Agent{Name: "keeper", Provider: "test-agent", WorkDir: ".gc/worktrees/shared", PruneWorkerDir: &keep},
+	)
+	h := newTestCityHandler(t, fs)
+
+	req := httptest.NewRequest("GET", cityURL(fs, "/config/validate"), nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+	var resp struct {
+		Valid  bool     `json:"valid"`
+		Errors []string `json:"errors"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode validate response: %v", err)
+	}
+	if resp.Valid || !strings.Contains(strings.Join(resp.Errors, "\n"), `agent "seat" prunes its session folder`) {
+		t.Fatalf("valid = %v, errors = %#v; want the pruned shared work_dir refusal", resp.Valid, resp.Errors)
+	}
+}
