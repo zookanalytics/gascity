@@ -1,0 +1,25 @@
+diff -ruN a/go/private/context.bzl b/go/private/context.bzl
+--- a/go/private/context.bzl
++++ b/go/private/context.bzl
+@@ -698,6 +698,21 @@
+         # GoStdlib, so this broke us. Setting GODEBUG=winsymlink=0 restores
+         # the old behavior.
+         "GODEBUG": "winsymlink=0",
++
++        # gascity third_party/patches: a soft limit on the Go runtime's
++        # memory in every build action. Go's default GOGC=100 lets a heap
++        # grow to twice its live size before the next collection. The
++        # compile of cmd/gc's test package holds about 7 GB live, so
++        # without the limit it grows past 13 GB resident, more than a
++        # 16 GB host holds beside Bazel's server. The limit makes the
++        # collector run before the heap reaches it. Its value sits above
++        # the largest live heap of any action in gascity's build, which
++        # GODEBUG=gctrace=1 prints, and leaves room in 16 GB for one such
++        # action, Bazel's server and the system. An action whose heap
++        # stays below the limit is unaffected. Past it, the runtime caps
++        # collection at half the CPU and lets the heap grow rather than
++        # fail.
++        "GOMEMLIMIT": "10GiB",
+     }
+ 
+     # The level of support is determined by the platform constraints in
