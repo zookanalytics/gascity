@@ -459,6 +459,7 @@ go_darwin_check_test(
         "//internal/workrecord:workrecord_test",
         "//internal/workspacesvc:workspacesvc",
         "//internal/workspacesvc:workspacesvc_test",
+        "//internal/worktree/removalboundary:removalboundary_test",
         "//internal/worktree:worktree",
         "//internal/worktree:worktree_test",
         "//pkg/eventexport:eventexport",
