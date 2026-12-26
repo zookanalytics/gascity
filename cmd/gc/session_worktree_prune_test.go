@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/testutil"
 	"github.com/gastownhall/gascity/internal/worktree"
 )
 
@@ -71,8 +72,6 @@ type fakeGitProbe struct {
 	hasUncommitted     bool
 	hasUnpushed        bool
 	unpushedErr        error
-	hasUnreachable     bool
-	unreachableErr     error
 	statusPorcelain    string
 	statusPorcelainErr error
 	worktrees          []git.Worktree
@@ -86,10 +85,6 @@ type fakeGitProbe struct {
 func (f *fakeGitProbe) IsRepo() bool { return f.isRepo }
 func (f *fakeGitProbe) GitDir() (string, error) {
 	return f.gitDir, f.gitDirErr
-}
-
-func (f *fakeGitProbe) HasUnreachableCommitsResult() (bool, error) {
-	return f.hasUnreachable, f.unreachableErr
 }
 
 func (f *fakeGitProbe) CurrentBranch() (string, error) {
@@ -1371,42 +1366,45 @@ func assertFolder(t *testing.T, dir string, stays bool, stderr string) {
 	}
 }
 
-// TestReclaimClosedWorkerDirKeepsAnotherRepositorysDirtyWorktree runs
-// the prune over a real clean and pushed worktree of the rig whose ignored
-// worktrees/ folder holds a worktree of another repository, which the rig's
-// repository does not list: with uncommitted changes in it, the folder stays
-// and so do the changes, clean, the folder goes, and clean but provisioned by
-// gc worktree ensure, whose path check reads only its own repository's
-// worktrees, the folder stays and the provisioned worktree stays intact.
-func TestReclaimClosedWorkerDirKeepsAnotherRepositorysDirtyWorktree(t *testing.T) {
-	for _, tc := range []struct {
+// TestReclaimClosedWorkerDirKeepsAFolderHoldingNestedWork runs the prune over
+// a real clean and pushed worktree of the rig whose ignored worktrees/ folder
+// holds a repository or a worktree of another repository, which the rig's
+// repository does not list. Work no other repository has keeps the folder and
+// stays: a bare clone or a clone holding a commit found nowhere else, or a
+// worktree with uncommitted changes. So does a clean worktree gc worktree
+// ensure provisioned, whose path check reads only its own repository's
+// worktrees, and which stays intact. A clean worktree no provisioner owns lets
+// the folder go.
+func TestReclaimClosedWorkerDirKeepsAFolderHoldingNestedWork(t *testing.T) {
+	type nestedCase struct {
 		name    string
-		dirty   bool
-		managed bool
+		work    testutil.NestedWork // work planted at the nested path, if any
+		managed bool                // a clean worktree gc worktree ensure provisioned
 		stays   bool
-	}{
-		{name: "with uncommitted changes", dirty: true, stays: true},
-		{name: "clean"},
-		{name: "clean and provisioned by gc worktree ensure", managed: true, stays: true},
-	} {
+	}
+	cases := []nestedCase{
+		{name: "a clean worktree of another repository"},
+		{name: "a clean worktree provisioned by gc worktree ensure", managed: true, stays: true},
+	}
+	for _, work := range testutil.AllNestedWork {
+		cases = append(cases, nestedCase{name: string(work), work: work, stays: true})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCLIPruneCity(t)
 			dir := c.worktree(filepath.Join(c.helperWT, "outer"))
-			bare := t.TempDir()
-			runGit(t, bare, "init", "--bare")
-			other := t.TempDir()
-			runGit(t, other, "clone", bare, ".")
-			runGit(t, other, "config", "user.email", "test@test.com")
-			runGit(t, other, "config", "user.name", "Test")
-			runGit(t, other, "commit", "--allow-empty", "-m", "init")
-			runGit(t, other, "push", "origin", "HEAD")
 			root := filepath.Join(dir, "worktrees")
-			if err := os.MkdirAll(root, 0o755); err != nil {
-				t.Fatalf("mkdir %s: %v", root, err)
-			}
 			nested := filepath.Join(root, "other-change")
+			var intact func(testing.TB)
 			var spec worktree.Spec
-			if tc.managed {
+			switch {
+			case tc.work != "":
+				intact = testutil.PlantNestedWork(t, nested, tc.work)
+			case tc.managed:
+				other := pushedOtherRepository(t)
+				if err := os.MkdirAll(root, 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", root, err)
+				}
 				spec = worktree.Spec{
 					RepoDir: other, Root: root, Path: nested, Branch: "work/other-change",
 					Base:   strings.TrimSpace(runGit(t, other, "rev-parse", "--abbrev-ref", "HEAD")),
@@ -1418,14 +1416,12 @@ func TestReclaimClosedWorkerDirKeepsAnotherRepositorysDirtyWorktree(t *testing.T
 					t.Fatalf("Ensure managed worktree: %v", err)
 				}
 				spec.BaseSHA = report.Provenance.BaseSHA
-			} else {
-				runGit(t, other, "worktree", "add", "--detach", nested)
-			}
-			draft := filepath.Join(nested, "draft.txt")
-			if tc.dirty {
-				if err := os.WriteFile(draft, []byte("unsaved\n"), 0o644); err != nil {
-					t.Fatalf("write draft: %v", err)
+			default:
+				other := pushedOtherRepository(t)
+				if err := os.MkdirAll(root, 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", root, err)
 				}
+				runGit(t, other, "worktree", "add", "--detach", nested)
 			}
 			row := c.session("helper-outer", dir, nil)
 			if err := c.store.Close(row.ID); err != nil {
@@ -1440,16 +1436,30 @@ func TestReclaimClosedWorkerDirKeepsAnotherRepositorysDirtyWorktree(t *testing.T
 			helperPrunes(t, cfg)
 			reclaimClosedWorkerDir(sessionFrontDoor(c.store), row.ID, c.cityDir, cfg, &stderr)
 			assertFolder(t, dir, tc.stays, stderr.String())
-			if tc.dirty {
-				if data, err := os.ReadFile(draft); err != nil || string(data) != "unsaved\n" {
-					t.Fatalf("the nested worktree's change = %q, %v; want it kept; stderr=%q", data, err, stderr.String())
-				}
+			if intact != nil {
+				intact(t)
 			}
 			if tc.managed {
 				assertManagedWorktreeIntact(t, spec, stderr.String())
 			}
 		})
 	}
+}
+
+// pushedOtherRepository returns a clone of a bare repository with one commit
+// pushed back to it: a repository other than the rig's, whose worktrees hold
+// no commit only they reach.
+func pushedOtherRepository(t *testing.T) string {
+	t.Helper()
+	bare := t.TempDir()
+	runGit(t, bare, "init", "--bare")
+	other := t.TempDir()
+	runGit(t, other, "clone", bare, ".")
+	runGit(t, other, "config", "user.email", "test@test.com")
+	runGit(t, other, "config", "user.name", "Test")
+	runGit(t, other, "commit", "--allow-empty", "-m", "init")
+	runGit(t, other, "push", "origin", "HEAD")
+	return other
 }
 
 // TestReclaimClosedWorkerDirKeepsAFolderALabelLostSessionRecords runs
