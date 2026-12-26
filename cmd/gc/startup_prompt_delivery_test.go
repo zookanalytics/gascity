@@ -208,6 +208,7 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 	prompt := beacon + "\n\n" + body
 	oversizedBody := repeatToBytes("a", maxPromptSuffixRawBytes)
 	oversized := beacon + "\n\n" + oversizedBody
+	primeOnly := beacon + "\n\nRun `gc prime` to initialize your context."
 	claude := &config.ResolvedProvider{Name: "claude", PromptMode: "arg", SystemPromptFileFlag: flag}
 	claudeNone := &config.ResolvedProvider{Name: "claude", PromptMode: "none", SystemPromptFileFlag: flag}
 	claudeFlag := &config.ResolvedProvider{Name: "claude", PromptMode: "flag", PromptFlag: "--prompt", SystemPromptFileFlag: flag}
@@ -300,6 +301,45 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 			wantMarked: true,
 		},
 		{
+			name: "a caller's resume of a system-prompt conversation types nothing",
+			src: src(func(s *startupPromptSource) {
+				s.ConversationHasSystemPrompt, s.CallerWake, s.HintNudge = true, true, claim
+			}),
+			launch:     startupPromptResumeLaunch,
+			wantSystem: body,
+			wantMarked: true,
+		},
+		{
+			name:       "a caller's resume of a conversation that began without it replays the prompt alone",
+			src:        src(func(s *startupPromptSource) { s.CallerWake, s.HintNudge = true, claim }),
+			launch:     startupPromptResumeLaunch,
+			wantNudge:  prompt,
+			wantSystem: body,
+			wantMarked: true,
+		},
+		{
+			name:       "a caller's start of a fresh conversation still types the opener",
+			src:        src(func(s *startupPromptSource) { s.CallerWake, s.HintNudge = true, claim }),
+			wantSuffix: shellquote.Quote(opener(claim)),
+			wantSystem: body,
+			wantMarked: true,
+		},
+		{
+			name:       "a prompt with no beacon rides the file whole",
+			src:        src(func(s *startupPromptSource) { s.Prompt = body; s.ConversationHasSystemPrompt = true }),
+			launch:     startupPromptResumeLaunch,
+			wantNudge:  defaultOpener,
+			wantSystem: body,
+			wantMarked: true,
+		},
+		{
+			name:       "the prime instruction a beacon carries rides the file without the beacon",
+			src:        src(func(s *startupPromptSource) { s.Prompt = primeOnly }),
+			wantSuffix: shellquote.Quote(defaultOpener),
+			wantSystem: "Run `gc prime` to initialize your context.",
+			wantMarked: true,
+		},
+		{
 			name:       "a provider whose city switched the flag off keeps today's delivery",
 			src:        src(func(s *startupPromptSource) { s.ResolvedProvider = switchedOff; s.HintNudge = claim }),
 			wantSuffix: shellquote.Quote(prompt),
@@ -309,6 +349,20 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 		{
 			name:       "a switched-off provider's resume keeps today's replay",
 			src:        src(func(s *startupPromptSource) { s.ResolvedProvider = switchedOff; s.ConversationHasSystemPrompt = true }),
+			launch:     startupPromptResumeLaunch,
+			wantNudge:  prompt,
+			wantMarked: true,
+		},
+		{
+			name:       "a normal-prompt resume Gas City has a reason for replays the prompt, then the nudge",
+			src:        src(func(s *startupPromptSource) { s.ResolvedProvider, s.HintNudge = switchedOff, claim }),
+			launch:     startupPromptResumeLaunch,
+			wantNudge:  prompt + startupPromptNudgeSeparator + claim,
+			wantMarked: true,
+		},
+		{
+			name:       "a caller's normal-prompt resume replays the prompt alone",
+			src:        src(func(s *startupPromptSource) { s.ResolvedProvider, s.CallerWake, s.HintNudge = switchedOff, true, claim }),
 			launch:     startupPromptResumeLaunch,
 			wantNudge:  prompt,
 			wantMarked: true,
@@ -384,6 +438,87 @@ func TestPlanStartupPromptSystemPromptChannel(t *testing.T) {
 				t.Errorf("Delivery.Delivered = %v, want %v", plan.Delivery.Delivered, tc.wantMarked)
 			}
 		})
+	}
+}
+
+// TestWakeRestsOnCaller pins which awake decisions are a caller's alone: an
+// explicit wake, a pin and an attachment, and a manual session's wake only
+// with an explicit wake pending; never with work assigned, and never for a
+// reason Gas City wakes a session for of its own.
+func TestWakeRestsOnCaller(t *testing.T) {
+	for _, tc := range []struct {
+		reason              string
+		assignedWork        bool
+		explicitWake, wants bool
+	}{
+		{reason: "explicit-wake", wants: true},
+		{reason: "pin", wants: true},
+		{reason: "attached", wants: true},
+		{reason: "manual", explicitWake: true, wants: true},
+		{reason: "manual"},
+		{reason: "explicit-wake", assignedWork: true},
+		{reason: "pin", assignedWork: true},
+		{reason: "manual", assignedWork: true, explicitWake: true},
+		{reason: "named-always", explicitWake: true},
+		{reason: "named-demand"},
+		{reason: "routed-demand"},
+		{reason: "work-query"},
+		{reason: "scaled:demand"},
+		{reason: "assigned-work"},
+		{reason: "min-active"},
+		{reason: "reset-pending"},
+		{reason: "wait-ready"},
+		{reason: "pending-create"},
+		{reason: "pending"},
+		{reason: "on-demand:running"},
+	} {
+		if got := wakeRestsOnCaller(tc.reason, tc.assignedWork, tc.explicitWake); got != tc.wants {
+			t.Errorf("wakeRestsOnCaller(%q, work=%v, explicit=%v) = %v, want %v", tc.reason, tc.assignedWork, tc.explicitWake, got, tc.wants)
+		}
+	}
+}
+
+// TestSystemPromptFileIsTheSameForEverySessionOfARole pins that the file a
+// launch passes holds the role's text alone: two sessions of one agent, whose
+// beacons name different sessions and launch times, pass the same bytes, fresh
+// starts and resumes alike, so the second session reads the role prompt from
+// the provider's prompt cache. Each first message still opens on its own
+// session's beacon.
+func TestSystemPromptFileIsTheSameForEverySessionOfARole(t *testing.T) {
+	const role = "# Role\n\nDo the work."
+	claude := &config.ResolvedProvider{Name: "claude", PromptMode: "arg", SystemPromptFileFlag: "--append-system-prompt-file"}
+	session := func(beacon string) startupPromptSource {
+		return startupPromptSource{
+			Prompt:                      beacon + "\n\n" + role,
+			Beacon:                      beacon,
+			ResolvedProvider:            claude,
+			RuntimeName:                 "tmux",
+			ConversationHasSystemPrompt: true,
+		}
+	}
+	first := session("[city] gascity/worker-1 \u2022 2026-11-28T10:00:00")
+	second := session("[city] gascity/worker-2 \u2022 2026-11-28T10:42:17")
+	for _, launch := range []startupPromptLaunch{startupPromptFreshLaunch, startupPromptResumeLaunch} {
+		a, err := planStartupPrompt(first, launch)
+		if err != nil {
+			t.Fatalf("planStartupPrompt(first, %d): %v", launch, err)
+		}
+		b, err := planStartupPrompt(second, launch)
+		if err != nil {
+			t.Fatalf("planStartupPrompt(second, %d): %v", launch, err)
+		}
+		if a.SystemPrompt != role || b.SystemPrompt != role {
+			t.Fatalf("launch %d: system prompts %q and %q, want both the role text %q", launch, a.SystemPrompt, b.SystemPrompt, role)
+		}
+		firstMessage := func(p startupPromptPlan) string {
+			if p.PromptSuffix != "" {
+				return p.PromptSuffix
+			}
+			return p.Nudge
+		}
+		if !strings.Contains(firstMessage(a), "worker-1") || !strings.Contains(firstMessage(b), "worker-2") {
+			t.Fatalf("launch %d: first messages %q and %q, want each to open on its own beacon", launch, firstMessage(a), firstMessage(b))
+		}
 	}
 }
 

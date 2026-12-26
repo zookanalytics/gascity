@@ -1337,9 +1337,10 @@ session_id_flag = "--session-id"
 // TestWorkerHandleAttachStartsDeadSessionWithStartupPrompt pins the
 // `gc session attach` path: with no controller running, a session bead that is
 // still awake but has no runtime is started by Attach itself, through the worker
-// factory's resolved hints. With no session key the launch is a fresh
-// conversation, so the hints must carry the startup prompt and the delivered
-// marker, or the agent comes up without its prompt.
+// factory's resolved hints. With no session key the launch begins a new
+// conversation, so its first message must carry the startup prompt, as the
+// controller's fresh start's does, with the delivered marker, or the agent
+// comes up without its prompt.
 func TestWorkerHandleAttachStartsDeadSessionWithStartupPrompt(t *testing.T) {
 	cityDir := t.TempDir()
 	// After TempDir: cleanups run LIFO, so the memoized events recorder closes
@@ -1419,8 +1420,8 @@ resume_style = "flag"
 	if strings.Contains(start.Command, "--resume") {
 		t.Fatalf("start command = %q, want a fresh launch with no session key", start.Command)
 	}
-	if !strings.Contains(start.Nudge, contractPromptBody) {
-		t.Errorf("start Nudge = %q, want it to carry the startup prompt", abbreviate(start.Nudge))
+	if first := firstMessage(*start); !strings.Contains(first, contractPromptBody) {
+		t.Errorf("start's first message = %q, want it to carry the startup prompt", abbreviate(first))
 	}
 	if got := start.Env[startupPromptDeliveredEnv]; got != "1" {
 		t.Errorf("start Env[%s] = %q, want 1", startupPromptDeliveredEnv, got)
@@ -1929,7 +1930,8 @@ ready_delay_ms = 250
 // ga-vtkhi fix: the `gc session attach` resume path must carry the agent's
 // session_live commands (with templates expanded) into Hints.SessionLive so
 // the recreated tmux runtime re-applies the status-bar/keybinding theme the
-// same way reconciler-started sessions do.
+// same way reconciler-started sessions do. The commands expand with the
+// placeholders a start's do, the session's id included.
 func TestResolvedWorkerRuntimeWithConfigPopulatesSessionLiveOnResume(t *testing.T) {
 	cityDir := t.TempDir()
 	rigDir := t.TempDir()
@@ -1946,7 +1948,7 @@ path = %q
 [[agent]]
 name = "worker"
 provider = "stub"
-session_live = ["theme apply {{.Session}}"]
+session_live = ["theme apply {{.Session}} id={{.SessionID}}"]
 
 [[agent]]
 name = "rig-worker"
@@ -1979,13 +1981,14 @@ command = "/bin/echo"
 		want []string
 	}{
 		{
-			name: "session name template",
+			name: "session name and id template",
 			info: session.Info{
+				ID:          "gc-7",
 				Template:    "worker",
 				AgentName:   "worker",
 				SessionName: "test-city__worker",
 			},
-			want: []string{"theme apply test-city__worker"},
+			want: []string{"theme apply test-city__worker id=gc-7"},
 		},
 		{
 			name: "rig template context",

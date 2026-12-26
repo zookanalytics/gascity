@@ -54,7 +54,7 @@ esac
 // conversation), so its box is dead while the start reads its startup
 // dialogs, and every peek answers exit 66. That is a blank screen, not a
 // failed start: the start returns, the stale-key check finds the box not
-// running, the key is cleared, and the session starts fresh.
+// running, the key is cleared, and the session starts fresh under a new key.
 func TestStaleKeyResumeOnAnExecPackWithNoScreenStartsFresh(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "pack")
@@ -106,11 +106,5 @@ esac
 	if got := strings.Fields(string(starts)); !slices.Equal(got, []string{"fresh", "resumed", "fresh"}) {
 		t.Fatalf("starts %v (ops %s), want fresh, resumed, then fresh again", got, ops())
 	}
-	b, err := store.Get(info.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if key := b.Metadata["session_key"]; key != "" {
-		t.Fatalf("session_key after the fresh start = %q, want it cleared", key)
-	}
+	relaunchKey(t, store, info.ID, info.SessionKey)
 }

@@ -662,6 +662,72 @@ func TestDispatchAllQueuedNudgesHoldsNudgesForKillFencedSession(t *testing.T) {
 	}
 }
 
+// TestDispatchAllQueuedNudgesHoldsNudgesForAStartInFlight pins the order of a
+// start: while a start is launching a session's runtime and has not
+// committed, its row reads creating, and a queued text waits, so it reaches
+// the agent after the launch's own first turn. Once the start commits, the
+// text is delivered.
+func TestDispatchAllQueuedNudgesHoldsNudgesForAStartInFlight(t *testing.T) {
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	clearInheritedCityRoutingEnv(t)
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+
+	store := openNudgeBeadStore(dir)
+	fake := runtime.NewFake()
+	mgr := newSessionManagerWithConfig(dir, store.Store, fake, nil)
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Worker", Command: "codex", WorkDir: dir, Provider: "codex", Hints: runtime.Config{WorkDir: dir}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := mgr.Start(context.Background(), testOperatorIn(t, dir), info.ID, "", runtime.Config{WorkDir: dir}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	fake.Activity = map[string]time.Time{info.SessionName: time.Now().Add(-10 * time.Second)}
+	if err := store.SetMetadataBatch(info.ID, map[string]string{"state": string(session.StateCreating)}); err != nil {
+		t.Fatalf("marking the start in flight: %v", err)
+	}
+	if err := enqueueQueuedNudge(dir, newQueuedNudge("worker", "review the deploy logs", time.Now().Add(-time.Minute))); err != nil {
+		t.Fatalf("enqueueQueuedNudge: %v", err)
+	}
+	dispatch := func() int {
+		t.Helper()
+		snapshot, err := loadSessionBeadSnapshot(store.Store)
+		if err != nil {
+			t.Fatalf("loadSessionBeadSnapshot: %v", err)
+		}
+		delivered, err := dispatchAllQueuedNudges(dir, supervisorCfg(), store.Store, store.Store, fake, snapshot, nil)
+		if err != nil {
+			t.Fatalf("dispatchAllQueuedNudges: %v", err)
+		}
+		return delivered
+	}
+
+	if delivered := dispatch(); delivered != 0 {
+		t.Fatalf("delivered = %d, want 0 while the start is in flight", delivered)
+	}
+	for _, call := range fake.Calls {
+		if call.Method == "Nudge" {
+			t.Fatalf("nudge typed ahead of the launch's first turn: %q", call.Message)
+		}
+	}
+	state, err := nudgequeue.LoadState(dir)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if got := state.DispatchSkips["starting"]; got != 1 {
+		t.Fatalf("DispatchSkips[starting] = %d, want 1 (full map: %#v)", got, state.DispatchSkips)
+	}
+
+	if err := store.SetMetadataBatch(info.ID, map[string]string{"state": string(session.StateActive)}); err != nil {
+		t.Fatalf("committing the start: %v", err)
+	}
+	if delivered := dispatch(); delivered != 1 {
+		t.Fatalf("delivered = %d after the start committed, want 1", delivered)
+	}
+}
+
 // A nudge the runtime refuses because an interaction is pending waits out the
 // retry delay, uncharged, instead of being claimed again by the next
 // dispatcher pass.

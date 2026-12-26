@@ -363,7 +363,7 @@ The normative authoring rules are specified here.
 | `suspended` | bool | Prevents orchestrator startup for the agent. |
 | `pre_start` | array of string | Commands before session creation. |
 | `prompt_template` | string | Prompt template path. Relative paths resolve against the pack directory. |
-| `nudge` | string | Startup nudge text. |
+| `nudge` | string | Opening text that starts a session's first turn, rendered for each session with `session_setup`'s placeholders. |
 | `session` | string | Session transport override. Currently `acp` is the specified non-default value. |
 | `provider` | string | Provider preset name. |
 | `start_command` | string | Provider command override. |

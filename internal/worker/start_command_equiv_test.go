@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -287,5 +288,75 @@ func TestStartCommandWithSessionIDRequiresCommand(t *testing.T) {
 	want := "worker handle configuration is invalid: command is required to start session"
 	if err == nil || err.Error() != want {
 		t.Fatalf("startCommandWithSessionID() error = %v, want %q", err, want)
+	}
+}
+
+// A handle's start marks the hints it hands the session Manager as beginning
+// a conversation (runtime.Config.BeginsConversation) exactly when its start
+// command does not resume the session's own conversation, so the Manager's
+// launch hook reads a start as continuing a conversation exactly when the
+// handle resumes it.
+func TestHandleStartBeginsAConversationExactlyWhenItDoesNotResume(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		resume sessionpkg.ProviderResume
+		meta   map[string]string
+		want   string // the launched command, KEY standing for the row's session key
+		begins bool
+	}{
+		{name: "a first start under the stored key", resume: sessionpkg.ProviderResume{SessionIDFlag: "--session-id"}, want: "mycmd --session-id KEY", begins: true},
+		{name: "a resume by flag", resume: sessionpkg.ProviderResume{ResumeFlag: "--resume", SessionIDFlag: "--session-id"}, meta: map[string]string{"started_config_hash": "h"}, want: "mycmd --resume KEY"},
+		{name: "a resume by command", resume: sessionpkg.ProviderResume{ResumeCommand: "mycmd resume {{.SessionKey}}"}, meta: map[string]string{"started_config_hash": "h", "session_key": "k-1"}, want: "mycmd resume KEY"},
+		{name: "a start with no way to resume", resume: sessionpkg.ProviderResume{SessionIDFlag: "--session-id"}, meta: map[string]string{"started_config_hash": "h"}, want: "mycmd", begins: true},
+		{name: "a start whose key was cleared", resume: sessionpkg.ProviderResume{ResumeFlag: "--resume"}, meta: map[string]string{"started_config_hash": "h", "session_key": ""}, want: "mycmd", begins: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			store := beads.NewMemStore()
+			sp := runtime.NewFake()
+			var begins []bool
+			manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(cityPath),
+				sessionpkg.WithStaleKeyDetectionWaiter(func(context.Context, string) error { return nil }),
+				sessionpkg.WithLaunchHints(func(_ context.Context, _ sessionpkg.Info, _ sessionpkg.PersistedResponse, hints runtime.Config) (runtime.Config, error) {
+					begins = append(begins, hints.BeginsConversation)
+					return hints, nil
+				}))
+			info, err := manager.CreateSession(context.Background(), sessionpkg.CreateOptions{BeadOnly: true, Template: "worker", Command: "mycmd", WorkDir: t.TempDir(), Provider: "legacy-provider", Resume: tc.resume})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			for k, v := range tc.meta {
+				if err := store.SetMetadata(info.ID, k, v); err != nil {
+					t.Fatalf("SetMetadata(%s): %v", k, err)
+				}
+			}
+			handle, err := NewSessionHandle(SessionHandleConfig{Manager: manager, Session: SessionSpec{ID: info.ID, Template: "worker", Command: "mycmd", Provider: "legacy-provider", Resume: tc.resume}})
+			if err != nil {
+				t.Fatalf("NewSessionHandle: %v", err)
+			}
+			city, err := sessionpkg.NewCityDir(cityPath)
+			if err != nil {
+				t.Fatalf("NewCityDir: %v", err)
+			}
+			if err := handle.Start(context.Background(), sessionpkg.Actor{Kind: sessionpkg.ActorOperator, City: city}); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			b, err := store.Get(info.ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			launched := ""
+			for _, call := range sp.Calls {
+				if call.Method == "Start" {
+					launched = call.Config.Command
+				}
+			}
+			if want := strings.ReplaceAll(tc.want, "KEY", b.Metadata["session_key"]); launched != want {
+				t.Errorf("launched %q, want %q", launched, want)
+			}
+			if len(begins) != 1 || begins[0] != tc.begins {
+				t.Errorf("launch hook saw BeginsConversation %v, want [%t]", begins, tc.begins)
+			}
+		})
 	}
 }

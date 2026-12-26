@@ -7492,6 +7492,25 @@ type claimedWorkProbe func(info sessionpkg.Info) (bool, error)
 type dispatchOptionSources struct {
 	trigger     warmClaimTriggerResolver
 	claimedWork claimedWorkProbe
+	// openWork reads live whether open or in-progress work is assigned to a
+	// session (liveOpenWorkProbe): a resume for a caller's wake types nothing
+	// only when it answers no.
+	openWork openWorkProbe
+}
+
+// openWorkProbe reports whether open or in-progress work is assigned to the
+// session described by info, read live.
+type openWorkProbe func(info sessionpkg.Info) (bool, error)
+
+// liveOpenWorkProbe is an openWorkProbe over sw's legs, which reads the
+// session's assigned work afresh (SeatWork.fresh) at each call, so a routing
+// written before a caller's wake is seen even when the pass's work snapshot
+// predates it.
+func liveOpenWorkProbe(sw *SeatWork) openWorkProbe {
+	return func(info sessionpkg.Info) (bool, error) {
+		cfg := sw.Legs().cfg
+		return sessionHasOpenAssignedWorkForConfigInfo(sw.fresh(releaseScope(info, cfg)), info)
+	}
 }
 
 // reconcileDispatchOptionSources returns the dispatch option sources a reconcile

@@ -4057,14 +4057,18 @@ type Agent struct {
 	// declares — in pack.toml or in agents/<name>/agent.toml alike. Paths
 	// prefixed with "//" resolve against the city root.
 	PromptTemplate string `toml:"prompt_template,omitempty"`
-	// Nudge is text typed into the agent's session after startup.
-	// Used for CLI agents that don't accept command-line prompts. Claim
-	// recovery never re-sends it: when a pool session's work stays unclaimed
-	// or unstarted past the 90-second recovery grace period, the controller
-	// sends its own built-in "gc hook --claim" instruction instead, whatever
-	// Nudge says. The legacy continuation-claim and unstarted-claim backstops
-	// still nudge only agents whose Nudge is non-empty; an empty or
-	// whitespace-only Nudge leaves those two silent.
+	// Nudge is the agent's opening text. docs/guides/what-an-agent-reads.md
+	// says which starts send it and in what order. It is a template rendered
+	// for each session with session_setup's placeholders, so a session's own
+	// details belong here and not in prompt_template, whose text every session
+	// of the agent shares. Text with no template action is typed as written,
+	// and text that fails to render fails the agent's start. Claim recovery
+	// never re-sends it: when a pool session's work stays unclaimed or
+	// unstarted past the 90-second recovery grace period, the controller sends
+	// its own built-in "gc hook --claim" instruction instead, whatever Nudge
+	// says. The legacy continuation-claim and unstarted-claim backstops still
+	// nudge only agents whose Nudge is non-empty; an empty or whitespace-only
+	// Nudge leaves those two silent.
 	Nudge string `toml:"nudge,omitempty"`
 	// Session overrides the session transport for this agent.
 	// "" (default) uses the city-level session provider (typically tmux).
@@ -4270,8 +4274,9 @@ type Agent struct {
 	HooksInstalled *bool `toml:"hooks_installed,omitempty"`
 	// SessionSetup is a list of shell commands run after session creation.
 	// Each command is a template string supporting placeholders:
-	// {{.Session}}, {{.Agent}}, {{.AgentBase}}, {{.Rig}}, {{.RigRoot}},
-	// {{.CityRoot}}, {{.CityName}}, {{.WorkDir}}, {{.DefaultBranch}}.
+	// {{.Session}}, {{.SessionID}}, {{.Agent}}, {{.AgentBase}}, {{.Rig}},
+	// {{.RigRoot}}, {{.CityRoot}}, {{.CityName}}, {{.WorkDir}},
+	// {{.ConfigDir}}, {{.DefaultBranch}}.
 	// {{.DefaultBranch}} is the rig's configured default_branch (empty for
 	// city-scoped agents and rigs that record none); it is never probed from
 	// git, so scripts should keep their own origin/HEAD fallback.

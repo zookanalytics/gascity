@@ -5806,7 +5806,7 @@ func providerSawStop(sp *runtime.Fake, name string) bool {
 
 // PR #203 — When ensureRunning resumes with --resume <key> and the
 // process dies immediately (stale session key), it should clear the key and
-// retry fresh without the --resume flag.
+// retry fresh without the --resume flag, under a new key.
 func TestEnsureRunning_RetriesWithoutStaleSessionKey(t *testing.T) {
 	store := beads.NewMemStore()
 	base := runtime.NewFake()
@@ -5847,10 +5847,7 @@ func TestEnsureRunning_RetriesWithoutStaleSessionKey(t *testing.T) {
 		t.Fatal("session should be running after fresh retry")
 	}
 
-	b, _ = store.Get(info.ID)
-	if b.Metadata["session_key"] != "" {
-		t.Errorf("session_key should be cleared after stale key retry, got %q", b.Metadata["session_key"])
-	}
+	relaunchKey(t, store, info.ID, sessionKey)
 }
 
 // TestEnsureRunning_StaleKeyRetryAlsoFails verifies that when the stale-key
@@ -5883,16 +5880,14 @@ func TestEnsureRunning_StaleKeyRetryAlsoFails(t *testing.T) {
 	}
 
 	sp.callCount = 0
-	resumeCmd := "claude --dangerously --resume " + b.Metadata["session_key"]
+	stale := b.Metadata["session_key"]
+	resumeCmd := "claude --dangerously --resume " + stale
 	_, err = mgr.Send(context.Background(), testActor(mgr, ActorOperator), info.ID, "hello", resumeCmd, runtime.Config{WorkDir: "/tmp"})
 
 	if err == nil {
 		t.Fatal("Send should fail when both stale-key resume and fresh retry fail")
 	}
-	b, _ = store.Get(info.ID)
-	if b.Metadata["session_key"] != "" {
-		t.Errorf("session_key should be cleared even on retry failure, got %q", b.Metadata["session_key"])
-	}
+	relaunchKey(t, store, info.ID, stale)
 }
 
 func TestEnsureRunning_StaleKeyDetectionWaitHonorsContextCancellation(t *testing.T) {
@@ -6055,10 +6050,8 @@ func TestEnsureRunning_RetriesAfterStartupDeathError(t *testing.T) {
 		t.Fatal("session should be running after fresh retry")
 	}
 
+	relaunchKey(t, store, info.ID, sessionKey)
 	b, _ = store.Get(info.ID)
-	if b.Metadata["session_key"] != "" {
-		t.Errorf("session_key should be cleared after startup-death retry, got %q", b.Metadata["session_key"])
-	}
 	if b.Metadata["started_config_hash"] != "" {
 		t.Errorf("started_config_hash should be cleared after startup-death retry, got %q", b.Metadata["started_config_hash"])
 	}
@@ -6096,7 +6089,8 @@ func TestEnsureRunning_StartupDeathWithoutStrippableResumeRecovers(t *testing.T)
 	if err != nil {
 		t.Fatalf("Get bead: %v", err)
 	}
-	if b.Metadata["session_key"] == "" {
+	stale := b.Metadata["session_key"]
+	if stale == "" {
 		t.Fatal("expected session_key in bead metadata after Create with ResumeFlag")
 	}
 
@@ -6117,10 +6111,8 @@ func TestEnsureRunning_StartupDeathWithoutStrippableResumeRecovers(t *testing.T)
 		t.Fatal("session should be running after no-strippable-key fresh retry")
 	}
 
+	relaunchKey(t, store, info.ID, stale)
 	b, _ = store.Get(info.ID)
-	if b.Metadata["session_key"] != "" {
-		t.Errorf("session_key should be cleared after startup-death fallback, got %q", b.Metadata["session_key"])
-	}
 	if b.Metadata["started_config_hash"] != "" {
 		t.Errorf("started_config_hash should be cleared after startup-death fallback, got %q", b.Metadata["started_config_hash"])
 	}
@@ -6174,10 +6166,8 @@ func TestEnsureRunning_RetriesWhenResumeKeyDiverged(t *testing.T) {
 		t.Fatal("session should be running after diverged-key fresh retry")
 	}
 
+	relaunchKey(t, store, info.ID, "key-B-current")
 	b, _ := store.Get(info.ID)
-	if b.Metadata["session_key"] != "" {
-		t.Errorf("session_key should be cleared after diverged-key retry, got %q", b.Metadata["session_key"])
-	}
 	if b.Metadata["continuation_reset_pending"] != "true" {
 		t.Errorf("continuation_reset_pending should be set after diverged-key retry, got %q", b.Metadata["continuation_reset_pending"])
 	}
@@ -6223,7 +6213,7 @@ func TestEnsureRunning_RetriesWhenResumeKeyDivergedKeepsEarlierResumeText(t *tes
 	if retryCommand == "" {
 		t.Fatalf("fresh retry Start call not recorded: %#v", base.Calls)
 	}
-	want := `claude --label "--resume keep-me"`
+	want := `claude --label "--resume keep-me" --session-id ` + relaunchKey(t, store, info.ID, "key-B-current")
 	if retryCommand != want {
 		t.Fatalf("fresh retry command = %q, want %q", retryCommand, want)
 	}
@@ -6269,7 +6259,7 @@ func TestEnsureRunning_RetriesExplicitResumeCommandWhenResumeKeyDiverged(t *test
 	if retryCommand == "" {
 		t.Fatalf("fresh retry Start call not recorded: %#v", base.Calls)
 	}
-	if want := "claude --dangerously-skip-permissions"; retryCommand != want {
+	if want := "claude --dangerously-skip-permissions --session-id " + relaunchKey(t, store, info.ID, "key-B-current"); retryCommand != want {
 		t.Fatalf("fresh retry command = %q, want %q", retryCommand, want)
 	}
 }
@@ -6326,7 +6316,7 @@ func TestEnsureRunning_RetriesWhenSessionIDKeyDiverged(t *testing.T) {
 	if retryCommand == "" {
 		t.Fatalf("fresh retry Start call not recorded: %#v", base.Calls)
 	}
-	if want := "claude --dangerously-skip-permissions"; retryCommand != want {
+	if want := "claude --dangerously-skip-permissions --session-id " + relaunchKey(t, store, info.ID, "key-B-current"); retryCommand != want {
 		t.Fatalf("fresh retry command = %q, want %q (diverged --session-id must be stripped)", retryCommand, want)
 	}
 }

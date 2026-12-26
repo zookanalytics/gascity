@@ -198,7 +198,7 @@ func relaunchCall(ctx context.Context, c txCaps, p relaunchPlan) (relaunched, er
 	launch, err := launchWorkDirChoiceOf(c.reads, p.w, p.row, p.tp)
 	var prepared *preparedStart
 	if err == nil {
-		prepared, err = prepareRow(c.reads, p.w, p.row, p.tp, launch, transcriptIn(p.w, p.row, p.tp, launch.dir))
+		prepared, err = prepareRow(c.reads, p.w, p.row, p.tp, launch, transcriptIn(p.w, p.row, p.tp, launch.dir), false)
 	}
 	switch {
 	case err != nil:

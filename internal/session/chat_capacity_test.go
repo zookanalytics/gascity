@@ -314,7 +314,8 @@ func TestCommittedConversationImmediateExitReportsUnreadablePane(t *testing.T) {
 
 // An always-named session's first start has a preallocated key but no
 // committed conversation, so a startup death still takes the stale-key
-// recovery: clear the key and relaunch fresh once.
+// recovery: clear the key and relaunch fresh once, a Manager start's
+// relaunch under a new key of its own.
 func TestAlwaysNamedFirstStartStillRetriesFresh(t *testing.T) {
 	for _, runtimeOnly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("runtimeOnly=%t", runtimeOnly), func(t *testing.T) {
@@ -336,8 +337,12 @@ func TestAlwaysNamedFirstStartStillRetriesFresh(t *testing.T) {
 			if getErr != nil {
 				t.Fatalf("Get bead: %v", getErr)
 			}
-			if got := b.Metadata["session_key"]; got != "" {
-				t.Errorf("session_key = %q, want cleared by the stale-key recovery", got)
+			if runtimeOnly {
+				if got := b.Metadata["session_key"]; got != "" {
+					t.Errorf("session_key = %q, want cleared by the stale-key recovery", got)
+				}
+			} else {
+				relaunchKey(t, store, id, capacityTestSessionKey)
 			}
 			if got := b.Metadata["continuation_reset_pending"]; got != "true" {
 				t.Errorf("continuation_reset_pending = %q, want true", got)

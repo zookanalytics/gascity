@@ -507,6 +507,7 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 			if budgetErr != nil {
 				return 1, budget
 			}
+			reportPromptSessionValues(cityPath, cityName, cfg, &a, resolved, stderr)
 		}
 		injection := primeHookContextSuffix(cityPath, sessionStart, stepLookup, hookMode, hookContext, stderr, consumeHandoff)
 		writePrimePromptWithFormat(stdout, cityName, ctx.AgentName, rendered.Text, hookMode, hookFormat, suppressHookPrompt, injection.text, injection.afterDelivery)
