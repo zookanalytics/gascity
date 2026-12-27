@@ -189,8 +189,8 @@ func sessionOwnWorkDirs(info sessionpkg.Info) []string {
 // session to build the active-session set, start preparation reads it to find
 // the session working in a task work_dir (preparedTaskWorkDirOwner), and the
 // worker_dir auto-prune lists it for each open session by the session's id
-// (openSessionWorkDirs), so the prune of a closed session drops that session's
-// own entries alone.
+// (sessionRecordWorkDirs), so the prune of a closed session drops that
+// session's own entries alone.
 func sessionRecordedWorktreeDirs(info sessionpkg.Info) []string {
 	return append(sessionOwnWorkDirs(info), info.LaunchTaskWorkDir)
 }
