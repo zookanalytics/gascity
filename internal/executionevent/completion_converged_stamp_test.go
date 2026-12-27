@@ -6,6 +6,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/events"
 )
 
@@ -157,15 +158,16 @@ func TestCompletionBackstopFreshBackstopDoesNotStampAnEmptyStepListing(t *testin
 	}
 }
 
-// TestCompletionBackstopStartupSweepRevisitsAndClearsStaleStamps: the stamp is
-// a cadence optimization, not a terminal verdict — the per-boot startup sweep
-// re-examines stamped roots and clears a stamp whose root can still emit (a
-// hand-reopened and re-closed step), so a wrong stamp is bounded by one boot.
-func TestCompletionBackstopStartupSweepRevisitsAndClearsStaleStamps(t *testing.T) {
+// seedStaleStampedRoot converges and stamps one closed root, then performs
+// incident surgery on it: its step is hand-reopened and re-closed under a NEW
+// session id, a new emittable fact key the journal lacks. It returns the
+// backing store, the journal, the root ID and the step ID.
+func seedStaleStampedRoot(t *testing.T) (beads.Store, *events.Fake, string, string) {
+	t.Helper()
 	backing, rootIDs, stepIDs := closedCompletionCorpus(t, 1)
 	journal := events.NewFake()
 	stores := []beads.GraphStore{{Store: backing}}
-
+	// First sweep emits the facts; the second reads them back and stamps.
 	for range 2 {
 		(&CompletionBackstop{}).Pass(journal, stores, "execution-reconcile")
 	}
@@ -173,9 +175,6 @@ func TestCompletionBackstopStartupSweepRevisitsAndClearsStaleStamps(t *testing.T
 	if err != nil || root.Metadata[beadmeta.CompletionFactsConvergedMetadataKey] == "" {
 		t.Fatalf("seed stamping failed: %v", err)
 	}
-
-	// Incident surgery: a step is hand-reopened and re-closes under a NEW
-	// session id — a new emittable fact key the delta lane never hears about.
 	open, closed := "open", "closed"
 	if err := backing.Update(stepIDs[0], beads.UpdateOpts{Status: &open}); err != nil {
 		t.Fatal(err)
@@ -186,24 +185,91 @@ func TestCompletionBackstopStartupSweepRevisitsAndClearsStaleStamps(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return backing, journal, rootIDs[0], stepIDs[0]
+}
 
-	// Cadence sweeps skip the stamped root: the fact stays owed.
-	cadence := &CompletionBackstop{}
-	if r := cadence.Pass(journal, stores, "execution-reconcile"); r.Emitted != 0 || r.RootsSkippedConverged != 1 {
-		t.Fatalf("cadence sweep = %+v, want the stamped root skipped", r)
-	}
+// TestCompletionBackstopStaleStampHealsByDeltaPassOrOperatorClear pins the
+// stamp's contract: it is terminal while the root stays closed, so a sweep of
+// any reason skips a closed, stamped root even when step surgery left a fact
+// owed. That residual is healed by the delta pass when an observed event names
+// the root, or by an operator clearing the stamp.
+func TestCompletionBackstopStaleStampHealsByDeltaPassOrOperatorClear(t *testing.T) {
+	t.Run("sweep skips the closed stamped root", func(t *testing.T) {
+		backing, journal, rootID, _ := seedStaleStampedRoot(t)
+		stores := []beads.GraphStore{{Store: backing}}
+		if r := (&CompletionBackstop{}).Pass(journal, stores, "execution-reconcile"); r.Emitted != 0 || r.RootsSkippedConverged != 1 || r.RootsVisited != 0 {
+			t.Fatalf("sweep = %+v, want the closed, stamped root skipped", r)
+		}
+		root, err := backing.Get(rootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if root.Metadata[beadmeta.CompletionFactsConvergedMetadataKey] == "" {
+			t.Fatal("a sweep cleared the stamp of a root it skipped")
+		}
+	})
 
-	// The startup sweep revisits, emits the owed fact, and CLEARS the stamp.
-	startup := &CompletionBackstop{VisitStamped: true}
-	if r := startup.Pass(journal, stores, "execution-reconcile"); r.Emitted != 1 || r.RootsSkippedConverged != 0 {
-		t.Fatalf("startup sweep = %+v, want the owed fact emitted", r)
-	}
-	after, err := backing.Get(rootIDs[0])
+	t.Run("delta", func(t *testing.T) {
+		backing, journal, rootID, stepID := seedStaleStampedRoot(t)
+		stores := []beads.GraphStore{{Store: backing}}
+		// The controller hands the delta pass a root an observed bead.closed or
+		// execution.step_* event names, stamped or not.
+		if emitted := (&CompletedFactIndex{}).ReconcileRoots(journal, stores, []string{rootID}, "execution-reconcile"); emitted != 1 {
+			t.Fatalf("delta pass emitted %d fact(s), want the owed one", emitted)
+		}
+		assertResurrectedFact(t, journal, stepID)
+		assertNotStamped(t, backing, rootID, "the delta pass emitted for a stamped root but left its stale stamp")
+		assertSweepRestamps(t, backing, journal, rootID)
+	})
+
+	t.Run("operator", func(t *testing.T) {
+		backing, journal, rootID, stepID := seedStaleStampedRoot(t)
+		stores := []beads.GraphStore{{Store: backing}}
+		// gc bd update <root> --unset-metadata gc.completion_facts_converged
+		if err := backing.SetMetadata(rootID, beadmeta.CompletionFactsConvergedMetadataKey, ""); err != nil {
+			t.Fatal(err)
+		}
+		if r := (&CompletionBackstop{}).Pass(journal, stores, "execution-reconcile"); r.Emitted != 1 || r.RootsVisited != 1 {
+			t.Fatalf("sweep after the operator clear = %+v, want the root visited and the owed fact emitted", r)
+		}
+		assertResurrectedFact(t, journal, stepID)
+		assertSweepRestamps(t, backing, journal, rootID)
+	})
+}
+
+// assertResurrectedFact fails unless the journal holds exactly one completion
+// fact for stepID under the re-closed session.
+func assertResurrectedFact(t *testing.T, journal events.Provider, stepID string) {
+	t.Helper()
+	facts, err := journal.List(events.Filter{Type: events.ExecutionStepCompleted, Subject: stepID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.Metadata[beadmeta.CompletionFactsConvergedMetadataKey] != "" {
-		t.Fatal("the startup sweep left a STALE stamp on a root it just emitted for")
+	resurrected := 0
+	for _, fact := range facts {
+		if fact.SessionID == "gcs-resurrected" {
+			resurrected++
+		}
+	}
+	if resurrected != 1 {
+		t.Fatalf("completion facts for %s = %#v, want exactly one under session gcs-resurrected", stepID, facts)
+	}
+}
+
+// assertSweepRestamps runs one sweep once the owed fact reads back from the
+// journal and fails unless it emits nothing and re-stamps rootID.
+func assertSweepRestamps(t *testing.T, backing beads.Store, journal events.Provider, rootID string) {
+	t.Helper()
+	stores := []beads.GraphStore{{Store: backing}}
+	if r := (&CompletionBackstop{}).Pass(journal, stores, "execution-reconcile"); r.Emitted != 0 || r.RootsVisited != 1 {
+		t.Fatalf("verifying sweep = %+v, want the root visited with nothing emitted", r)
+	}
+	root, err := backing.Get(rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.Metadata[beadmeta.CompletionFactsConvergedMetadataKey] == "" {
+		t.Fatal("the verifying sweep did not re-stamp the healed root")
 	}
 }
 
@@ -216,8 +282,8 @@ func TestCompletionBackstopStartupSweepRevisitsAndClearsStaleStamps(t *testing.T
 // closed (workflow re-drive/retry). Neither the stamp branch (needs !stamped)
 // nor the OLD clear branch (no root.Status term) fired for that shape, and the
 // cadence filter skipped the still-stamped root outright — so the stamp survived
-// for the rest of the process lifetime AND across reboots. Both the cadence
-// sweep and the startup sweep must revisit the reopened root and clear its stamp.
+// for the rest of the process lifetime AND across reboots. Every sweep must
+// revisit the reopened root and clear its stamp.
 func TestCompletionBackstopClearsStampWhenStampedRootReopens(t *testing.T) {
 	// seedReopenedStampedRoot returns a store whose single root has been stamped
 	// converged and then reopened with every step row still closed. It returns
@@ -258,19 +324,6 @@ func TestCompletionBackstopClearsStampWhenStampedRootReopens(t *testing.T) {
 			t.Fatalf("cadence sweep = %+v, want the reopened root VISITED, not skipped as converged", r)
 		}
 		assertNotStamped(t, backing, rootID, "a cadence sweep left a STALE stamp on a reopened root; the backstop now permanently skips it")
-	})
-
-	t.Run("startup sweep heals a reopened stamped root", func(t *testing.T) {
-		backing, journal, rootID := seedReopenedStampedRoot(t)
-		stores := []beads.GraphStore{{Store: backing}}
-		r := (&CompletionBackstop{VisitStamped: true}).Pass(journal, stores, "execution-reconcile")
-		if r.Emitted != 0 {
-			t.Fatalf("startup sweep = %+v, want no re-emit (facts already confirmed)", r)
-		}
-		if r.RootsSkippedConverged != 0 || r.RootsVisited != 1 {
-			t.Fatalf("startup sweep = %+v, want the reopened root visited", r)
-		}
-		assertNotStamped(t, backing, rootID, "the startup sweep left a STALE stamp on a reopened root")
 	})
 }
 
@@ -422,9 +475,9 @@ var stepLessRootShapes = []struct {
 // TestCompletionBackstopConvergesAClosedRootWithNoSteps: a closed root whose
 // listing holds no step rows has no completion fact to emit, now or later. One
 // empty listing cannot tell it from a wedged store, so the root converges when
-// the next sweep of the same backstop lists it empty too. From then on the
-// hourly sweep skips it, and a startup sweep or a delta pass that lists it
-// empty again keeps the stamp: an empty answer is no evidence against it.
+// the next sweep of the same backstop lists it empty too. From then on every
+// sweep skips it, a restart's first sweep included, and a delta pass that lists
+// it empty again keeps the stamp: an empty answer is no evidence against it.
 func TestCompletionBackstopConvergesAClosedRootWithNoSteps(t *testing.T) {
 	for _, shape := range stepLessRootShapes {
 		t.Run(shape.name, func(t *testing.T) {
@@ -454,12 +507,15 @@ func TestCompletionBackstopConvergesAClosedRootWithNoSteps(t *testing.T) {
 				t.Fatalf("third sweep issued %d step listing(s) for a converged root, want 0", store.stepLists-stepLists)
 			}
 
-			// A reboot starts a fresh backstop, and its first sweep re-examines
-			// stamped roots.
-			if r := (&CompletionBackstop{VisitStamped: true}).Pass(journal, stores, "execution-reconcile"); r.RootsVisited != 1 {
-				t.Fatalf("startup sweep = %+v, want the stamped root re-examined", r)
+			// A restart starts a fresh backstop, and its first sweep skips the
+			// converged root as every other sweep does.
+			if r := (&CompletionBackstop{}).Pass(journal, stores, "execution-reconcile"); r.RootsVisited != 0 || r.RootsSkippedConverged != 1 {
+				t.Fatalf("first sweep after a restart = %+v, want the converged root skipped", r)
 			}
-			assertStamped(t, backing, rootID, "the startup sweep cleared the stamp on an empty listing, so every hourly sweep re-reads the root again")
+			if store.stepLists != stepLists {
+				t.Fatalf("the first sweep after a restart issued %d step listing(s) for a converged root, want 0", store.stepLists-stepLists)
+			}
+			assertStamped(t, backing, rootID, "a sweep cleared the stamp of a root it skipped")
 
 			var delta CompletedFactIndex
 			delta.ReconcileRoots(journal, stores, []string{rootID}, "execution-reconcile")
@@ -507,30 +563,109 @@ func TestCompletionBackstopNeverStampsARootWithStepsFromOneEmptyListing(t *testi
 	}
 }
 
-// TestCompletionBackstopStartupSweepHealsAStampFromATwoSweepWedge: empty
-// listings on two consecutive sweeps stamp a closed root, which is wrong when a
-// wedge outlasted both sweeps and the root's step still owes its fact. The
-// cadence sweep then skips the root. The next startup sweep that gets a healthy
-// listing emits the owed fact and clears the stamp, the same one-boot bound
-// every stale stamp has.
-func TestCompletionBackstopStartupSweepHealsAStampFromATwoSweepWedge(t *testing.T) {
+// seedTwoSweepWedgeStamp returns a closed root whose one closed step still owes
+// its completion fact, stamped by one backstop's two consecutive sweeps while
+// the store answered every step listing empty. The returned store answers them
+// again.
+func seedTwoSweepWedgeStamp(t *testing.T) (beads.Store, *events.Fake, string) {
+	t.Helper()
 	backing, rootIDs, _ := closedCompletionCorpus(t, 1)
-	store := &wedgedStepListingStore{Store: backing, wedged: true}
+	wedged := &wedgedStepListingStore{Store: backing, wedged: true}
 	journal := events.NewFake()
-	stores := []beads.GraphStore{{Store: store}}
 	backstop := &CompletionBackstop{}
-
 	for range 2 {
-		backstop.Pass(journal, stores, "execution-reconcile")
+		backstop.Pass(journal, []beads.GraphStore{{Store: wedged}}, "execution-reconcile")
 	}
 	assertStamped(t, backing, rootIDs[0], "seed: two wedged sweeps")
+	return backing, journal, rootIDs[0]
+}
 
-	store.wedged = false
-	if r := backstop.Pass(journal, stores, "execution-reconcile"); r.Emitted != 0 || r.RootsSkippedConverged != 1 {
-		t.Fatalf("cadence sweep = %+v, want the stamped root skipped", r)
+// TestCompletionBackstopTwoSweepWedgeStampHealsByDeltaPassOrStampClear: empty
+// listings on two consecutive sweeps stamp a closed root, which is wrong when a
+// wedge outlasted both sweeps and the root's step still owes its fact. No sweep
+// re-checks a closed, stamped root, a restart's first sweep included, so the
+// stamp stands once the store answers again. It heals as any stale stamp does:
+// by the delta pass when an observed event names the root, or by clearing the
+// stamp.
+func TestCompletionBackstopTwoSweepWedgeStampHealsByDeltaPassOrStampClear(t *testing.T) {
+	t.Run("a restart's first sweep skips the stamped root", func(t *testing.T) {
+		backing, journal, rootID := seedTwoSweepWedgeStamp(t)
+		store := &sweepCountingGraphStore{Store: backing}
+		if r := (&CompletionBackstop{}).Pass(journal, []beads.GraphStore{{Store: store}}, "execution-reconcile"); r.Emitted != 0 || r.RootsVisited != 0 || r.RootsSkippedConverged != 1 {
+			t.Fatalf("first sweep after a restart = %+v, want the stamped root skipped with nothing emitted", r)
+		}
+		if store.stepLists != 0 {
+			t.Fatalf("the first sweep after a restart issued %d step listing(s) for the stamped root, want 0", store.stepLists)
+		}
+		assertStamped(t, backing, rootID, "a sweep cleared the stamp of a root it skipped")
+	})
+
+	t.Run("delta", func(t *testing.T) {
+		backing, journal, rootID := seedTwoSweepWedgeStamp(t)
+		stores := []beads.GraphStore{{Store: backing}}
+		if emitted := (&CompletedFactIndex{}).ReconcileRoots(journal, stores, []string{rootID}, "execution-reconcile"); emitted != 1 {
+			t.Fatalf("delta pass emitted %d fact(s), want the owed one", emitted)
+		}
+		assertNotStamped(t, backing, rootID, "the delta pass emitted for a stamped root but left its stamp")
+		assertSweepRestamps(t, backing, journal, rootID)
+	})
+
+	t.Run("stamp clear", func(t *testing.T) {
+		backing, journal, rootID := seedTwoSweepWedgeStamp(t)
+		stores := []beads.GraphStore{{Store: backing}}
+		// gc bd update <root> --unset-metadata gc.completion_facts_converged
+		if err := backing.SetMetadata(rootID, beadmeta.CompletionFactsConvergedMetadataKey, ""); err != nil {
+			t.Fatal(err)
+		}
+		if r := (&CompletionBackstop{}).Pass(journal, stores, "execution-reconcile"); r.Emitted != 1 || r.RootsVisited != 1 {
+			t.Fatalf("sweep after the stamp clear = %+v, want the root visited and the owed fact emitted", r)
+		}
+		assertSweepRestamps(t, backing, journal, rootID)
+	})
+}
+
+// TestCompletionBackstopRestartSweepLeavesConvergedRootsUntouched: a city start
+// runs its first sweep on a fresh backstop, whatever the sweep's reason. Over
+// closed, stamped roots that sweep lists the roots and nothing more. It lists no
+// root's steps, emits no completion fact and makes no store write, even when its
+// journal no longer holds the roots' facts, as when they closed before the
+// journal's retained window.
+func TestCompletionBackstopRestartSweepLeavesConvergedRootsUntouched(t *testing.T) {
+	const n = 3
+	backing, rootIDs, _ := closedCompletionCorpus(t, n)
+	converging := &CompletionBackstop{}
+	journal := events.NewFake()
+	// The first sweep emits every fact, and the second reads them back and stamps.
+	for range 2 {
+		converging.Pass(journal, []beads.GraphStore{{Store: backing}}, "execution-reconcile")
 	}
-	if r := (&CompletionBackstop{VisitStamped: true}).Pass(journal, stores, "execution-reconcile"); r.Emitted != 1 {
-		t.Fatalf("startup sweep = %+v, want the owed fact emitted", r)
+	for _, id := range rootIDs {
+		assertStamped(t, backing, id, "seed: two sweeps")
 	}
-	assertNotStamped(t, backing, rootIDs[0], "the startup sweep left a stamp on a root it just emitted for")
+
+	retained := events.NewFake()
+	recorder := beadstest.NewOpRecordingStore(backing)
+	r := (&CompletionBackstop{}).Pass(retained, []beads.GraphStore{{Store: recorder}}, "execution-reconcile")
+	if !r.SweepComplete || r.RootsVisited != 0 || r.RootsSkippedConverged != n || r.Emitted != 0 {
+		t.Errorf("first sweep after a restart = %+v, want %d converged roots skipped and nothing visited or emitted", r, n)
+	}
+	for _, op := range recorder.Ops() {
+		switch op.Kind {
+		case beadstest.OpList:
+			if root := op.Query.Metadata[beadmeta.RootBeadIDMetadataKey]; root != "" {
+				t.Errorf("the first sweep after a restart listed the steps of converged root %s", root)
+			}
+		case beadstest.OpGet, beadstest.OpReady, beadstest.OpGetLocalString, beadstest.OpPing,
+			beadstest.OpDepList, beadstest.OpDepListBatch, beadstest.OpDepMetadata:
+		default:
+			t.Errorf("the first sweep after a restart made a %s write to bead %q", op.Kind, op.ID)
+		}
+	}
+	recorded, err := retained.List(events.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recorded) != 0 {
+		t.Fatalf("the first sweep after a restart recorded %d event(s), want none", len(recorded))
+	}
 }
