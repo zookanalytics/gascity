@@ -2910,26 +2910,27 @@ go_test(
         "//conditions:default": 32,
     }),
     # The compile and the nogo check of this package's test build each take
-    # most of a 16 GB host (on GitHub's runner the compile reached 13.3 GB
-    # resident and nogo 9.6 GB), and `bazel test //...` builds the pair three
-    # times: here, under gc_productmetrics_testhook_test's tag, and for
-    # darwin in //tools/darwincheck:darwin_check_test. rules_go books no
-    # memory for them, so where Bazel executes actions on its own host it
-    # runs them together, and two at once exhaust a 16 GB host. This tag makes
-    # every action of the target book 14 GB, the largest peak seen rounded
-    # up, in each of those builds, so Bazel keeps two of them apart wherever
-    # its memory budget (by default 0.67 of RAM) cannot hold both. Too low a
-    # value lets two of them meet on a host that cannot hold both. Too high a
-    # value only makes them wait longer for room, and where the budget is
-    # smaller than the booking, for an idle host. Bazel starts an action
-    # booked beyond its whole budget only while
+    # most of a 16 GB host, and `bazel test //...` builds the pair three times:
+    # here, under gc_productmetrics_testhook_test's tag, and for darwin in
+    # //tools/darwincheck:darwin_check_test. On GitHub's runner the compile
+    # peaked at 10.1 GB resident and nogo at 10.0 GB, under the Go memory limit
+    # that third_party/patches/rules_go_gomemlimit.patch gives every rules_go
+    # action. rules_go books no memory for them, so where Bazel executes
+    # actions on its own host it runs them together, and two at once exhaust a
+    # 16 GB host. This tag makes every action of the target book 11 GB, the
+    # largest peak seen rounded up, in each of those builds, so Bazel keeps two
+    # of them apart wherever its memory budget (by default 0.67 of RAM) cannot
+    # hold both. Too low a value lets two of them meet on a host that cannot
+    # hold both. Too high a value only makes them wait longer for room, and
+    # where the budget is smaller than the booking, for an idle host. Bazel
+    # starts an action booked beyond its whole budget only while
     # --allow_one_action_on_resource_unavailable is on, as it is by default.
     # With it off, these actions fail on such a host, GitHub's 16 GB runner
-    # among them, with an error that names the flag. .bazelrc takes the
-    # booking off the test shards, which need far less, and
+    # among them, with an error that names the flag. .bazelrc takes the booking
+    # off the test shards, which need far less, and
     # scripts/gc_test_memory_test.go keeps the two values equal. Remote
     # execution books nothing locally.
-    tags = ["resources:memory:14000"],
+    tags = ["resources:memory:11000"],
     deps = [
         "//:gascity",
         "//examples/bd",

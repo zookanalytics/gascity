@@ -632,14 +632,16 @@ jobs:
           fi
 
       # A lane that executes here holds Bazel's server and every action Bazel
-      # runs at once, and GitHub's standard runner for a public repository
-      # has 16 GB of RAM and a 3 GB swap file. The lane's largest actions take
-      # most of that RAM alone, so one of them beside Bazel's server can take
-      # more than the RAM, even though Bazel runs them one at a time
-      # (//cmd/gc:gc_test's tags). Short of memory, the runner stalls until
-      # GitHub loses it, and the lane reports nothing. A 24 GB swap file holds
-      # what the lane takes beyond the RAM instead. A runner that cannot add
-      # it removes the file and runs the lane without it.
+      # runs at once, and GitHub's standard runner for a public repository has
+      # 16 GB of RAM and a 3 GB swap file. The lane's largest actions each take
+      # most of that RAM. Bazel runs them one at a time (//cmd/gc:gc_test's
+      # tags), and a Go memory limit holds back their heaps
+      # (third_party/patches/rules_go_gomemlimit.patch). The limit is soft, so
+      # an action whose live heap outgrows it can take more than the RAM beside
+      # Bazel's server. Short of memory, the runner stalls until GitHub loses
+      # it, and the lane reports nothing. A 24 GB swap file holds what the lane
+      # takes beyond the RAM instead. A runner that cannot add it removes the
+      # file and runs the lane without it.
       - name: Swap for locally executed actions
         if: needs.rbe.outputs.mode == 'cache' || needs.rbe.outputs.mode == 'local' || steps.bazel-fallback.outcome == 'success'
         run: |
