@@ -667,6 +667,7 @@ type Manager struct {
 	staleKeyDetectionWaiter StaleKeyDetectionWaiter
 	leaseTTL                time.Duration       // the runtime lease records' TTL (WithRuntimeLeaseTTL)
 	deferredSubmits         DeferredSubmitQueue // injected deferred-submit queue (WithDeferredSubmitQueue)
+	launchHints             LaunchHints         // settles the hints of the Manager's own launches (WithLaunchHints)
 	orphanScanBudget        time.Duration       // longest the pre-start orphan scan may run before the start is deferred
 }
 
@@ -1054,6 +1055,32 @@ func WithTransportPolicyResolver(resolver func(template, provider string) (strin
 	}
 }
 
+// LaunchHints settles the hints one of the Manager's own starts launches a
+// session's runtime with. The start calls it under its runtime lease, once it
+// has found the runtime down and is about to launch it, with the session as
+// its row reads under that lease, info and pr, and the hints the start's
+// caller built, and launches with what it returns. The hints'
+// BeginsConversation says whether the launch begins a new conversation or
+// resumes the session's. An error refuses the start before anything
+// launches. When the start's resume dies at startup and the stale-key
+// recovery relaunches the session as a new conversation, the start calls it
+// again, with the session as that recovery left it and the hints the start's
+// caller built, marked as beginning a conversation, and launches the new
+// conversation with what it returns. An error then refuses the relaunch. A
+// create that starts the session it creates (CreateSession without
+// BeadOnly) calls it once, under the create's runtime lease, with the
+// created row and the create's hints marked as beginning a conversation, and
+// an error rolls the create back. A start that finds the runtime up launches
+// nothing and does not call it, and neither does the controller's
+// runtime-only start (StartRuntimeOnly), whose caller settles its own hints.
+type LaunchHints func(ctx context.Context, info Info, pr PersistedResponse, hints runtime.Config) (runtime.Config, error)
+
+// WithLaunchHints installs f as the Manager's LaunchHints. A nil f launches
+// with the caller's hints as they are.
+func WithLaunchHints(f LaunchHints) ManagerOption {
+	return func(m *Manager) { m.launchHints = f }
+}
+
 // WithStaleKeyDetectionWaiter supplies the lifecycle signal used before a
 // keyed start is probed for stale resume-key failure. A nil waiter retains the
 // immutable production timer.
@@ -1343,15 +1370,33 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 		}
 
 		// Build the session config from the hints, overriding command/workdir/env.
-		cfg := hints
-		cfg.Command = startCommand
-		cfg.WorkDir = workDir
+		// The create begins the session's conversation, so its launch settles
+		// through the launch hook as one (settleLaunch), as every other
+		// Manager launch settles.
+		launch := hints
+		launch.Command = startCommand
+		launch.WorkDir = workDir
+		launch.BeginsConversation = true
+		cfg, settleErr := m.settleLaunch(ctx, b.ID, b, launch)
+		if settleErr != nil {
+			if rbErr := rollbackFailedCreate(); rbErr != nil {
+				return errors.Join(settleErr, rbErr)
+			}
+			return settleErr
+		}
 		cfg.Env = mergeEnv(mergeEnv(cfg.Env, env), startEnv(m.infoFromBead(b), inc))
 		if gcProvider := ProviderFamilyFromMetadata(meta, provider); gcProvider != "" {
 			cfg.Env = mergeEnv(cfg.Env, map[string]string{"GC_PROVIDER": gcProvider})
 		}
 		cfg.Env = git.ApplySSHKeepaliveEnv(cfg.Env)
 		cfg = runtime.SyncWorkDirEnv(cfg)
+		// A launch that passed the system prompt file records the new
+		// conversation's key with the start's confirm.
+		passed := ""
+		if cfg.SystemPrompt != "" && cfg.SystemPromptFileFlag != "" {
+			passed = sessionKey
+		}
+		record := SystemPromptSessionKeyPatch(SystemPromptSessionKeyAfterStart(infoFromPersistedBead(b), true, passed))
 
 		// Start the runtime session. Refuse to start if a prior escaped process
 		// for this session could not be confirmed dead: a survivor would race
@@ -1364,7 +1409,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 		}
 		if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 			if runtimeSessionMatchesBead(m.sp, sessName, b.ID, inc.token) {
-				if metaErr := m.confirmStartedRuntimeMetadata(inc, sessName, &b); metaErr != nil {
+				if metaErr := m.confirmStartedRuntimeMetadata(inc, sessName, &b, record); metaErr != nil {
 					return metaErr
 				}
 				info = m.infoFromBead(b)
@@ -1382,7 +1427,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 			return fmt.Errorf("starting session: %w", err)
 		}
 		turn := m.takeStartupTurn(sessName, inc.Fence().Token)
-		if metaErr := m.confirmStartedRuntimeMetadata(inc, sessName, &b); metaErr != nil {
+		if metaErr := m.confirmStartedRuntimeMetadata(inc, sessName, &b, record); metaErr != nil {
 			if errors.Is(metaErr, ErrMintSuperseded) {
 				// The row records a newer incarnation: the runtime is its
 				// owner's to keep or reap, never stopped by name here. Its
@@ -1411,11 +1456,13 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 }
 
 // confirmStartedRuntimeMetadata confirms the first start of a created row,
-// only while the row still records inc, the incarnation it was created with
-// (ConfirmIncarnation).
-func (m *Manager) confirmStartedRuntimeMetadata(inc Incarnation, sessName string, b *beads.Bead) error {
+// with record, the start's record of its conversation's system prompt
+// (SystemPromptSessionKeyAfterStart), only while the row still records inc,
+// the incarnation it was created with (ConfirmIncarnation).
+func (m *Manager) confirmStartedRuntimeMetadata(inc Incarnation, sessName string, b *beads.Bead, record MetadataPatch) error {
 	metadata := ConfirmStartedPatch(time.Now().UTC())
 	maps.Copy(metadata, m.startedRuntimeBindingPatch(sessName))
+	maps.Copy(metadata, record)
 	landed, err := m.PersistedStore().ConfirmIncarnation(inc, metadata)
 	switch {
 	case err != nil:
@@ -2721,6 +2768,14 @@ func sessionNameFor(beadID string) string {
 	return "s-" + strings.ReplaceAll(beadID, "/", "--")
 }
 
+// ResumesConversation reports whether BuildResumeCommand(info) resumes the
+// session's conversation: info names its session key and a way to resume it,
+// an explicit ResumeCommand or a ResumeFlag. Otherwise BuildResumeCommand
+// returns the stored command, which begins a new conversation.
+func ResumesConversation(info Info) bool {
+	return info.SessionKey != "" && (info.ResumeCommand != "" || info.ResumeFlag != "")
+}
+
 // BuildResumeCommand constructs the resume command from stored session info.
 // Priority: explicit ResumeCommand (with {{.SessionKey}} expansion) >
 // ResumeFlag/ResumeStyle auto-construction > stored command as-is.
@@ -2730,7 +2785,7 @@ func BuildResumeCommand(info Info) string {
 		return strings.ReplaceAll(info.ResumeCommand, "{{.SessionKey}}", info.SessionKey)
 	}
 
-	if info.ResumeFlag == "" || info.SessionKey == "" {
+	if !ResumesConversation(info) {
 		// Provider doesn't support resume or no key — use stored command.
 		if info.ResumeFlag != "" {
 			// The provider CAN resume but we never captured a session key, so

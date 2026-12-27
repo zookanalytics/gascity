@@ -306,9 +306,12 @@ func parseScaleCheckCount(agentName, check, out string) (int, error) {
 	return n, nil
 }
 
-// SessionSetupContext holds template variables for session_setup command expansion.
+// SessionSetupContext holds template variables for session_setup command
+// expansion and for an agent's nudge (renderAgentNudge).
 type SessionSetupContext struct {
-	Session   string // tmux session name
+	Session string // session name (GC_SESSION_NAME)
+	// SessionID is the session bead's ID (GC_SESSION_ID).
+	SessionID string
 	Agent     string // qualified agent name
 	AgentBase string // unqualified agent name or pool instance name
 	Rig       string // rig name (empty for city-scoped)
@@ -347,6 +350,25 @@ func expandSessionSetup(cmds []string, ctx SessionSetupContext) []string {
 		result[i] = buf.String()
 	}
 	return result
+}
+
+// renderAgentNudge renders an agent's nudge for one session. A nudge with no
+// template action is returned as written. One that holds an action is executed
+// against ctx, and like work_dir it fails on a parse or execute error, so a
+// nudge is never typed half-rendered or as raw template text.
+func renderAgentNudge(nudge string, ctx SessionSetupContext) (string, error) {
+	if !strings.Contains(nudge, "{{") {
+		return nudge, nil
+	}
+	tmpl, err := template.New("nudge").Option("missingkey=error").Parse(nudge)
+	if err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, ctx); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
 }
 
 // deepCopyAgent creates a deep copy of a config.Agent with a new name and dir.

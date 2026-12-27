@@ -74,6 +74,12 @@ type FactoryConfig struct {
 	// DeferredSubmits is where the factory's manager queues a submit a
 	// session cannot take yet. Nil keeps the city's state.json queue.
 	DeferredSubmits sessionpkg.DeferredSubmitQueue
+	// LaunchHints settles the hints the factory's manager launches a
+	// session's runtime with when one of its own starts launches it
+	// (session.WithLaunchHints), such as the work a caller's start reads
+	// before it decides what the launch types first. Nil launches with each
+	// handle's hints as they are.
+	LaunchHints sessionpkg.LaunchHints
 }
 
 // Factory centralizes worker-boundary object construction for callers such as
@@ -104,7 +110,7 @@ func NewFactory(cfg FactoryConfig) (*Factory, error) {
 		// first call: every nil check below must see it as no store.
 		cfg.Store = nil
 	}
-	opts := make([]sessionpkg.ManagerOption, 0, 6)
+	opts := make([]sessionpkg.ManagerOption, 0, 7)
 	if cfg.CityPath != "" || cfg.ResolveTransport != nil {
 		opts = append(opts, sessionpkg.WithCityPath(cfg.CityPath))
 	}
@@ -122,6 +128,9 @@ func NewFactory(cfg FactoryConfig) (*Factory, error) {
 	}
 	if cfg.DeferredSubmits != nil {
 		opts = append(opts, sessionpkg.WithDeferredSubmitQueue(cfg.DeferredSubmits))
+	}
+	if cfg.LaunchHints != nil {
+		opts = append(opts, sessionpkg.WithLaunchHints(cfg.LaunchHints))
 	}
 	manager := sessionpkg.NewManagerWithOptions(beads.SessionStore{Store: cfg.Store}, cfg.Provider, opts...)
 	return newFactory(manager, cfg)

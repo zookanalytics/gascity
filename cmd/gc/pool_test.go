@@ -756,6 +756,43 @@ func TestExpandSessionSetup_Nil(t *testing.T) {
 	}
 }
 
+// TestRenderAgentNudge pins the nudge's render: text with no template action
+// is typed byte for byte, an action renders the session's values, and a nudge
+// that fails to parse or execute is refused with no text, never typed raw.
+func TestRenderAgentNudge(t *testing.T) {
+	ctx := SessionSetupContext{
+		Session:   "gascity--polecat-2",
+		SessionID: "gc-s9x",
+		Agent:     "gascity/polecat-2",
+		AgentBase: "polecat-2",
+		Rig:       "gascity",
+		CityName:  "loom",
+	}
+	for _, tc := range []struct {
+		name, nudge, want string
+		wantErr           bool
+	}{
+		{name: "empty", nudge: "", want: ""},
+		{name: "plain text is typed as written", nudge: "  Run `gc hook --claim` {now}; then }} report.\n", want: "  Run `gc hook --claim` {now}; then }} report.\n"},
+		{name: "session values render", nudge: "You are {{.Agent}} in rig {{.Rig}}, session {{.Session}} ({{.SessionID}}) of {{.CityName}}.", want: "You are gascity/polecat-2 in rig gascity, session gascity--polecat-2 (gc-s9x) of loom."},
+		{name: "a parse error is refused", nudge: "Run {{.Session", wantErr: true},
+		{name: "an unknown value is refused", nudge: "You hold {{.Bead}}.", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := renderAgentNudge(tc.nudge, ctx)
+			if tc.wantErr {
+				if err == nil || got != "" {
+					t.Fatalf("renderAgentNudge(%q) = %q, %v; want no text and an error", tc.nudge, got, err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("renderAgentNudge(%q) = %q, %v; want %q", tc.nudge, got, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestExpandSessionSetup_Empty(t *testing.T) {
 	got := expandSessionSetup([]string{}, SessionSetupContext{})
 	if got != nil {

@@ -129,6 +129,7 @@ var excludedFromCore = map[string]string{
 	"SystemPrompt":           "rendered prompt text; a changed prompt reaches a conversation at its next fresh start or compaction, never by a restart",
 	"SystemPromptFileFlag":   "prompt-delivery flag, not hashed, like PromptFlag",
 	"FreshOnly":              "per-call Start mode (LL6), not config identity",
+	"BeginsConversation":     "per-start fact the session Manager reads, not config identity",
 	"ProgramStatus":          "leaf-applied capture declaration; arming and heal never restart the agent",
 }
 

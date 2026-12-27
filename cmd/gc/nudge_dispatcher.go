@@ -212,6 +212,14 @@ func dispatchQueuedNudges(queue nudgeQueueHandle, cityPath string, cfg *config.C
 			logNudgeDispatchSkip(debugOut, "kill-pending", target.agentKey(), target.sessionName, "")
 			continue
 		}
+		if sessionpkg.StartInFlightInfo(info) {
+			// A start is launching this runtime and has not committed. The
+			// launch types its own first turn, so a queued text waits for the
+			// commit rather than reach the agent ahead of that turn.
+			skipCounts["starting"]++
+			logNudgeDispatchSkip(debugOut, "starting", target.agentKey(), target.sessionName, "")
+			continue
+		}
 		obs, err := workerObserveNudgeTarget(target, sessStore, sp)
 		if err != nil {
 			if firstErr == nil {

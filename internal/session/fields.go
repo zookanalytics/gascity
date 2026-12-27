@@ -442,19 +442,19 @@ var registry = slices.Concat([]Field{
 	{Key: NamedSessionIdentityMetadata, Class: ClassAssignmentIdentity, Premise: true, Writers: sites(op("cmd/gc/cmd_session.go", "cmdSessionNew"), op(srcManager, "Manager.stampConfiguredNamedSession"))},
 
 	// Launch configuration.
-	{Key: "session_key", Class: ClassLaunchConfig, Premise: true, Writers: sites(op(srcManager, "Manager.PersistSessionKey"))},
+	{Key: "session_key", Class: ClassLaunchConfig, Premise: true, Writers: sites(op(srcManager, "Manager.PersistSessionKey"), op("internal/session/chat.go", "Manager.mintStart"))},
 	// The conversation whose system prompt carries the rendered prompt, as
 	// SystemPromptSessionKeyAfterStart decides it: a start commit records it,
 	// a warm relaunch (legacy and v2) with its baseline, and the Manager's own
-	// start clears it when it passed no system prompt file; a resume reads it
-	// to type only the opener.
+	// start or create for a conversation it begins; a resume reads it to type
+	// only the opener.
 	{
 		Key: SystemPromptSessionKeyMetadataKey, Class: ClassLaunchConfig,
 		Writers: sites(legacy(srcLifecycle, "startCommitPatch"), v2(srcLifecycle, "startCommitPatch"), legacy(srcLifecycle, "recoverRunningPendingCreate"),
 			legacy(srcReconciler, "rebaselineLaunchDriftHashesWithBatch"), v2("cmd/gc/reconcile_effect_restart.go", "relaunchResultStep"),
-			op("internal/session/chat.go", "Manager.ensureRunningOn")),
+			op("internal/session/chat.go", "Manager.ensureRunningOn"), op(srcManager, "Manager.confirmStartedRuntimeMetadata")),
 		Readers: sites(legacy(srcLifecycle, "buildPreparedStartWithTranscript"), v2(srcLifecycle, "buildPreparedStartWithTranscript"),
-			op("cmd/gc/session_startup_prompt.go", "startupPromptCity.applyTo")),
+			op("cmd/gc/session_startup_prompt.go", "startupPromptCity.launchHints")),
 	},
 	{Key: "alias", Class: ClassAssignmentIdentity, Writers: sites(legacy(srcPoolNames, "createPoolSessionBeadWithIdentifiers"), v2("cmd/gc/allocator_create_named.go", "createEffects.writeNamed"))},
 	// A requalified named session's prior bare identity is read from its alias
@@ -484,7 +484,7 @@ var registry = slices.Concat([]Field{
 	// Usage compute attributes a row by its run chain (beadmeta's runIDChainKeys).
 	{Key: beadmeta.MoleculeIDMetadataKey, Class: ClassAdvisory, NoWriter: "no session-row writer: work beads carry it; usage compute reads a row's run chain", Readers: sites(legacy("cmd/gc/usage_compute.go", "emitComputeFactForBead"))},
 	// External clients' open-world family; gc itself writes only the project id.
-	{Key: "real_world_app_", Family: true, Class: ClassLaunchConfig, NoWriter: "external clients stamp real_world_app_* keys; the API exposes them, and the worker reads real_world_app_session_kind", Readers: sites(op("internal/worker/factory.go", "Factory.sessionFromRecord"))},
+	{Key: "real_world_app_", Family: true, Class: ClassLaunchConfig, NoWriter: "external clients stamp real_world_app_* keys; the API exposes them, and a worker launch reads real_world_app_session_kind for its provider", Readers: sites(op("internal/worker/factory.go", "Factory.sessionFromRecord"), op("cmd/gc/session_startup_prompt.go", "startupPromptCity.launchHints"))},
 	{Key: "mc_session_kind", Class: ClassAdvisory, NoWriter: "retired: legacy provider sessions carry it; nothing reads or writes it now"},
 	// The fixture-only family: a test that needs a key no production code
 	// writes spells test_*; the universe check fails a production write of one.
