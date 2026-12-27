@@ -131,8 +131,9 @@ func materializeSessionForTemplateWithOptions(
 		if err != nil {
 			return "", err
 		}
-		workDirQualifiedName := workdirutil.SessionQualifiedName(cityPath, *spec.Agent, cfg.Rigs, spec.Identity, "")
-		workDir, err := resolveWorkDirForQualifiedName(cityPath, cfg, spec.Agent, workDirQualifiedName)
+		// The session's own identity, whatever its template's session
+		// count (SESSION-ID-016).
+		workDir, err := resolveWorkDirForQualifiedName(cityPath, cfg, spec.Agent, spec.Identity)
 		if err != nil {
 			return "", err
 		}
