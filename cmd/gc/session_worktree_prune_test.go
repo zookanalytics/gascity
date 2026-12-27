@@ -1918,6 +1918,51 @@ func TestRecordedFolderProbeRemembersAMissingFolder(t *testing.T) {
 	}
 }
 
+// TestRecordedFolderProbeFailsWhenAComparedFolderCannotBeRead pins that a read
+// that fails while the probe walks a recorded folder's resolved path is an
+// error, which keeps the folder (sessionRecordsBlockPrune), and not an answer
+// that the two folders are apart. Here the read of the probe's own folder fails
+// as the walk reaches it from a folder inside it, after that folder's links
+// resolved. A folder the walk finds gone is no error: it lies apart, as a
+// recorded folder that does not exist does.
+func TestRecordedFolderProbeFailsWhenAComparedFolderCannotBeRead(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	inside := filepath.Join(target, "sub")
+	beside := filepath.Join(root, "beside")
+	for _, dir := range []string{inside, beside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	probeFailingAt := func(dir string, readErr error) *recordedFolderProbe {
+		t.Helper()
+		probe, err := newRecordedFolderProbe(target)
+		if err != nil {
+			t.Fatalf("newRecordedFolderProbe: %v", err)
+		}
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("resolve %s: %v", dir, err)
+		}
+		probe.stat = func(path string) (os.FileInfo, error) {
+			if path == resolved {
+				return nil, &os.PathError{Op: "stat", Path: path, Err: readErr}
+			}
+			return os.Stat(path)
+		}
+		return probe
+	}
+
+	readErr := errors.New("input/output error")
+	if rel, err := probeFailingAt(target, readErr).relation(inside); !errors.Is(err, readErr) {
+		t.Fatalf("relation(%s) with the read of %s failing = %v, %v, want the read's error", inside, target, rel, err)
+	}
+	if rel, err := probeFailingAt(beside, os.ErrNotExist).relation(beside); err != nil || rel != folderApart {
+		t.Fatalf("relation(%s) with it gone during the walk = %v, %v, want apart", beside, rel, err)
+	}
+}
+
 // TestWriteWorktreeStaleMarker_HeaderIsMachineReadable pins the marker's
 // machine-readable header itself (ga-owvytd: "Emit the full header set ...
 // blocking=no is right for all three of these", then a blank line and the

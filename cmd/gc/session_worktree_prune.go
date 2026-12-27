@@ -250,6 +250,9 @@ type recordedFolderProbe struct {
 	target  os.FileInfo
 	missing []string
 	answers map[string]folderAnswer
+	// stat reads each folder lookup compares with target. It is os.Stat,
+	// which a test replaces to make one read fail.
+	stat func(string) (os.FileInfo, error)
 }
 
 // folderAnswer is one remembered answer of recordedFolderProbe.relation.
@@ -264,7 +267,7 @@ func newRecordedFolderProbe(workerDir string) (*recordedFolderProbe, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &recordedFolderProbe{target: target, answers: make(map[string]folderAnswer)}, nil
+	return &recordedFolderProbe{target: target, answers: make(map[string]folderAnswer), stat: os.Stat}, nil
 }
 
 // relation reports how dir, an absolute folder a session row records, stands
@@ -272,7 +275,9 @@ func newRecordedFolderProbe(workerDir string) (*recordedFolderProbe, error) {
 // folderInside when the probe's folder is an ancestor of dir once dir's links
 // are resolved, and folderApart otherwise, a dir that does not exist included.
 // An error means the disk cannot answer for dir, such as a folder behind one
-// the process may not enter, or a link loop.
+// the process may not enter, a link loop, or a folder on dir's resolved path
+// that fails to read while the probe compares it. A folder on that path that
+// is gone by the time it is read is no error.
 func (p *recordedFolderProbe) relation(dir string) (folderRelation, error) {
 	dir = filepath.Clean(dir)
 	if a, ok := p.answers[dir]; ok {
@@ -302,7 +307,11 @@ func (p *recordedFolderProbe) lookup(dir string) (folderRelation, error) {
 	}
 	rel, cur := folderIs, resolved
 	for {
-		if fi, err := os.Stat(cur); err == nil && os.SameFile(fi, p.target) {
+		fi, err := p.stat(cur)
+		if err != nil && !pathDoesNotExist(err) {
+			return folderApart, err
+		}
+		if err == nil && os.SameFile(fi, p.target) {
 			return rel, nil
 		}
 		parent := filepath.Dir(cur)
