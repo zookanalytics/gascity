@@ -175,7 +175,7 @@ func ExpandCommandTemplate(command, cityPath, cityName string, a config.Agent, r
 // resolved tmux_alias, supplies the concrete session identity; pooled agents
 // use the alias or generated explicit name. A configured named session does
 // not resolve through it: its work_dir takes the session's own identity,
-// whatever a's session count (SESSION-ID-016).
+// whatever a's session count (SESSION-ID-017).
 func SessionQualifiedName(cityPath string, a config.Agent, rigs []config.Rig, alias, explicitName string) string {
 	if !a.SupportsMultipleSessions() {
 		if strings.TrimSpace(alias) == "" {

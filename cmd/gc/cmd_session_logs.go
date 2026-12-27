@@ -181,7 +181,7 @@ func resolveConfiguredSessionLogContext(cityPath string, cfg *config.City, ident
 	cityName := loadedCityName(cfg, cityPath)
 	if spec, ok, _ := findNamedSessionSpecForTarget(cfg, cityName, identifier); ok && spec.Agent != nil {
 		// The session's own identity, whatever its template's session
-		// count (SESSION-ID-016).
+		// count (SESSION-ID-017).
 		workDir, err := resolveWorkDirForQualifiedName(cityPath, cfg, spec.Agent, spec.Identity)
 		if err != nil || strings.TrimSpace(workDir) == "" {
 			return "", false

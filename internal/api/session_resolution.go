@@ -462,7 +462,7 @@ func (s *Server) materializeNamedSessionWithContext(ctx context.Context, store b
 		return "", err
 	}
 	// The session's own identity, whatever its template's session count
-	// (SESSION-ID-016).
+	// (SESSION-ID-017).
 	workDir, err := s.resolveSessionWorkDir(*spec.Agent, spec.Identity)
 	if err != nil {
 		return "", err

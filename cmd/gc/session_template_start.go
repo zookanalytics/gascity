@@ -132,7 +132,7 @@ func materializeSessionForTemplateWithOptions(
 			return "", err
 		}
 		// The session's own identity, whatever its template's session
-		// count (SESSION-ID-016).
+		// count (SESSION-ID-017).
 		workDir, err := resolveWorkDirForQualifiedName(cityPath, cfg, spec.Agent, spec.Identity)
 		if err != nil {
 			return "", err

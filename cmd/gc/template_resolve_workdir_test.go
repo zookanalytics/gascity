@@ -557,7 +557,7 @@ func TestRediscoveredNamedBeadWorkDirUsesAliasNotTemplate(t *testing.T) {
 // name, on each cmd/gc path that creates the session or reads its folder:
 // v2's named create, legacy's desired-state sync, the CLI's on-demand
 // materialize and the gc session logs fallback for a session with no row
-// (SESSION-ID-016).
+// (SESSION-ID-017).
 func TestNamedSessionWorkDirIsItsOwnOnEveryPath(t *testing.T) {
 	t.Setenv("GC_SESSION", "fake")
 	city := func(cityPath string) *config.City {

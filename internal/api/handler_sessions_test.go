@@ -3321,7 +3321,7 @@ func TestHandleProviderSessionCreateRejectsAsync(t *testing.T) {
 // TestMaterializeNamedSession_OneSessionTemplateUsesTheSessionsOwnWorkDir pins
 // the API's on-demand create of the named session myrig/boot, whose
 // one-session template myrig/witness has another name, to the work_dir the
-// reconciler gives it: the session's own (SESSION-ID-016).
+// reconciler gives it: the session's own (SESSION-ID-017).
 func TestMaterializeNamedSession_OneSessionTemplateUsesTheSessionsOwnWorkDir(t *testing.T) {
 	fs := newSessionFakeState(t)
 	fs.cfg.Agents = []config.Agent{{
