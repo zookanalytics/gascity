@@ -67,6 +67,7 @@ go_test(
         "seam_presence_test.go",
         "seams_test.go",
         "server_test.go",
+        "startup_ladder_onfirstop_unix_test.go",
         "startup_ladder_test.go",
         "testenv_import_test.go",
         "v2_conformance_test.go",

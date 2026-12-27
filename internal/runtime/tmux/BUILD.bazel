@@ -100,6 +100,7 @@ go_test(
         "composer_clear_test.go",
         "contracts_integration_test.go",
         "copymode_cancel_test.go",
+        "create_remain_on_exit_test.go",
         "dialog_feedback_survey_integration_test.go",
         "dialog_feedback_survey_test.go",
         "dialog_model_switch_integration_test.go",
