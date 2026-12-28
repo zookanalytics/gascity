@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -268,6 +269,12 @@ func (s strictCloseReasonStore) CloseAll(ids []string, metadata map[string]strin
 	if len(reason) < 20 {
 		return 0, fmt.Errorf("strict close validation rejected close_reason %q", reason)
 	}
+	// bd is spawned with the reason as an argv word: Go refuses a NUL byte in
+	// argv (EINVAL), and a reason that is not valid UTF-8 does not survive the
+	// round trip, so a close carrying either never lands.
+	if strings.ContainsRune(reason, 0) || !utf8.ValidString(reason) {
+		return 0, fmt.Errorf("strict close validation rejected unspawnable close_reason %q", reason)
+	}
 	return s.Store.CloseAll(ids, metadata)
 }
 
@@ -428,6 +435,132 @@ description = "Do the cleanup."
 	work := workBeadByOrderLabel(t, store, "order-run:legacy-cleanup")
 	if work.Type != "molecule" {
 		t.Fatalf("legacy root Type = %q, want molecule", work.Type)
+	}
+}
+
+const legacyPoolOrderFormula = `
+formula = "mol-legacy-cleanup"
+version = 1
+
+[[steps]]
+id = "work"
+title = "Do legacy cleanup"
+description = "Do the cleanup."
+`
+
+const rootOnlyPoolOrderFormula = `
+formula = "root-only-cleanup"
+version = 1
+phase = "vapor"
+
+[[steps]]
+id = "work"
+title = "Do root-only cleanup"
+description = "Do the cleanup."
+`
+
+// dispatchPoolOrderForRouteVisibility dispatches one cooldown order for
+// formulaName (defined by formulaTOML) to a "dog" pool with the given session
+// floor, with [orders] strict_pool_route_visibility set to strict.
+func dispatchPoolOrderForRouteVisibility(t *testing.T, orderName, formulaName, formulaTOML string, minActive int, strict bool) (*beads.MemStore, *memRecorder, *bytes.Buffer) {
+	t.Helper()
+	formulaDir := t.TempDir()
+	writeFile(t, filepath.Join(formulaDir, formulaName+".toml"), formulaTOML)
+	store := beads.NewMemStore()
+	rec := &memRecorder{}
+	stderr := &bytes.Buffer{}
+	maxOne := 1
+
+	m := &memoryOrderDispatcher{
+		aa: []orders.Order{{
+			Name:         orderName,
+			Trigger:      "cooldown",
+			Interval:     "5m",
+			Formula:      formulaName,
+			Pool:         "dog",
+			FormulaLayer: formulaDir,
+		}},
+		storeFn: func(_ execStoreTarget) (beads.Store, error) {
+			return store, nil
+		},
+		execRun: shellExecRunner,
+		rec:     rec,
+		stderr:  stderr,
+		cfg: &config.City{
+			Orders: config.OrdersConfig{StrictPoolRouteVisibility: strict},
+			Agents: []config.Agent{{
+				Name:              "dog",
+				MinActiveSessions: &minActive,
+				MaxActiveSessions: &maxOne,
+			}},
+		},
+	}
+
+	m.dispatch(context.Background(), t.TempDir(), time.Now())
+	m.drain(context.Background())
+	return store, rec, stderr
+}
+
+func TestOrderDispatchPoolLegacyFormulaFailsFastWhenStrictScaleFromZeroRootIsNotReadyVisible(t *testing.T) {
+	store, rec, _ := dispatchPoolOrderForRouteVisibility(t, "legacy-cleanup", "mol-legacy-cleanup", legacyPoolOrderFormula, 0, true)
+
+	if !rec.hasType(events.OrderFailed) {
+		t.Fatal("missing order.failed event for scale-from-zero pool route visibility failure")
+	}
+	all := trackingBeads(t, store, "order-run:legacy-cleanup")
+	if len(all) != 1 {
+		t.Fatalf("tracking beads with order-run label = %d, want 1", len(all))
+	}
+	if !strings.HasPrefix(all[0].Title, "order:") {
+		t.Fatalf("created bead title = %q, want only the tracking bead", all[0].Title)
+	}
+	if !containsString(all[0].Labels, "wisp-failed") {
+		t.Fatalf("tracking bead labels = %v, want wisp-failed marker", all[0].Labels)
+	}
+}
+
+func TestOrderDispatchPoolLegacyFormulaOnlyWarnsForScaleFromZeroPoolByDefault(t *testing.T) {
+	store, rec, stderr := dispatchPoolOrderForRouteVisibility(t, "legacy-cleanup", "mol-legacy-cleanup", legacyPoolOrderFormula, 0, false)
+
+	if rec.hasType(events.OrderFailed) {
+		t.Fatal("unexpected order.failed event without strict_pool_route_visibility")
+	}
+	if !strings.Contains(stderr.String(), "scale-from-zero pools will not wake") {
+		t.Fatalf("stderr = %q, want pool visibility warning", stderr.String())
+	}
+	work := workBeadByOrderLabel(t, store, "order-run:legacy-cleanup")
+	if work.Type != "molecule" {
+		t.Fatalf("legacy root Type = %q, want molecule", work.Type)
+	}
+}
+
+func TestOrderDispatchPoolLegacyFormulaStillWarnsWhenStrictFloorPoolRootIsNotReadyVisible(t *testing.T) {
+	store, rec, stderr := dispatchPoolOrderForRouteVisibility(t, "legacy-cleanup", "mol-legacy-cleanup", legacyPoolOrderFormula, 1, true)
+
+	if rec.hasType(events.OrderFailed) {
+		t.Fatal("unexpected order.failed event for floor pool route visibility warning")
+	}
+	if !strings.Contains(stderr.String(), "scale-from-zero pools will not wake") {
+		t.Fatalf("stderr = %q, want pool visibility warning", stderr.String())
+	}
+	work := workBeadByOrderLabel(t, store, "order-run:legacy-cleanup")
+	if work.Type != "molecule" {
+		t.Fatalf("legacy root Type = %q, want molecule", work.Type)
+	}
+}
+
+func TestOrderDispatchPoolRootOnlyFormulaDoesNotWarnOrFailForStrictScaleFromZeroPool(t *testing.T) {
+	store, rec, stderr := dispatchPoolOrderForRouteVisibility(t, "root-only-cleanup", "root-only-cleanup", rootOnlyPoolOrderFormula, 0, true)
+
+	if rec.hasType(events.OrderFailed) {
+		t.Fatal("unexpected order.failed event for Ready-visible formula")
+	}
+	if strings.Contains(stderr.String(), "scale-from-zero pools will not wake") {
+		t.Fatalf("stderr = %q, want no pool visibility warning", stderr.String())
+	}
+	work := workBeadByOrderLabel(t, store, "order-run:root-only-cleanup")
+	if work.Type != "task" {
+		t.Fatalf("root-only wisp Type = %q, want task", work.Type)
 	}
 }
 
@@ -3167,7 +3300,6 @@ prefix = "ct"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
-	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -3195,7 +3327,7 @@ prefix = "ct"
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, ad, envCh)
+	got := orderDispatchTestEnv(t, envCh)
 	wantPackState := filepath.Join(cityDir, ".gc", "runtime", "packs", "maintenance")
 	if got["GC_PACK_STATE_DIR"] != wantPackState {
 		t.Fatalf("GC_PACK_STATE_DIR = %q, want order pack state %q; env=%v", got["GC_PACK_STATE_DIR"], wantPackState, got)
@@ -3243,7 +3375,6 @@ provider = "bd"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
-	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	writeFile(t, filepath.Join(packStateDir, "dolt-state.json"), fmt.Sprintf(
 		`{"running":true,"pid":%d,"port":%d,"data_dir":%q}`,
 		os.Getpid(),
@@ -3265,7 +3396,7 @@ provider = "bd"
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, ad, envCh)
+	got := orderDispatchTestEnv(t, envCh)
 	if got["GC_CITY_RUNTIME_DIR"] != customRuntimeDir {
 		t.Fatalf("GC_CITY_RUNTIME_DIR = %q, want %q; env=%v", got["GC_CITY_RUNTIME_DIR"], customRuntimeDir, got)
 	}
@@ -3316,7 +3447,6 @@ provider = "bd"
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
-	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	writeFile(t, filepath.Join(packStateDir, "dolt-state.json"), fmt.Sprintf(
 		`{"running":true,"pid":%d,"port":%d,"data_dir":%q}`,
 		os.Getpid(),
@@ -3338,7 +3468,7 @@ provider = "bd"
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, ad, envCh)
+	got := orderDispatchTestEnv(t, envCh)
 	if got["GC_CITY_RUNTIME_DIR"] != unsafeRuntimeDir {
 		t.Fatalf("GC_CITY_RUNTIME_DIR = %q, want %q; env=%v", got["GC_CITY_RUNTIME_DIR"], unsafeRuntimeDir, got)
 	}
@@ -3475,7 +3605,7 @@ func TestOrderDispatchExecMarksExternalDoltTargetForManagedLocalOnlyOrders(t *te
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, ad, envCh)
+	got := orderDispatchTestEnv(t, envCh)
 	externalRoot := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt", "external-target")
 	checks := map[string]string{
 		"GC_DOLT_MANAGED_LOCAL": "0",
@@ -3519,7 +3649,6 @@ func TestOrderDispatchExecPropagatesManagedDoltLayout(t *testing.T) {
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
-	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -3550,7 +3679,7 @@ func TestOrderDispatchExecPropagatesManagedDoltLayout(t *testing.T) {
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, ad, envCh)
+	got := orderDispatchTestEnv(t, envCh)
 	checks := map[string]string{
 		"GC_DOLT_MANAGED_LOCAL": "1",
 		"GC_DOLT_PORT":          port,
@@ -3590,7 +3719,6 @@ func TestOrderDispatchExecPropagatesLegacyManagedDoltDataDir(t *testing.T) {
 			t.Fatalf("Close listener: %v", err)
 		}
 	}()
-	fakeLsofForListener(t, listener.Addr().(*net.TCPAddr).Port)
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	stateDir := filepath.Join(cityDir, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -3617,7 +3745,7 @@ func TestOrderDispatchExecPropagatesLegacyManagedDoltDataDir(t *testing.T) {
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, ad, envCh)
+	got := orderDispatchTestEnv(t, envCh)
 	checks := map[string]string{
 		"GC_DOLT_MANAGED_LOCAL": "1",
 		"GC_DOLT_PORT":          port,
@@ -3681,7 +3809,7 @@ func TestOrderDispatchExecIgnoresPublishedRunningDataDirWithUnreachablePort(t *t
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	got := orderDispatchTestEnv(t, ad, envCh)
+	got := orderDispatchTestEnv(t, envCh)
 	if got["GC_DOLT_DATA_DIR"] != defaultDataDir {
 		t.Fatalf("GC_DOLT_DATA_DIR = %q, want default %q; env=%v", got["GC_DOLT_DATA_DIR"], defaultDataDir, got)
 	}
@@ -5734,7 +5862,7 @@ func TestCloseOrderTrackingBeadErrorsWhenVerificationStillOpen(t *testing.T) {
 	}
 	store := &noopCloseAllStore{Store: base}
 
-	err = closeOrderTrackingBead(context.Background(), store, tracking.ID)
+	err = closeOrderTrackingBead(context.Background(), store, tracking.ID, completedOrderTrackingCloseReason)
 	if err == nil {
 		t.Fatal("closeOrderTrackingBead err = nil, want read-after-close verification error")
 	}
@@ -5773,7 +5901,7 @@ func TestCloseOrderTrackingBeadRetriesTransientCloseConflict(t *testing.T) {
 	}
 	store := &flakyCloseAllStore{Store: base, failuresRemaining: 1}
 
-	if err := closeOrderTrackingBead(context.Background(), store, tracking.ID); err != nil {
+	if err := closeOrderTrackingBead(context.Background(), store, tracking.ID, completedOrderTrackingCloseReason); err != nil {
 		t.Fatalf("closeOrderTrackingBead: %v", err)
 	}
 	if store.closeCalls != 2 {
@@ -7991,60 +8119,25 @@ func slicesContain(values []string, want string) bool {
 	return false
 }
 
-// orderDispatchTestEnv waits for the dispatch ad launched to finish and returns
-// the env its exec order ran with. drain returns when the dispatch goroutine
-// does, so the wait ends with the dispatch however long building the exec env
-// takes, and hangBudget only bounds a wedged dispatch.
-func orderDispatchTestEnv(t *testing.T, ad orderDispatcher, envCh <-chan []string) map[string]string {
+func orderDispatchTestEnv(t *testing.T, envCh <-chan []string) map[string]string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), hangBudget)
-	defer cancel()
-	if !ad.drain(ctx) {
-		t.Fatalf("order dispatch did not finish within the hang budget (%s)", hangBudget)
-	}
-	select {
-	case entries := <-envCh:
-		env := map[string]string{}
-		for _, entry := range entries {
-			key, value, ok := strings.Cut(entry, "=")
-			if ok {
-				env[key] = value
-			}
+	var entries []string
+	awaitCond(t, func() bool {
+		select {
+		case entries = <-envCh:
+			return true
+		default:
+			return false
 		}
-		return env
-	default:
-		t.Fatal("order dispatch finished without running the order's exec")
+	}, "order exec env")
+	env := map[string]string{}
+	for _, entry := range entries {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			env[key] = value
+		}
 	}
-	return nil
-}
-
-// fakeLsofForListener puts an lsof on PATH that answers the managed Dolt
-// ownership probes the way lsof answers them for this test process listening on
-// port. Both forms of the port lookup name this process, the cwd lookups name
-// its working directory, and the deleted-inode lookups find nothing. Any other
-// query finds nothing, as lsof does. The real lsof walks every process on the
-// host, which on a loaded macOS host outlasts lsofOutput's deadline, and a cut
-// port lookup leaves the stand-in Dolt owning no port.
-func fakeLsofForListener(t *testing.T, port int) {
-	t.Helper()
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd: %v", err)
-	}
-	quotedCWD := "'" + strings.ReplaceAll(cwd, "'", `'\''`) + "'"
-	script := fmt.Sprintf(`#!/bin/sh
-case " $* " in
-*" -iTCP:%[2]d "*" -t "*) echo %[1]d ;;
-*" -iTCP:%[2]d "*) printf 'COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\ngc.test %[1]d gc    3u  IPv4 0x0      0t0  TCP 127.0.0.1:%[2]d (LISTEN)\n' ;;
-*" -p %[1]d -d cwd -Fn "*) printf 'p%[1]d\nfcwd\nn%%s\n' %[3]s ;;
-*" -p %[1]d +L1 -Fnk "*) ;;
-*" -p %[1]d "*) printf 'COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\ngc.test %[1]d gc  cwd    DIR   1,13       64    2 %%s\n' %[3]s ;;
-*) exit 1 ;;
-esac
-`, os.Getpid(), port, quotedCWD)
-	dir := t.TempDir()
-	writeExecutable(t, filepath.Join(dir, "lsof"), script)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return env
 }
 
 // --- rig-scoped dispatch tests ---
@@ -8795,11 +8888,7 @@ func TestOrderDispatchConditionUsesScopedEnv(t *testing.T) {
 
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	select {
-	case <-ran:
-	case <-time.After(2 * time.Second):
-		t.Fatal("condition order did not dispatch with scoped cwd/env")
-	}
+	awaitClose(t, ran, "condition order dispatching with scoped cwd/env")
 }
 
 func TestOrderDispatchSkipsRigCooldownWhenLegacyOpenWorkReadFails(t *testing.T) {
@@ -9357,6 +9446,82 @@ func TestOrderDispatchClosesTrackingBead(t *testing.T) {
 		}
 	}
 	t.Error("tracking bead not found")
+}
+
+// A failed exec order still closes its tracking bead, but the close_reason must
+// say it failed and why. Before, every close carried the success sentence, so a
+// failing order and a healthy one read the same in the dispatch history.
+func TestOrderDispatchFailedExecClosesTrackingBeadWithFailureReason(t *testing.T) {
+	tests := []struct {
+		name  string
+		order orders.Order
+		run   ExecRunner
+		// wantInReason are the fragments the close_reason must carry.
+		wantInReason []string
+	}{
+		{
+			name:  "non-zero exit names the status and the output tail",
+			order: orders.Order{Name: "exits-nonzero", Trigger: "cooldown", Interval: "1m", Exec: "scripts/fail.sh"},
+			run: func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
+				return []byte("disk full\n"), errors.New("exit status 3")
+			},
+			wantInReason: []string{"failed", "exit status 3", "disk full"},
+		},
+		{
+			name:  "failure to start names the start error",
+			order: orders.Order{Name: "cannot-start", Trigger: "cooldown", Interval: "1m", Exec: "scripts/missing.sh"},
+			run: func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
+				return nil, errors.New("fork/exec scripts/missing.sh: no such file or directory")
+			},
+			wantInReason: []string{"failed", "no such file or directory"},
+		},
+		{
+			// A script's output is arbitrary bytes. A NUL byte or a rune cut in
+			// half in the tail must not keep the tracking bead from closing.
+			name:  "output with a NUL byte and a half rune still closes the bead",
+			order: orders.Order{Name: "binary-output", Trigger: "cooldown", Interval: "1m", Exec: "scripts/binary.sh"},
+			run: func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
+				return []byte("disk\x00 full \xe2\x82"), errors.New("exit status 4")
+			},
+			wantInReason: []string{"failed", "exit status 4", "disk", "full"},
+		},
+		{
+			name:  "timeout names the timeout",
+			order: orders.Order{Name: "times-out", Trigger: "cooldown", Interval: "1m", Exec: "scripts/slow.sh", Timeout: "100ms"},
+			run: func(ctx context.Context, _, _ string, _ []string) ([]byte, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			wantInReason: []string{"failed", "order timeout of 100ms exceeded"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := strictCloseReasonStore{Store: beads.NewMemStore()}
+			ad := buildOrderDispatcherFromListExec([]orders.Order{tt.order}, store, nil, tt.run, &memRecorder{})
+
+			ad.dispatch(context.Background(), t.TempDir(), time.Now())
+			ad.drain(context.Background())
+
+			all := trackingBeads(t, store, "order-run:"+tt.order.Name)
+			if len(all) != 1 {
+				t.Fatalf("tracking beads = %d, want 1", len(all))
+			}
+			got := all[0]
+			if got.Status != "closed" {
+				t.Errorf("tracking bead status = %q, want closed", got.Status)
+			}
+			reason := got.Metadata["close_reason"]
+			if reason == completedOrderTrackingCloseReason {
+				t.Errorf("close_reason = %q, the success sentence, for a failed order", reason)
+			}
+			for _, want := range tt.wantInReason {
+				if !strings.Contains(reason, want) {
+					t.Errorf("close_reason = %q, want it to contain %q", reason, want)
+				}
+			}
+		})
+	}
 }
 
 func TestOrderDispatchSkipsOpenWork(t *testing.T) {
@@ -10507,11 +10672,7 @@ func TestOrderDispatcherDrainWaitsForInFlightDispatch(t *testing.T) {
 
 	close(release)
 
-	select {
-	case <-drainDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("drain did not return after in-flight dispatch released")
-	}
+	awaitClose(t, drainDone, "drain returning after in-flight dispatch released")
 
 	all := trackingBeads(t, store, "order-run:drain-test")
 	hasExec := false
@@ -11304,6 +11465,9 @@ func TestOrderDispatchCancelsConditionCheckOnContextCancel(t *testing.T) {
 
 	select {
 	case <-done:
+	// Latency assertion, not a generic hang guard: asserts prompt return well
+	// under the documented 30s check_timeout constant. hangBudget would be the
+	// wrong tool — it could mask a real cancellation-promptness regression.
 	case <-time.After(20 * time.Second):
 		t.Fatal("dispatch did not return within 20s of ctx cancel; want prompt return well under the 30s check_timeout")
 	}
@@ -11924,11 +12088,7 @@ func TestRunDispatchGuardedRecoversPanic(t *testing.T) {
 		m.runDispatchGuarded(context.Background(), beads.NewMemStore(), execStoreTarget{}, order, "/city", "track-x", nil, nil)
 	}()
 
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("runDispatchGuarded did not return — a dispatch-goroutine panic was not recovered")
-	}
+	awaitClose(t, done, "runDispatchGuarded returning after a recovered panic")
 	if !strings.Contains(logs.String(), "panic") {
 		t.Errorf("expected the recovered panic to be logged, got %q", logs.String())
 	}

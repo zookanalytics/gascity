@@ -61,6 +61,7 @@ nudge = "You are {{.Agent}} in rig {{.Rig}}, session {{.Session}} ({{.SessionID}
 | `{{.WorkDir}}` | The session's working directory |
 | `{{.ConfigDir}}` | The directory the agent's config was defined in |
 | `{{.DefaultBranch}}` | The rig's configured `default_branch` |
+| `{{.GCBin}}` | The way to run the `gc` binary that started the session |
 
 These are the placeholders `session_setup` takes. A nudge with no `{{` is
 typed exactly as written. A nudge that fails to render stops the agent from

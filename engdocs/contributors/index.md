@@ -65,6 +65,9 @@ description: The shortest path for new contributors to get productive in Gas Cit
   catch-up (beads v1.4.0, the rewritten order sweep, warm-reuse starts):
   four drops, seven commits shed on the operator's ruling, six trimmed, 81
   carried commits down to 65, and the bd 1.4 migration notes
+- [Upstream sync 2026-12-27](upstream-sync-2026-12-27.md) — the 118-commit
+  sync: 112 carried commits became 94, mostly by folding follow-ups into
+  the commit they extend; upstream covered three.
 - [`CONTRIBUTING.md`](https://github.com/gastownhall/gascity/blob/main/CONTRIBUTING.md)
 - [`TESTING.md`](https://github.com/gastownhall/gascity/blob/main/TESTING.md)
 

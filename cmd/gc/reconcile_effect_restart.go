@@ -172,7 +172,10 @@ type relaunched struct {
 	Named bool
 	Hash  runtime.Config
 	Err   error
-	Held  string // L3, re-read just before Relaunch, holds it: no relaunch and no fallback
+	Held  string // L3, re-read just before Relaunch, or work that cannot be read holds it: no relaunch and no fallback
+	// WorkPermissions are the permission options of the seat's work
+	// (preparedStart.workPermissions).
+	WorkPermissions string
 	// LaunchTaskWorkDir is the task work_dir the relaunch respawned the agent
 	// in, "" for the session's own work dir.
 	LaunchTaskWorkDir string
@@ -201,6 +204,9 @@ func relaunchCall(ctx context.Context, c txCaps, p relaunchPlan) (relaunched, er
 		prepared, err = prepareRow(c.reads, p.w, p.row, p.tp, launch, transcriptIn(p.w, p.row, p.tp, launch.dir), false)
 	}
 	switch {
+	case errors.Is(err, errWorkUnread): // the fallback's start could not read it either
+		out.Held = causeWorkUnread
+		return out, nil
 	case err != nil:
 		out.Err = err
 	case prepared.coreHash != runtime.CoreFingerprint(p.hash) || !prepared.provisionMatches(p.row.StartedProvisionHash) ||
@@ -212,6 +218,7 @@ func relaunchCall(ctx context.Context, c txCaps, p relaunchPlan) (relaunched, er
 		if out.Held, _ = attachLeg(ctx, p.leaf, p.name, false, p.now); out.Held != "" {
 			return out, nil
 		}
+		out.WorkPermissions = prepared.workPermissions
 		out.Err = r.Relaunch(ctx, p.name, prepared.cfg)
 		// A startup nudge the runtime handed back (one held behind a dialog
 		// under program_status = "on", row A20, or an un-welded exec launch's
@@ -246,6 +253,9 @@ func relaunchResultStep(v txView) txStep {
 		// as a start commit does.
 		write := baselinePatch(out.Hash, baselineRelaunch)
 		maps.Copy(write, session.LaunchTaskWorkDirPatch(v.Row, out.LaunchTaskWorkDir))
+		if out.WorkPermissions != v.Row.WorkPermissions {
+			write[session.WorkPermissionsMetadataKey] = out.WorkPermissions
+		}
 		maps.Copy(write, session.SystemPromptSessionKeyPatch(out.SystemPromptSessionKey))
 		step := txStep{Write: write, Done: true}
 		step.Facts.Events = []events.Event{{Type: events.SessionUpdated, Actor: "gc", Subject: res.TP.DisplayName(), Message: "agent relaunched (launch-only config change)"}}
@@ -270,8 +280,10 @@ func relaunchResultStep(v txView) txStep {
 	return drainBeginChecks(v, drainConfigDrift, step)
 }
 
-// causeStopActive: a stop request stands; the fallback drain begins none.
-const causeStopActive = "stop-active"
+const (
+	causeStopActive = "stop-active" // a stop request stands; the fallback drain begins none
+	causeWorkUnread = "work-unread" // the seat's work cannot be read now, nor the options it asks for
+)
 
 // driftRestartStep, on a confirmed stop that its own runtime read still
 // finds gone (goneNow), resets the row to start-pending for its restart,

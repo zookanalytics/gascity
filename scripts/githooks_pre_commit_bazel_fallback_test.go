@@ -60,6 +60,8 @@ func newPreCommitFixture(t *testing.T) *preCommitFixture {
 		"internal/api/genclient/client_gen.go",
 		"docs/reference/schema/city-schema.json",
 		"docs/reference/schema/city-schema.txt",
+		"docs/reference/schema/pack-schema.json",
+		"docs/reference/schema/pack-schema.txt",
 		"docs/reference/config.md",
 		"docs/reference/cli.md",
 	} {

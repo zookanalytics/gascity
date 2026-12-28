@@ -433,7 +433,11 @@ func (h *SessionHandle) Message(ctx context.Context, by sessionpkg.Actor, req Me
 		result = MessageResult{Replayed: held}
 		return result, err
 	}
-	resumeCommand, hints, err := h.startLaunch(id)
+	launch := h.startLaunch
+	if req.Delivery == DeliveryIntentInterruptNow {
+		launch = h.restartLaunch
+	}
+	resumeCommand, hints, err := launch(id)
 	if err != nil {
 		return MessageResult{}, err
 	}
@@ -594,7 +598,7 @@ func (h *SessionHandle) restartOnFailure(by *sessionpkg.Actor, id string, onFail
 	if onFailure != InterruptOnFailureRestart {
 		return nil, nil
 	}
-	resume, hints, err := h.startLaunch(id)
+	resume, hints, err := h.restartLaunch(id)
 	if err != nil {
 		return nil, fmt.Errorf("interrupting session %s, restarting it on failure: %w: %w", id, ErrInterruptNotSent, err)
 	}
@@ -839,15 +843,22 @@ func (h *SessionHandle) startDecision(id string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	if firstProviderSessionStart(info.State, pr.Metadata) &&
-		h.session.Resume.SessionIDFlag != "" &&
-		strings.TrimSpace(info.SessionKey) != "" {
-		command, err := startCommandWithSessionID(info, h.session)
-		return command, true, err
+	if h.session.StartRefusal != nil {
+		// Without a command the manager starts nothing, and reaches a live runtime.
+		if obs, err := h.manager.ObserveRuntimeForInfo(info, h.session.Hints.ProcessNames); err == nil && obs.Running {
+			return "", false, nil
+		}
+		return "", false, h.startRefused(id)
 	}
 	resumeInfo := info
 	if command := strings.TrimSpace(h.session.Command); command != "" {
 		resumeInfo.Command = command
+	}
+	if firstProviderSessionStart(info.State, pr.Metadata) &&
+		h.session.Resume.SessionIDFlag != "" &&
+		strings.TrimSpace(info.SessionKey) != "" {
+		command, err := startCommandWithSessionID(resumeInfo, h.session)
+		return command, true, err
 	}
 	if provider := strings.TrimSpace(h.session.Provider); provider != "" {
 		resumeInfo.Provider = provider
@@ -866,6 +877,19 @@ func (h *SessionHandle) startDecision(id string) (string, bool, error) {
 		return command, true, err
 	}
 	return sessionpkg.BuildResumeCommand(resumeInfo), !sessionpkg.ResumesConversation(resumeInfo), nil
+}
+
+// restartLaunch is startLaunch for what may stop the live runtime and start it
+// again. A session that may not be started is refused before anything is sent.
+func (h *SessionHandle) restartLaunch(id string) (string, runtime.Config, error) {
+	if h.session.StartRefusal != nil {
+		return "", runtime.Config{}, h.startRefused(id)
+	}
+	return h.startLaunch(id)
+}
+
+func (h *SessionHandle) startRefused(id string) error {
+	return fmt.Errorf("starting session %s: %w", id, h.session.StartRefusal)
 }
 
 // unlaunchedSessionKey reports whether the row's stored session key never
@@ -975,6 +999,7 @@ func (h *SessionHandle) historyProvider(info sessionpkg.Info) string {
 func (h *SessionHandle) runtimeHints() runtime.Config {
 	cfg := cloneRuntimeConfig(h.session.Hints)
 	cfg.Env = mergeStringMaps(cfg.Env, h.session.Env)
+	cfg.FreshCommand = strings.TrimSpace(h.session.Command)
 	return cfg
 }
 

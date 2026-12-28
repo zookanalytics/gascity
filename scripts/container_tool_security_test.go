@@ -69,9 +69,9 @@ func TestContainerCLIToolsRebuildWithPatchedGRPC(t *testing.T) {
 
 func TestAgentImageRebuildsBDAndGCWithPatchedGRPC(t *testing.T) {
 	const (
-		bdSourceRef    = "98652e20e06d6e1f5d20c54533dd5640119f6bc2"
-		bdSourceSHA256 = "071eb3e07796c5b84f47337a5bc8201f045bc5d136c3f6ea041e5ddc91deb319"
-		bdBuild        = "98652e20e06"
+		bdSourceRef    = "581c4b783230bee1a89d4f4818922f19881697cc"
+		bdSourceSHA256 = "7861e2ce20d01188bbe7d4f44990780716c9b2cdcc749a0cff3ecb0b916f3884"
+		bdBuild        = "581c4b78323"
 		bdBranch       = "HEAD"
 	)
 
@@ -173,6 +173,7 @@ func TestMCPMailImagePinsPatchedPythonDependencies(t *testing.T) {
 		"opentelemetry-api>=1.45.1",
 		"dnspython>=2.9.2",
 		"joserfc>=1.7.5",
+		"docutils>=0.23.1",
 	} {
 		if !strings.Contains(input, want) {
 			t.Errorf("mcp-agent-mail input requirements missing security floor %q", want)
@@ -209,6 +210,7 @@ func TestMCPMailImagePinsPatchedPythonDependencies(t *testing.T) {
 		"opentelemetry-api==1.45.1 \\",
 		"authlib==1.9.1 \\",
 		"dnspython==2.9.2 \\",
+		"docutils==0.23.2 \\",
 		// Lock-only CVE bumps: no input floor, so this pin is their only guard.
 		"bleach==6.4.0 \\",
 		"h2==4.4.1 \\",
@@ -887,9 +889,11 @@ func TestTrivyIgnoreRejectsPathPatternAndUnscopedWaivers(t *testing.T) {
 // forced forward. Dockerfile.base names the modules its gh and Dolt builds force,
 // and Dockerfile.agent names the ones its bd build forces. A waiver on a rebuilt
 // tool's path would let the scan gate mask a regressed rebuild instead of proving
-// the fix holds. kubectl is an upstream-signed prebuilt this repo installs rather
-// than builds, so only its pin can move its dependencies, and a kubectl waiver that
-// reviewedWaivers does not name fails here too.
+// the fix holds. The surviving reviewed waivers are the
+// two kubectl entries the pinned release does not clear (CVE-2026-97044 and
+// CVE-2026-97047, both x/net); kubectl is an upstream-signed
+// prebuilt this repo installs rather than builds, so nothing here can move its
+// dependencies, and a kubectl waiver outside that reviewed set fails here too.
 // gc's module waivers are enforced separately by
 // TestTrivyIgnoreDropsGCModuleWaiversPastThreshold.
 func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
@@ -921,11 +925,19 @@ func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
 		"CVE-2026-56859": true, "CVE-2026-56860": true, "CVE-2026-56862": true,
 	}
 	// Waivers that survive, checked as present so an entry cannot be dropped without
-	// a deliberate edit here, and as the only rebuilt-path or kubectl entries allowed,
-	// so the set cannot grow without one either. Nothing rebuilt from source is
-	// waived, so each entry is a kubectl waiver, and its statement in
-	// .trivyignore.yaml carries the reasoning.
+	// a deliberate edit here, and as the only rebuilt-path entries allowed, so the set
+	// cannot grow without one either. The bd and gc paths of the grpc pair were removed
+	// after both moved to 1.83.2; the gh and Dolt grpc paths (CVE-2026-84304,
+	// CVE-2026-84445) were removed once Dockerfile.base's own GRPC_VERSION also reached
+	// 1.83.2, clearing both CVEs for both binaries. The thrift entry (CVE-2026-43871)
+	// is gone entirely: Dockerfile.agent forced bd's thrift to 0.24.0 first, and
+	// Dockerfile.base's own THRIFT_VERSION has now followed for the Dolt rebuild, so
+	// no rebuilt path is waived for it and a regression below 0.24.0 fails the scan.
+	// Nothing rebuilt from source is waived here any more; only kubectl is, and
+	// kubectl is a prebuilt.
 	reviewedWaivers := map[string]map[string]bool{
+		// No kubectl release ships x/net >= 0.64.0 yet (v1.38.0 ships v0.63.0).
+		// The statements in .trivyignore.yaml carry the reasoning.
 		"CVE-2026-97044": {"usr/local/bin/kubectl": true},
 		"CVE-2026-97047": {"usr/local/bin/kubectl": true},
 	}

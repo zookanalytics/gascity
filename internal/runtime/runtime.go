@@ -1649,6 +1649,19 @@ type Config struct {
 	// Excluded from every fingerprint.
 	FreshOnly bool
 
+	// FreshCommand is Command without its conversation: the launch command with
+	// every option of this start. The session manager relaunches it when the
+	// start dies and it would otherwise go back to the command stored on the
+	// session, which lacks the options of the session and of its work. Providers
+	// ignore it. Excluded from every fingerprint.
+	FreshCommand string
+
+	// PermissionRestriction names the written permission setting that restricts
+	// the session, "" when none does. It is for a runtime that composes its own
+	// launch: such a setting may pass no flag, and then Command does not show it.
+	// Excluded from every fingerprint.
+	PermissionRestriction string
+
 	// BeginsConversation reports that Command begins a new conversation,
 	// not a resume of the session's own. The session Manager reads it for
 	// a start's opening text and its record of the conversation

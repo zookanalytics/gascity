@@ -879,6 +879,13 @@ func attachStepRefs(step formula.RecipeStep) []string {
 // still have committed, and a pour that stops part way leaves part of a run
 // behind.
 //
+// The one exception is a backend that refuses the batch as unsupported
+// (beads.IsGraphApplyUnsupported: a hosted server with no atomic multi-record
+// write does not serve issues.batchApply). Nothing was written, so the beads
+// are created one at a time as below, and a partial failure then rolls back
+// what was created (rollbackCreated), marking failed only the beads it could
+// not delete.
+//
 // Otherwise steps are created one at a time, in order (root first, then
 // children depth-first), and dependencies are wired after all beads exist.
 // On partial failure, already-created beads are marked with
@@ -897,31 +904,41 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 		recipe = recipeWithNativeStepDependencies(recipe)
 		opts.nativeStepTopologyPrepared = true
 	}
+	// inPlaceOfGraphApply is set when the beads are created one at a time in
+	// place of a graph apply the store's backend refused as unsupported. Such
+	// an instantiation also wires the ownership edges the graph apply's plan
+	// carries, and rolls back what it created if it fails part way.
+	inPlaceOfGraphApply := false
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
 			result, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
-			if err == nil {
+			switch {
+			case err == nil:
+				return result, nil
+			case beads.IsGraphApplyUnsupported(err):
+				graphApplyTracef("graph-apply unsupported fallback recipe=%s err=%v", recipe.Name, err)
+				inPlaceOfGraphApply = true
+			case !isTransientGraphApplyError(err):
+				return nil, err
+			default:
+				graphApplyTracef("graph-apply transient-error retry recipe=%s err=%v", recipe.Name, err)
+				timer := time.NewTimer(graphApplyTransientRetryDelay)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					return nil, fmt.Errorf("retrying graph apply for recipe %q: %w", recipe.Name, ctx.Err())
+				}
+				result, retryErr := instantiateViaGraphApply(ctx, applier, recipe, opts)
+				if retryErr != nil {
+					graphApplyTracef("graph-apply retry-error recipe=%s first_err=%v retry_err=%v", recipe.Name, err, retryErr)
+					return nil, fmt.Errorf("retrying graph apply for recipe %q: %w", recipe.Name, retryErr)
+				}
 				return result, nil
 			}
-			if !isTransientGraphApplyError(err) {
-				return nil, err
-			}
-			graphApplyTracef("graph-apply transient-error retry recipe=%s err=%v", recipe.Name, err)
-			timer := time.NewTimer(graphApplyTransientRetryDelay)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				return nil, fmt.Errorf("retrying graph apply for recipe %q: %w", recipe.Name, ctx.Err())
-			}
-			result, retryErr := instantiateViaGraphApply(ctx, applier, recipe, opts)
-			if retryErr != nil {
-				graphApplyTracef("graph-apply retry-error recipe=%s first_err=%v retry_err=%v", recipe.Name, err, retryErr)
-				return nil, fmt.Errorf("retrying graph apply for recipe %q: %w", recipe.Name, retryErr)
-			}
-			return result, nil
+		} else {
+			graphApplyTracef("graph-apply unavailable recipe=%s store=%s", recipe.Name, beads.PhysicalStoreKey(store))
 		}
-		graphApplyTracef("graph-apply unavailable recipe=%s store=%s", recipe.Name, beads.PhysicalStoreKey(store))
 	}
 
 	// Merge variable defaults from recipe with caller-provided vars.
@@ -932,6 +949,10 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 	idMapping := make(map[string]string, len(recipe.Steps))
 	createdParentByStep := make(map[string]string, len(recipe.Steps))
 	var createdIDs []string
+	var created []createdBead
+	fail := func(cause error) error {
+		return failSequentialInstantiation(store, created, cause, inPlaceOfGraphApply, nil)
+	}
 	embeddedDeps := make(map[string]bool)
 	pendingAssignees := make(map[string]string)
 	graphWorkflow := preservesGraphActionTypes(recipe)
@@ -1081,26 +1102,27 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 		// as agent-readable templates resolved at claim time.
 		if strings.Contains(b.Title, "{{") {
 			if residual := formula.CheckResidualVars(b.Title); len(residual) > 0 {
-				return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("step %q: bead title contains unresolved variable(s) %s — missing or misspelled --var(s)?", step.ID, strings.Join(residual, ", ")))
+				return nil, fail(fmt.Errorf("step %q: bead title contains unresolved variable(s) %s — missing or misspelled --var(s)?", step.ID, strings.Join(residual, ", ")))
 			}
 		}
 		// Same guard, extended to routing metadata — see #5060.
 		if err := validateResidualRoutingVars(step.ID, b.Metadata); err != nil {
-			return nil, failInstantiation(markFailed(store, createdIDs), err)
+			return nil, fail(err)
 		}
 		if err := validateTimeoutMetadataVars(step.ID, b.Metadata); err != nil {
-			return nil, failInstantiation(markFailed(store, createdIDs), err)
+			return nil, fail(err)
 		}
 
-		created, err := store.Create(b)
+		bead, err := store.Create(b)
 		if err != nil {
-			// Best-effort cleanup: mark already-created beads as failed.
-			return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("creating bead for step %q: %w", step.ID, err))
+			// Best-effort cleanup of the beads already created (fail).
+			return nil, fail(fmt.Errorf("creating bead for step %q: %w", step.ID, err))
 		}
 
-		idMapping[step.ID] = created.ID
-		createdParentByStep[step.ID] = created.ParentID
-		createdIDs = append(createdIDs, created.ID)
+		idMapping[step.ID] = bead.ID
+		createdParentByStep[step.ID] = bead.ParentID
+		createdIDs = append(createdIDs, bead.ID)
+		created = append(created, createdBead{id: bead.ID, status: bead.Status})
 
 	}
 
@@ -1118,12 +1140,12 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 			if dep.Type == "parent-child" && createdParentByStep[dep.StepID] != toID {
 				parentID := toID
 				if err := store.Update(fromID, beads.UpdateOpts{ParentID: &parentID}); err != nil {
-					return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("setting parent for dep %s->%s: %w", dep.StepID, dep.DependsOnID, err))
+					return nil, fail(fmt.Errorf("setting parent for dep %s->%s: %w", dep.StepID, dep.DependsOnID, err))
 				}
 				createdParentByStep[dep.StepID] = toID
 			}
 			if err := store.DepAdd(fromID, toID, dep.Type); err != nil {
-				return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("wiring dep %s->%s: %w", dep.StepID, dep.DependsOnID, err))
+				return nil, fail(fmt.Errorf("wiring dep %s->%s: %w", dep.StepID, dep.DependsOnID, err))
 			}
 		}
 	}
@@ -1140,8 +1162,26 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 				continue
 			}
 			if err := store.DepAdd(fromID, dep.DependsOnID, dep.Type); err != nil {
-				return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("wiring external dep %s->%s: %w", stepID, dep.DependsOnID, err))
+				return nil, fail(fmt.Errorf("wiring external dep %s->%s: %w", stepID, dep.DependsOnID, err))
 			}
+		}
+	}
+	if inPlaceOfGraphApply && !recipe.RootOnly {
+		plan, _, rootKey, err := buildRecipeApplyPlan(recipe, opts)
+		if err != nil {
+			return nil, fail(fmt.Errorf("rebuilding the graph apply plan for its ownership edges: %w", err))
+		}
+		// A tracks dep the recipe itself names is already wired above.
+		wired := func(stepID string) bool {
+			for _, dep := range recipe.Deps {
+				if dep.StepID == stepID && dep.DependsOnID == rootKey && dep.Type == "tracks" {
+					return true
+				}
+			}
+			return false
+		}
+		if err := wirePlanOwnershipEdges(store, plan, rootKey, "", idMapping, wired); err != nil {
+			return nil, fail(err)
 		}
 	}
 
@@ -1155,7 +1195,7 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 				continue
 			}
 			if err := store.Update(beadID, beads.UpdateOpts{Assignee: &assignee}); err != nil {
-				return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("assigning graph step %q: %w", stepID, err))
+				return nil, fail(fmt.Errorf("assigning graph step %q: %w", stepID, err))
 			}
 		}
 	}
@@ -1167,7 +1207,7 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 				continue
 			}
 			if err := activateFencedGraphWorkflowBead(store, beadID); err != nil {
-				return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("activating graph step %q: %w", step.ID, err))
+				return nil, fail(fmt.Errorf("activating graph step %q: %w", step.ID, err))
 			}
 		}
 	}
@@ -1187,6 +1227,10 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 
 // InstantiateFragment creates beads from a rootless recipe fragment and stamps
 // them onto an existing workflow root.
+//
+// Like Instantiate, it prefers the store's graph apply, and when the store's
+// backend refuses that as unsupported it creates the beads one at a time and
+// rolls back what it created if that fails part way.
 func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe *formula.FragmentRecipe, opts FragmentOptions) (*FragmentResult, error) {
 	_ = ctx
 
@@ -1215,17 +1259,34 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 		}
 		priorityOverride = clonePriority(root.Priority)
 	}
+	// inPlaceOfGraphApply is set when the beads are created one at a time in
+	// place of a graph apply the store's backend refused as unsupported. Such
+	// an instantiation also wires the ownership edges the graph apply's plan
+	// carries, and rolls back what it created if it fails part way.
+	inPlaceOfGraphApply := false
 	if IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
 			opts.PriorityOverride = priorityOverride
-			return instantiateFragmentViaGraphApply(ctx, store, applier, recipe, opts)
+			result, err := instantiateFragmentViaGraphApply(ctx, store, applier, recipe, opts)
+			if err == nil || !beads.IsGraphApplyUnsupported(err) {
+				return result, err
+			}
+			graphApplyTracef("graph-apply fragment-unsupported fallback root=%s err=%v", opts.RootID, err)
+			inPlaceOfGraphApply = true
+		} else {
+			graphApplyTracef("graph-apply fragment-unavailable root=%s store=%s", opts.RootID, beads.PhysicalStoreKey(store))
 		}
-		graphApplyTracef("graph-apply fragment-unavailable root=%s store=%s", opts.RootID, beads.PhysicalStoreKey(store))
 	}
 
 	vars := applyVarDefaults(opts.Vars, recipe.Vars)
 	idMapping := make(map[string]string, len(recipe.Steps))
 	var createdIDs []string
+	var created []createdBead
+	// A fragment bead the rollback can only close carries the partial-fragment
+	// marker fan-out's resume skips, so a retry starts the fragment afresh.
+	fail := func(cause error) error {
+		return failSequentialInstantiation(store, created, cause, inPlaceOfGraphApply, map[string]string{beadmeta.PartialFragmentMetadataKey: "true"})
+	}
 	createdParentByStep := make(map[string]string, len(recipe.Steps))
 	embeddedDeps := make(map[string]bool)
 	pendingAssignees := make(map[string]string)
@@ -1312,24 +1373,25 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 		// Same residual-var guard as Instantiate — see #618.
 		if strings.Contains(b.Title, "{{") {
 			if residual := formula.CheckResidualVars(b.Title); len(residual) > 0 {
-				return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("step %q: bead title contains unresolved variable(s) %s — missing or misspelled --var(s)?", step.ID, strings.Join(residual, ", ")))
+				return nil, fail(fmt.Errorf("step %q: bead title contains unresolved variable(s) %s — missing or misspelled --var(s)?", step.ID, strings.Join(residual, ", ")))
 			}
 		}
 		// Same guard, extended to routing metadata — see #5060.
 		if err := validateResidualRoutingVars(step.ID, b.Metadata); err != nil {
-			return nil, failInstantiation(markFailed(store, createdIDs), err)
+			return nil, fail(err)
 		}
 		if err := validateTimeoutMetadataVars(step.ID, b.Metadata); err != nil {
-			return nil, failInstantiation(markFailed(store, createdIDs), err)
+			return nil, fail(err)
 		}
 
-		created, err := store.Create(b)
+		bead, err := store.Create(b)
 		if err != nil {
-			return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("creating fragment bead for step %q: %w", step.ID, err))
+			return nil, fail(fmt.Errorf("creating fragment bead for step %q: %w", step.ID, err))
 		}
-		idMapping[step.ID] = created.ID
-		createdParentByStep[step.ID] = created.ParentID
-		createdIDs = append(createdIDs, created.ID)
+		idMapping[step.ID] = bead.ID
+		createdParentByStep[step.ID] = bead.ParentID
+		createdIDs = append(createdIDs, bead.ID)
+		created = append(created, createdBead{id: bead.ID, status: bead.Status})
 	}
 
 	for _, dep := range recipe.Deps {
@@ -1344,12 +1406,12 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 		if dep.Type == "parent-child" && createdParentByStep[dep.StepID] != toID {
 			parentID := toID
 			if err := store.Update(fromID, beads.UpdateOpts{ParentID: &parentID}); err != nil {
-				return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("setting fragment parent for dep %s->%s: %w", dep.StepID, dep.DependsOnID, err))
+				return nil, fail(fmt.Errorf("setting fragment parent for dep %s->%s: %w", dep.StepID, dep.DependsOnID, err))
 			}
 			createdParentByStep[dep.StepID] = toID
 		}
 		if err := store.DepAdd(fromID, toID, dep.Type); err != nil {
-			return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("wiring fragment dep %s->%s: %w", dep.StepID, dep.DependsOnID, err))
+			return nil, fail(fmt.Errorf("wiring fragment dep %s->%s: %w", dep.StepID, dep.DependsOnID, err))
 		}
 	}
 	for stepID, deps := range externalDepsByStep {
@@ -1365,8 +1427,26 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 				continue
 			}
 			if err := store.DepAdd(fromID, dep.DependsOnID, dep.Type); err != nil {
-				return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("wiring external fragment dep %s->%s: %w", stepID, dep.DependsOnID, err))
+				return nil, fail(fmt.Errorf("wiring external fragment dep %s->%s: %w", stepID, dep.DependsOnID, err))
 			}
+		}
+	}
+	if inPlaceOfGraphApply {
+		plan, err := buildFragmentApplyPlan(store, recipe, opts)
+		if err != nil {
+			return nil, fail(fmt.Errorf("rebuilding the graph apply plan for its ownership edges: %w", err))
+		}
+		// A tracks dep the caller names on the root is already wired above.
+		wired := func(stepID string) bool {
+			for _, dep := range externalDepsByStep[stepID] {
+				if dep.DependsOnID == opts.RootID && dep.Type == "tracks" {
+					return true
+				}
+			}
+			return false
+		}
+		if err := wirePlanOwnershipEdges(store, plan, "", opts.RootID, idMapping, wired); err != nil {
+			return nil, fail(err)
 		}
 	}
 
@@ -1379,7 +1459,7 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 			continue
 		}
 		if err := store.Update(beadID, beads.UpdateOpts{Assignee: &assignee}); err != nil {
-			return nil, failInstantiation(markFailed(store, createdIDs), fmt.Errorf("assigning fragment step %q: %w", stepID, err))
+			return nil, fail(fmt.Errorf("assigning fragment step %q: %w", stepID, err))
 		}
 	}
 
@@ -1974,7 +2054,8 @@ func existingLogicalBeadIDIndex(store beads.MoleculeTarget, rootID string) (map[
 // RecipeClass returns the coordination class of the beads instantiating recipe
 // produces, which decides the store its molecule belongs in.
 //
-// Instantiate materializes a recipe as one atomic plan, so the plan is
+// Instantiate materializes a recipe as one plan (atomically where the store
+// serves a graph apply, one bead at a time where it does not), so the plan is
 // classified wholesale, as coordclass.ClassifyGraphPlan does: a single
 // graph-marked step makes the whole molecule graph class, which keeps its
 // intra-plan edges inside one store. Steps a RootOnly recipe never creates are

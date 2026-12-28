@@ -91,7 +91,7 @@ func (c startupPromptCity) startupAgent(info session.Info, transport string) *co
 // resolve, or a nudge that fails to render, refuses the start.
 func (c startupPromptCity) launchHints(probe openWorkProbe) session.LaunchHints {
 	return func(_ context.Context, info session.Info, pr session.PersistedResponse, hints runtime.Config) (runtime.Config, error) {
-		resolved, transport, err := resolveWorkerLaunchProvider(c.path, c.cfg, info, strings.TrimSpace(pr.Metadata["real_world_app_session_kind"]), pr.Metadata)
+		resolved, transport, _, err := resolveWorkerLaunchProvider(c.path, c.cfg, info, strings.TrimSpace(pr.Metadata["real_world_app_session_kind"]), pr.Metadata)
 		if err != nil {
 			return runtime.Config{}, err
 		}

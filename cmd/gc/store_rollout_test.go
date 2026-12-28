@@ -1503,6 +1503,31 @@ func TestCloseControlStoreHandleClosesEveryStoreTheRegistryDoesNotKeep(t *testin
 	}
 }
 
+// TestControlWorkflowInProgressLeavesTheKeptNativeStoreOpen pins the
+// deep-idle check's close: it opens the same legs the readiness scan reads, so
+// an owned leg can be the native store the control path keeps for the scope,
+// and closing it would fail every later control open with ErrStoreClosed.
+func TestControlWorkflowInProgressLeavesTheKeptNativeStoreOpen(t *testing.T) {
+	useControlStoreRegistryForTest(t)
+	keptStorage := &closeCountingStorage{}
+	kept := beads.NewNativeDoltStoreOverStorageForTest(keptStorage)
+	nativeControlStores.retain("/scope", "binding", kept)
+	installControlReadyLegSourcesFn(t, func(string, string, *config.City) ([]beads.Store, []beads.Store, error) {
+		handle, _ := nativeControlStores.acquire("/scope", "binding")
+		return nil, []beads.Store{handle}, nil
+	})
+
+	if _, err := controlWorkflowInProgress(t.TempDir()); err != nil {
+		t.Fatalf("controlWorkflowInProgress: %v", err)
+	}
+	if keptStorage.closed != 0 {
+		t.Fatalf("the kept native store was closed %d times by the workflow-in-progress check, want 0", keptStorage.closed)
+	}
+	if got, _ := nativeControlStores.acquire("/scope", "binding"); got != beads.Store(kept) {
+		t.Fatalf("acquire after the check = %T, want the store the scope keeps", got)
+	}
+}
+
 // TestOpenControlStoreAtForCityLogsAChosenBdStoreAtDebug pins the control
 // path's logging. The control dispatcher opens a store on every readiness poll
 // and dispatched control bead. A city that turned native transport off gets
