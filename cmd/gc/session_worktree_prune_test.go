@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1217,8 +1218,8 @@ func TestPruneAgentHomeWorktreeIfSafe_OtherSessionNestedDirBlocks(t *testing.T) 
 	if rigProbe.removeInvoked {
 		t.Error("WorktreeRemove invoked while a different open session works beneath the worktree")
 	}
-	if !strings.Contains(stderr.String(), "active session dir") {
-		t.Errorf("expected active-session reason log; got %q", stderr.String())
+	if want := "open session session-2 records " + nested + ", which lies inside it"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to name the open session and the folder it records: %q", stderr.String(), want)
 	}
 	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
@@ -1240,8 +1241,8 @@ func TestPruneAgentHomeWorktreeIfSafe_OtherSessionSameDirBlocks(t *testing.T) {
 	if rigProbe.removeInvoked {
 		t.Error("WorktreeRemove invoked while a different open session records the same worktree")
 	}
-	if !strings.Contains(stderr.String(), "active session dir") {
-		t.Errorf("expected active-session reason log; got %q", stderr.String())
+	if want := "open session session-2 records it as " + fx.workerDir; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to name the open session and the folder it records: %q", stderr.String(), want)
 	}
 	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
@@ -1543,11 +1544,10 @@ func helperPrunes(t *testing.T, cfg *config.City) {
 	t.Fatal("the city has no helper agent")
 }
 
-// TestReclaimClosedWorkerDirKeepsTheFolderWhenTheOpenRowsDoNotRead pins that
-// the session-close step fails closed when it cannot list the open sessions:
-// it cannot tell whether another session records the folder, so the folder
-// stays.
-func TestReclaimClosedWorkerDirKeepsTheFolderWhenTheOpenRowsDoNotRead(t *testing.T) {
+// TestReclaimClosedWorkerDirKeepsTheFolderWhenTheRowsDoNotRead pins that the
+// session-close step fails closed when it cannot list the session rows: it
+// cannot tell whether another session records the folder, so the folder stays.
+func TestReclaimClosedWorkerDirKeepsTheFolderWhenTheRowsDoNotRead(t *testing.T) {
 	c := newCLIPruneCity(t)
 	dir := c.worktree(filepath.Join(c.helperWT, "unlisted"))
 	row := c.session("helper-unlisted", dir, nil)
@@ -1563,8 +1563,496 @@ func TestReclaimClosedWorkerDirKeepsTheFolderWhenTheOpenRowsDoNotRead(t *testing
 	var stderr bytes.Buffer
 	reclaimClosedWorkerDir(sessionFrontDoor(failingListStore{c.store}), row.ID, c.cityDir, cfg, &stderr)
 	assertFolder(t, dir, true, stderr.String())
-	if !strings.Contains(stderr.String(), "listing open sessions") {
-		t.Fatalf("stderr = %q, want it to say the open sessions did not list", stderr.String())
+	if !strings.Contains(stderr.String(), "listing the sessions") {
+		t.Fatalf("stderr = %q, want it to say the sessions did not list", stderr.String())
+	}
+}
+
+// keeperRow creates a session row of agent demo/keeper, an agent other than
+// the helper slots, that records dir as its folder, and closes it unless open
+// is set.
+func (c *cliPruneCity) keeperRow(dir string, open bool) beads.Bead {
+	c.t.Helper()
+	row := c.session("keeper", dir, map[string]string{"agent_name": "demo/keeper", "template": "demo/keeper"})
+	if !open {
+		if err := c.store.Close(row.ID); err != nil {
+			c.t.Fatalf("Close(%s): %v", row.ID, err)
+		}
+	}
+	return row
+}
+
+// reclaimHelperSlot creates a session of the helper slot demo/helper-1 working
+// in dir, closes it, and runs the prune of that close with the helper agent
+// pruning its folder, returning what the prune logged.
+func (c *cliPruneCity) reclaimHelperSlot(dir string) string {
+	c.t.Helper()
+	row := c.session("helper-1", dir, map[string]string{"agent_name": "demo/helper-1"})
+	if err := c.store.Close(row.ID); err != nil {
+		c.t.Fatalf("Close(%s): %v", row.ID, err)
+	}
+	cfg, err := loadCityConfig(c.cityDir)
+	if err != nil {
+		c.t.Fatalf("loadCityConfig: %v", err)
+	}
+	helperPrunes(c.t, cfg)
+	var stderr bytes.Buffer
+	reclaimClosedWorkerDir(sessionFrontDoor(c.store), row.ID, c.cityDir, cfg, &stderr)
+	return stderr.String()
+}
+
+// plantIgnoredFile writes a file in dir that the rig's repository ignores, as
+// build output or a cache is, and returns its path. git status does not list
+// it, so it keeps no folder by itself.
+func plantIgnoredFile(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "worktrees", "build-output")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte("cache\n"), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+// volumeTakesForOne reports whether the volume under t's temporary folders
+// takes alt for the name of a folder made there as name, asking the disk as
+// the prune's guard does. A volume that folds letter case or Unicode forms,
+// such as macOS's default APFS, takes such a spelling for the folder. One that
+// does not, such as Linux's default ext4, has nothing under it.
+func volumeTakesForOne(t *testing.T, name, alt string) bool {
+	t.Helper()
+	parent := t.TempDir()
+	if err := os.Mkdir(filepath.Join(parent, name), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", name, err)
+	}
+	want, err := os.Stat(filepath.Join(parent, name))
+	if err != nil {
+		t.Fatalf("stat %s: %v", name, err)
+	}
+	got, err := os.Stat(filepath.Join(parent, alt))
+	return err == nil && os.SameFile(want, got)
+}
+
+// TestReclaimClosedWorkerDirKeepsAFolderAnotherAgentsSessionRecords runs the
+// prune of a helper slot's close over a real clean and pushed worktree that a
+// session row of another agent also records, open or closed, under each name
+// that can reach the same folder. The folder stays, with the files git ignores
+// in it, and the prune names the row that keeps it, wherever the disk takes
+// the name for the folder: the same work_dir, a session made by hand under
+// another alias, another letter case or another Unicode form of the name on a
+// volume that folds them, and a folder inside it. A folder beside it, or a
+// closed row's folder that no longer exists, lets the folder go, and so does a
+// spelling the volume takes for another folder.
+func TestReclaimClosedWorkerDirKeepsAFolderAnotherAgentsSessionRecords(t *testing.T) {
+	foldsCase := volumeTakesForOne(t, "probe-shared", "PROBE-SHARED")
+	foldsUnicode := volumeTakesForOne(t, "probe-caf\u00e9", "probe-cafe\u0301")
+	for _, tc := range []struct {
+		name string
+		// folder is the closing slot's folder under the helpers' folder.
+		folder string
+		// record makes the folder the other row records from the slot's
+		// folder dir.
+		record func(t *testing.T, dir string) string
+		open   bool
+		manual bool
+		stays  bool
+		// keep is the end of the keep line, given the folder the row records.
+		keep func(recorded string) string
+	}{
+		{
+			name: "a closed row records the same work_dir", folder: "shared",
+			record: func(_ *testing.T, dir string) string { return dir }, stays: true,
+			keep: func(recorded string) string { return "records it as " + recorded },
+		},
+		{
+			name: "a session made by hand under another alias records it", folder: "shared",
+			record: func(_ *testing.T, dir string) string { return dir }, manual: true, stays: true,
+			keep: func(recorded string) string { return "records it as " + recorded },
+		},
+		{
+			name: "a closed row records another letter case", folder: "shared",
+			record: func(_ *testing.T, dir string) string { return filepath.Join(filepath.Dir(dir), "SHARED") }, stays: foldsCase,
+			keep: func(recorded string) string { return "records it as " + recorded },
+		},
+		{
+			name: "an open row records another letter case", folder: "shared",
+			record: func(_ *testing.T, dir string) string { return filepath.Join(filepath.Dir(dir), "SHARED") }, open: true, stays: foldsCase,
+			keep: func(recorded string) string { return "records it as " + recorded },
+		},
+		{
+			name: "a closed row records another Unicode form", folder: "caf\u00e9",
+			record: func(_ *testing.T, dir string) string { return filepath.Join(filepath.Dir(dir), "cafe\u0301") }, stays: foldsUnicode,
+			keep: func(recorded string) string { return "records it as " + recorded },
+		},
+		{
+			name: "a closed row records a folder inside it", folder: "outer",
+			record: func(t *testing.T, dir string) string {
+				inside := filepath.Join(dir, "worktrees", "keeper")
+				plantIgnoredFile(t, inside)
+				return inside
+			}, stays: true,
+			keep: func(recorded string) string { return "records " + recorded + ", which lies inside it" },
+		},
+		{
+			name: "a closed row records a folder beside it", folder: "own",
+			record: func(t *testing.T, dir string) string {
+				beside := filepath.Join(filepath.Dir(dir), "keeper")
+				plantIgnoredFile(t, beside)
+				return beside
+			},
+		},
+		{
+			name: "a closed row records a folder inside it that no longer exists", folder: "outer",
+			record: func(_ *testing.T, dir string) string { return filepath.Join(dir, "worktrees", "gone") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCLIPruneCity(t)
+			dir := c.worktree(filepath.Join(c.helperWT, tc.folder))
+			ignored := plantIgnoredFile(t, dir)
+			recorded := tc.record(t, dir)
+			var other beads.Bead
+			if tc.manual {
+				other = c.session("helper-by-hand", recorded, map[string]string{"alias": "helper-by-hand", "agent_name": "helper-by-hand"})
+				if err := c.store.Close(other.ID); err != nil {
+					t.Fatalf("Close(%s): %v", other.ID, err)
+				}
+			} else {
+				other = c.keeperRow(recorded, tc.open)
+			}
+
+			stderr := c.reclaimHelperSlot(dir)
+			assertFolder(t, dir, tc.stays, stderr)
+			if !tc.stays {
+				return
+			}
+			if _, err := os.Stat(ignored); err != nil {
+				t.Fatalf("the ignored file %s did not survive the close: %v; stderr=%q", ignored, err, stderr)
+			}
+			state := "closed"
+			if tc.open {
+				state = "open"
+			}
+			want := fmt.Sprintf("not pruning worker_dir %s: %s session %s of agent %s %s", dir, state, other.ID, other.Metadata["agent_name"], tc.keep(recorded))
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("stderr = %q, want the keep line naming the folder and the row: %q", stderr, want)
+			}
+		})
+	}
+}
+
+// TestReclaimClosedWorkerDirKeepsAFolderReachedThroughAHandMadeLink runs the
+// prune through a link made by hand, demo/worker-12 -> demo/shared, which
+// makes worker-12's folder demo/worker-12/job the folder keeper records as
+// demo/shared/job. Closing worker-12's session, while keeper has no open
+// session, leaves keeper's folder and the files git ignores in it, and the
+// prune names keeper's row. With no row of keeper's, the prune removes the
+// folder through the link.
+func TestReclaimClosedWorkerDirKeepsAFolderReachedThroughAHandMadeLink(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		keeper bool
+	}{
+		{name: "keeper's closed row records the folder", keeper: true},
+		{name: "no other session records it"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCLIPruneCity(t)
+			demo := filepath.Join(c.cityDir, ".gc", "worktrees", "demo")
+			keeperDir := c.worktree(filepath.Join(demo, "shared", "job"))
+			ignored := plantIgnoredFile(t, keeperDir)
+			if err := os.Symlink(filepath.Join(demo, "shared"), filepath.Join(demo, "worker-12")); err != nil {
+				t.Fatalf("link worker-12 to shared: %v", err)
+			}
+			var keeper beads.Bead
+			if tc.keeper {
+				keeper = c.keeperRow(keeperDir, false)
+			}
+
+			stderr := c.reclaimHelperSlot(filepath.Join(demo, "worker-12", "job"))
+			assertFolder(t, keeperDir, tc.keeper, stderr)
+			if !tc.keeper {
+				return
+			}
+			if _, err := os.Stat(ignored); err != nil {
+				t.Fatalf("keeper's ignored file %s did not survive the close: %v; stderr=%q", ignored, err, stderr)
+			}
+			if want := "closed session " + keeper.ID + " of agent demo/keeper records it as " + keeperDir; !strings.Contains(stderr, want) {
+				t.Fatalf("stderr = %q, want the keep line naming keeper's row: %q", stderr, want)
+			}
+		})
+	}
+}
+
+// TestReclaimClosedWorkerDirSetsTheSlotsOwnHistoryAside runs the prune of a
+// pool slot's close over a real clean and pushed worktree that the slot's
+// earlier sessions also record, closed: the slot's own history does not keep
+// its folder, so it goes. A closed session of the named session on the same
+// template is another agent's, so it keeps the folder.
+func TestReclaimClosedWorkerDirSetsTheSlotsOwnHistoryAside(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		named bool
+	}{
+		{name: "the slot's earlier sessions record it"},
+		{name: "a closed named session on the same template records it", named: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCLIPruneCity(t)
+			dir := c.worktree(filepath.Join(c.helperWT, "helper-1"))
+			slot := map[string]string{"agent_name": "demo/helper-1", "pool_managed": "true", "pool_slot": "1"}
+			var rows []beads.Bead
+			for _, name := range []string{"helper-1-first", "helper-1-second", "helper-1"} {
+				rows = append(rows, c.session(name, dir, maps.Clone(slot)))
+			}
+			var named beads.Bead
+			if tc.named {
+				named = c.session("helper", dir, map[string]string{
+					"agent_name": "demo/helper", "session_origin": "named", sessionpkg.NamedSessionMetadataKey: "true",
+				})
+				rows = append(rows, named)
+			}
+			for _, row := range rows {
+				if err := c.store.Close(row.ID); err != nil {
+					t.Fatalf("Close(%s): %v", row.ID, err)
+				}
+			}
+			cfg, err := loadCityConfig(c.cityDir)
+			if err != nil {
+				t.Fatalf("loadCityConfig: %v", err)
+			}
+
+			var stderr bytes.Buffer
+			reclaimClosedWorkerDir(sessionFrontDoor(c.store), rows[2].ID, c.cityDir, cfg, &stderr)
+			assertFolder(t, dir, tc.named, stderr.String())
+			if want := "closed session " + named.ID + " of agent demo/helper records it as " + dir; tc.named && !strings.Contains(stderr.String(), want) {
+				t.Fatalf("stderr = %q, want the keep line naming the named session's row: %q", stderr.String(), want)
+			}
+		})
+	}
+}
+
+// TestReclaimClosedWorkerDirPrunesBehindALinkedWorktreesRoot runs the prune of
+// a helper slot's close in a city whose whole worktrees folder is a link to
+// another disk's folder, while another agent's closed row records a folder
+// beside the slot's under the same root: the slot's folder still goes.
+func TestReclaimClosedWorkerDirPrunesBehindALinkedWorktreesRoot(t *testing.T) {
+	c := newCLIPruneCity(t)
+	if err := os.Symlink(t.TempDir(), filepath.Join(c.cityDir, ".gc", "worktrees")); err != nil {
+		t.Fatalf("link the worktrees folder: %v", err)
+	}
+	dir := c.worktree(filepath.Join(c.helperWT, "helper-1"))
+	beside := filepath.Join(c.helperWT, "keeper")
+	plantIgnoredFile(t, beside)
+	c.keeperRow(beside, false)
+
+	stderr := c.reclaimHelperSlot(dir)
+	assertFolder(t, dir, false, stderr)
+	assertFolder(t, beside, true, stderr)
+}
+
+// TestReclaimClosedWorkerDirKeepsTheFolderWhenARecordedFolderCannotBeRead pins
+// that the prune fails closed on a folder another session records that the
+// disk cannot answer for, here one behind a link loop: it cannot tell whether
+// that folder is the slot's, so the slot's folder stays and the prune names
+// the row.
+func TestReclaimClosedWorkerDirKeepsTheFolderWhenARecordedFolderCannotBeRead(t *testing.T) {
+	c := newCLIPruneCity(t)
+	dir := c.worktree(filepath.Join(c.helperWT, "helper-1"))
+	loops := t.TempDir()
+	if err := os.Symlink(filepath.Join(loops, "b"), filepath.Join(loops, "a")); err != nil {
+		t.Fatalf("link a to b: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(loops, "a"), filepath.Join(loops, "b")); err != nil {
+		t.Fatalf("link b to a: %v", err)
+	}
+	recorded := filepath.Join(loops, "a", "job")
+	keeper := c.keeperRow(recorded, false)
+
+	stderr := c.reclaimHelperSlot(dir)
+	assertFolder(t, dir, true, stderr)
+	if want := "comparing " + recorded + ", which closed session " + keeper.ID + " of agent demo/keeper records"; !strings.Contains(stderr, want) || !strings.Contains(stderr, "(failing closed)") {
+		t.Fatalf("stderr = %q, want it to fail closed naming the row and its folder: %q", stderr, want)
+	}
+}
+
+// TestReclaimClosedWorkerDirKeepsTheFolderWhenARecordedFolderDoesNotAnswer
+// pins the deadline on the prune's comparison of the folders other sessions
+// record. The disk does not answer a read of the folder another agent's closed
+// row records, as an automount can leave a lookup waiting, until the test
+// ends. The prune keeps the slot's folder once recordedFolderCompareTimeout
+// passes, says so, and returns while that read still waits. So the locks the
+// slot's next session is created under are free, and another slot's close
+// removes its folder.
+func TestReclaimClosedWorkerDirKeepsTheFolderWhenARecordedFolderDoesNotAnswer(t *testing.T) {
+	c := newCLIPruneCity(t)
+	cfg, err := loadCityConfig(c.cityDir)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	helperPrunes(t, cfg)
+	keeperDir := filepath.Join(c.helperWT, "keeper")
+	if err := os.MkdirAll(keeperDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", keeperDir, err)
+	}
+	c.keeperRow(keeperDir, false)
+	resolvedKeeper, err := filepath.EvalSymlinks(keeperDir)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", keeperDir, err)
+	}
+
+	// The first read of keeper's folder waits until the test ends.
+	waiting, answer := make(chan struct{}), make(chan struct{})
+	var first sync.Once
+	origStat, origTimeout := recordedFolderStat, recordedFolderCompareTimeout
+	t.Cleanup(func() { recordedFolderStat, recordedFolderCompareTimeout = origStat, origTimeout })
+	t.Cleanup(func() { close(answer) })
+	recordedFolderStat = func(path string) (os.FileInfo, error) {
+		hold := false
+		if path == resolvedKeeper {
+			first.Do(func() { hold = true })
+		}
+		if hold {
+			close(waiting)
+			<-answer
+		}
+		return os.Stat(path)
+	}
+	// The deadline is what this test pins, and the held read decides its race.
+	recordedFolderCompareTimeout = 100 * time.Millisecond
+
+	dir := c.worktree(filepath.Join(c.helperWT, "helper-1"))
+	row := c.session("helper-1", dir, map[string]string{"agent_name": "demo/helper-1"})
+	if err := c.store.Close(row.ID); err != nil {
+		t.Fatalf("Close(%s): %v", row.ID, err)
+	}
+	var stderr bytes.Buffer
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		reclaimClosedWorkerDir(sessionFrontDoor(c.store), row.ID, c.cityDir, cfg, &stderr)
+	}()
+	awaitClose(t, waiting, "the prune's read of keeper's folder")
+	awaitClose(t, returned, "the prune's return while its read of keeper's folder waits")
+	assertFolder(t, dir, true, stderr.String())
+	if want := "not pruning worker_dir " + dir + ": comparing the folders other sessions record did not finish within 100ms (failing closed)"; !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want the deadline's keep line %q", stderr.String(), want)
+	}
+
+	const template, slot = "demo/helper", "demo/helper-1"
+	identifiers, err := derivePoolSessionIdentifiers(cfg, template, poolSessionCreateIdentity{AgentName: slot, Slot: 1, TransientSlot: true}, "")
+	if err != nil {
+		t.Fatalf("derivePoolSessionIdentifiers: %v", err)
+	}
+	lockIDs := poolSessionCreateLockIdentifiers(identifiers, slot, "")
+	for _, id := range lockIDs {
+		locked, err := citySessionIdentifierLockHeld(c.cityDir, id)
+		if err != nil {
+			t.Fatalf("probing the lock on %s: %v", id, err)
+		}
+		if locked {
+			t.Fatalf("the lock on %s is held while the read of keeper's folder waits", id)
+		}
+	}
+
+	// The other slot's comparison answers, so its deadline races a goroutine
+	// and takes the floor for such a timer.
+	recordedFolderCompareTimeout = testutil.GoroutineRaceTimeout
+	other := c.worktree(filepath.Join(c.helperWT, "helper-2"))
+	otherRow := c.session("helper-2", other, map[string]string{"agent_name": "demo/helper-2"})
+	if err := c.store.Close(otherRow.ID); err != nil {
+		t.Fatalf("Close(%s): %v", otherRow.ID, err)
+	}
+	var otherStderr bytes.Buffer
+	reclaimClosedWorkerDir(sessionFrontDoor(c.store), otherRow.ID, c.cityDir, cfg, &otherStderr)
+	assertFolder(t, other, false, otherStderr.String())
+}
+
+// TestRecordedFolderProbeRemembersAMissingFolder pins the probe's bound on a
+// city's history: the first folder it finds missing records the shallowest
+// missing folder above it, and every folder beneath that one answers apart
+// without another lookup, as the rows of a previous host's home do.
+func TestRecordedFolderProbeRemembersAMissingFolder(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	probe, err := newRecordedFolderProbe(target)
+	if err != nil {
+		t.Fatalf("newRecordedFolderProbe: %v", err)
+	}
+	gone := filepath.Join(root, "old-home")
+	for _, dir := range []string{filepath.Join(gone, "city", "a"), filepath.Join(gone, "city", "b"), filepath.Join(gone, "x")} {
+		if rel, err := probe.relation(dir); err != nil || rel != folderApart {
+			t.Fatalf("relation(%s) = %v, %v, want apart", dir, rel, err)
+		}
+	}
+	if len(probe.missing) != 1 || probe.missing[0] != gone {
+		t.Fatalf("missing = %q, want only %q", probe.missing, gone)
+	}
+	for dir, want := range map[string]folderRelation{
+		target:                                  folderIs,
+		filepath.Join(target, "missing", "sub"): folderApart,
+		root:                                    folderApart,
+	} {
+		if rel, err := probe.relation(dir); err != nil || rel != want {
+			t.Fatalf("relation(%s) = %v, %v, want %v", dir, rel, err, want)
+		}
+	}
+	inside := filepath.Join(target, "sub")
+	if err := os.Mkdir(inside, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	if rel, err := probe.relation(inside); err != nil || rel != folderInside {
+		t.Fatalf("relation(%s) = %v, %v, want inside", inside, rel, err)
+	}
+}
+
+// TestRecordedFolderProbeFailsWhenAComparedFolderCannotBeRead pins that a read
+// that fails while the probe walks a recorded folder's resolved path is an
+// error, which keeps the folder (sessionRecordsBlockPrune), and not an answer
+// that the two folders are apart. Here the read of the probe's own folder fails
+// as the walk reaches it from a folder inside it, after that folder's links
+// resolved. A folder the walk finds gone is no error: it lies apart, as a
+// recorded folder that does not exist does.
+func TestRecordedFolderProbeFailsWhenAComparedFolderCannotBeRead(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	inside := filepath.Join(target, "sub")
+	beside := filepath.Join(root, "beside")
+	for _, dir := range []string{inside, beside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	probeFailingAt := func(dir string, readErr error) *recordedFolderProbe {
+		t.Helper()
+		probe, err := newRecordedFolderProbe(target)
+		if err != nil {
+			t.Fatalf("newRecordedFolderProbe: %v", err)
+		}
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("resolve %s: %v", dir, err)
+		}
+		probe.stat = func(path string) (os.FileInfo, error) {
+			if path == resolved {
+				return nil, &os.PathError{Op: "stat", Path: path, Err: readErr}
+			}
+			return os.Stat(path)
+		}
+		return probe
+	}
+
+	readErr := errors.New("input/output error")
+	if rel, err := probeFailingAt(target, readErr).relation(inside); !errors.Is(err, readErr) {
+		t.Fatalf("relation(%s) with the read of %s failing = %v, %v, want the read's error", inside, target, rel, err)
+	}
+	if rel, err := probeFailingAt(beside, os.ErrNotExist).relation(beside); err != nil || rel != folderApart {
+		t.Fatalf("relation(%s) with it gone during the walk = %v, %v, want apart", beside, rel, err)
 	}
 }
 

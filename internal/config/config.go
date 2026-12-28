@@ -3401,10 +3401,12 @@ type DaemonConfig struct {
 	// session goes.
 	// Removal is gated on: path lives under the city's .gc/worktrees/ tree,
 	// not a managed worktree (one gc worktree ensure provisioned, which only
-	// its owner removes), no live process working in it, clean working tree,
-	// no unpushed commits, no git worktree of any repository beneath it with
-	// uncommitted changes or provisioned by gc worktree ensure, and no
-	// repository stored beneath it, such as a clone or a bare repository. Nil
+	// its owner removes), no live process working in it, no other session
+	// recording it or a folder inside it (see the agent's prune_worker_dir),
+	// clean working tree, no unpushed commits, no git worktree of any
+	// repository beneath it with uncommitted changes or provisioned by gc
+	// worktree ensure, and no repository stored beneath it, such as a clone
+	// or a bare repository. Nil
 	// (unset) defaults to true so pool worktrees do not accumulate without
 	// bound across pool recycles. Set to false to keep every session's
 	// worktree for post-session diagnostics.
@@ -3466,10 +3468,8 @@ func (d *DaemonConfig) AutoReapClosedBeadWorktreesMinAge() time.Duration {
 // worker_dir when the session's record closes; its agent's
 // prune_worker_dir decides whether it does. The default is true: pool
 // worktrees are transient by design and accumulate without bound otherwise.
-// Removal is still gated on per-worktree safety probes (not a managed
-// worktree, nothing live working in the tree, clean tree, no unpushed
-// commits, no worktree of any repository beneath it with uncommitted changes
-// or provisioned by gc worktree ensure, no repository stored beneath it).
+// Removal is still gated on the per-worktree safety probes the
+// AutoPruneWorkerDir field lists.
 func (d *DaemonConfig) AutoPruneWorkerDirEnabled() bool {
 	if d.AutoPruneWorkerDir == nil {
 		return true
@@ -4012,13 +4012,20 @@ type Agent struct {
 	// or reconciler closed it, so a session that closes while no controller
 	// runs keeps its folder. Removal keeps the safety gates
 	// [daemon] auto_prune_worker_dir lists, and auto_prune_worker_dir = false
-	// keeps every session's folder. Agents that share a work_dir must not
-	// prune it. Set prune_worker_dir = false on each of them: a pool-managed
-	// agent prunes when the setting is unset. Pruning deletes the shared
-	// folder whenever the other agent has no open session, with every file
-	// git ignores in it, such as build output and caches, and nothing reports
-	// that loss. An agent that starts in the folder while it is being removed
-	// finds it gone.
+	// keeps every session's folder. The removal keeps a folder that another
+	// agent's session records as its own, or a folder that holds one, whether
+	// that session is open or closed, and logs which session keeps it. The
+	// disk decides whether two names are one folder, so each of these counts:
+	// the same work_dir, a link made by hand, and another letter case or
+	// Unicode form of the name on a disk that folds them. A pool slot's own
+	// earlier sessions do not keep its folder, and a named session on the
+	// same template counts as another agent's. So a folder two agents share
+	// stays, with every file git ignores in it, such as build output and
+	// caches. That protection lasts while a session row records the folder,
+	// and the reaper's closed-wisp purge can delete closed session rows once
+	// they reach its purge age. Once the other agent's last row is gone, the
+	// removal deletes the shared folder, and nothing reports that loss. An
+	// agent that starts in the folder while it is being removed finds it gone.
 	PruneWorkerDir *bool `toml:"prune_worker_dir,omitempty"`
 	// TmuxAlias overrides the tmux session_name for pool and factory-created
 	// manual sessions of this agent. When unset, sessions fall back to the

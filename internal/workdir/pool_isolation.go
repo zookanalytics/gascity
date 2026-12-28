@@ -20,6 +20,10 @@ import (
 // and compares the results. It fails closed: a work_dir template that
 // errors on either probe is reported as an error rather than ignored.
 //
+// Config loading does not run this check, so a pool whose instances share a
+// working directory loads. What protects a shared folder is the worker_dir
+// prune of a session close (cmd/gc, sessionRecordsBlockPrune).
+//
 // A merely-unset max_active_sessions is deliberately NOT treated as an
 // implicit pool: it is the ordinary shape of a default singleton/
 // named-session agent (the ubiquitous `[[agent]] name = "example-agent"` minimal
@@ -61,9 +65,9 @@ func ValidatePoolWorkDirIsolation(cityPath, cityName string, agents []config.Age
 // active session — as opposed to merely defaulting to an unset
 // max_active_sessions, which SupportsExpandedSessionIdentities treats as
 // "unlimited" for identity-discovery purposes but which is also the
-// ordinary shape of a default singleton/named-session agent. Isolation
-// enforcement needs the narrower, explicit-only reading so it does not hard
-// fail every minimally-configured agent that never opted into pooling.
+// ordinary shape of a default singleton/named-session agent.
+// ValidatePoolWorkDirIsolation checks only the agents it reports, so the check
+// never fails a minimally-configured agent that never opted into pooling.
 //
 // Exported for reuse by callers outside this package that need the same
 // narrow "explicit pool signal" reading — e.g. cmd/gc's MCP-projection

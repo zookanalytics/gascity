@@ -486,14 +486,14 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_OtherSessionNestedDirBlocks(t *testing
 	if rigProbe.removeInvoked {
 		t.Error("WorktreeRemove invoked while a different open session works beneath the worktree")
 	}
-	if !strings.Contains(stderr.String(), "active session dir") {
-		t.Errorf("expected active-session reason log; got %q", stderr.String())
+	if want := "open session session-2 records " + nested + ", which lies inside it"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to name the open session and the folder it records: %q", stderr.String(), want)
 	}
 	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }
 
 // TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot
-// builds sessionDirs with openSessionWorkDirs, rather than by hand, from a
+// builds sessionDirs with sessionRecordWorkDirs, rather than by hand, from a
 // snapshot that lists the prunable pool session as open. The session's own
 // worker_dir is therefore in the set and must not block reclaiming its
 // worktree.
@@ -507,7 +507,7 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_PrunesSessionPresentInOpenSnapshot(t *
 	snapshot := newSessionBeadSnapshotFromInfos([]sessionpkg.Info{info})
 	pruneLiveness := worktreeLivenessInputs{
 		live:        liveWorktreeState{scanned: true},
-		sessionDirs: openSessionWorkDirs(fx.cityPath, snapshot.OpenInfos()),
+		sessionDirs: sessionRecordWorkDirs(fx.cityPath, fx.cfg, info, snapshot.OpenInfos()),
 	}
 	// Guard the setup: the session's worker_dir really is in the set, so a
 	// passing prune proves the self-filter, not an accidentally-empty set.
@@ -539,7 +539,7 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderAnotherOpenSessionInTheSna
 	snapshot := newSessionBeadSnapshotFromInfos([]sessionpkg.Info{info, successor})
 	pruneLiveness := worktreeLivenessInputs{
 		live:        liveWorktreeState{scanned: true},
-		sessionDirs: openSessionWorkDirs(fx.cityPath, snapshot.OpenInfos()),
+		sessionDirs: sessionRecordWorkDirs(fx.cityPath, fx.cfg, info, snapshot.OpenInfos()),
 	}
 
 	var stderr bytes.Buffer
@@ -547,8 +547,8 @@ func TestPruneAgentHomeWorktreeIfSafeInfo_KeepsAFolderAnotherOpenSessionInTheSna
 	if rigProbe.removeInvoked {
 		t.Fatalf("WorktreeRemove invoked for a folder another open session records; log: %q", stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "active session dir") {
-		t.Errorf("expected active-session reason log; got %q", stderr.String())
+	if want := "open session session-2 records it as " + fx.workerDir; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to name the open session and the folder it records: %q", stderr.String(), want)
 	}
 	assertNoWorktreeStaleMarker(t, fx.workerDir)
 }

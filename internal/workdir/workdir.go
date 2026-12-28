@@ -278,10 +278,11 @@ func ResolveWorkDirPathStrict(cityPath, cityName, qualifiedName string, a config
 		// wisp sessions) even though nothing in its static config predicts
 		// that. Falling through to the bare city path here would let those
 		// instances silently share a working directory. Agents that DO carry
-		// an explicit pool signal are excluded: RequiresPoolWorkDirIsolationCheck
-		// already fails config validation at init time if their work_dir
-		// doesn't vary per instance, so auto-isolating here would just mask
-		// a misconfiguration ValidatePoolWorkDirIsolation is supposed to catch.
+		// an explicit pool signal (RequiresPoolWorkDirIsolationCheck) keep the
+		// directory their config names, so a pool configured to share one
+		// shares it. Nothing checks at config load that their work_dir varies
+		// per instance; what protects a shared folder is the worker_dir prune
+		// of a session close (cmd/gc, sessionRecordsBlockPrune).
 		if a.Dir == "" && qualifiedName != a.QualifiedName() && !RequiresPoolWorkDirIsolationCheck(a) {
 			return filepath.Join(WorktreesRoot(cityPath), agent.SanitizeQualifiedNameForSession(qualifiedName)), nil
 		}
