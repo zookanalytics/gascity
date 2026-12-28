@@ -46,8 +46,8 @@ type verbPass struct {
 	launch, adopted *launchRow
 }
 
-// verbCall is the verb section's Call: a Launch's endpoint ticket
-// (admitTicket), or, once an adoption's commit landed, the side effects a
+// verbCall is the verb section's Call: a Launch's endpoint ticket and the options
+// of its work (admitTicket), or, once an adoption's commit landed, the side effects a
 // launch installs (plan C5a3): the agent's hooks and its ACP route
 // (installAgentSideEffects), as legacy's tick installs them for every
 // desired agent. Legacy's adoption (recoverRunningPendingCreate) runs no
@@ -80,7 +80,9 @@ func prepareAdoption(_ context.Context, r effectReads, v txView) (*preparedStart
 	}
 	repaired := foldInfo(v.Row, concretePoolWorkDirRepairPatch(startCandidate{info: v.Row, tp: res.TP}, v.World.CityPath, v.World.Env.Cfg))
 	launch := recordedLaunchWorkDir(repaired, v.World.CityPath, res.TP.WorkDir)
-	return prepareRow(r, v.World, v.Row, res.TP, launch, transcriptIn(v.World, repaired, res.TP, launch.dir), false)
+	sources := rowOptionSources(r, v.World, v.Row)
+	sources.adopts = true
+	return prepareRowWith(r, v.World, v.Row, res.TP, launch, transcriptIn(v.World, repaired, res.TP, launch.dir), false, sources)
 }
 
 // transcriptIn is the state of row's session key's transcript in dir,
@@ -117,17 +119,25 @@ var errTemplateUnresolved = errors.New("v2 start: the row's template is unresolv
 // there (S-1), through the read-only stores: it writes nothing. callerWake
 // is the start's startCandidate.callerWake.
 func prepareRow(r effectReads, w *World, row session.Info, tp TemplateParams, launch launchWorkDirChoice, transcript sessTranscriptState, callerWake bool) (*preparedStart, error) {
-	// The claimed-work probe reads the seat's work through the city work
-	// legs (NEW2-1), never the sessions store. The trigger, its root and its
-	// drain source are read by id through the same legs (legsTriggerResolver),
-	// as legacy's start reads them through withTriggerBeadResolver: r.city is
-	// the sessions store, which on a split city holds none of them.
+	return prepareRowWith(r, w, row, tp, launch, transcript, callerWake, rowOptionSources(r, w, row))
+}
+
+// rowOptionSources is what a launch of row reads a work bead's options from.
+// The claimed-work probe reads the seat's work through the city work
+// legs (NEW2-1), never the sessions store. The trigger, its root and its
+// drain source are read by id through the same legs (legsTriggerResolver),
+// as legacy's start reads them through withTriggerBeadResolver: r.city is
+// the sessions store, which on a split city holds none of them.
+func rowOptionSources(r effectReads, w *World, row session.Info) dispatchOptionSources {
 	seat := seatWorkFor(r.legs, releaseScope(row, w.Env.Cfg))
-	sources := dispatchOptionSources{
+	return dispatchOptionSources{
 		claimedWork: reachableClaimedWorkProbe(seat),
 		trigger:     legsTriggerResolver(r.legs),
 		openWork:    liveOpenWorkProbe(seat),
 	}
+}
+
+func prepareRowWith(r effectReads, w *World, row session.Info, tp TemplateParams, launch launchWorkDirChoice, transcript sessTranscriptState, callerWake bool, sources dispatchOptionSources) (*preparedStart, error) {
 	prepared, _, err := buildPreparedStartWithTranscript(startCandidate{info: row, tp: tp, callerWake: callerWake}, w.CityPath, w.Env.Cfg, r.city, nil, sources, &launch, &transcript)
 	return prepared, err
 }
@@ -153,7 +163,7 @@ func verbStep(adopt bool) func(txView, *preparedStart, error) txStep {
 		case !ok || res.Err != nil:
 			return healInstead(v, txStep{Refuse: causeTemplate, Err: res.Err})
 		case cause == causeNotPresent && !adopt:
-			return txStep{Pass: verbPass{launch: &launchRow{w: v.World, row: v.Row, tp: res.TP, agent: res.Agent}}}
+			return txStep{Pass: verbPass{launch: &launchRow{w: v.World, row: v.Row, bound: boundRow(v), tp: res.TP, agent: res.Agent}}}
 		case cause != "":
 			return txStep{Refuse: cause}
 		}
@@ -168,6 +178,18 @@ func verbStep(adopt bool) func(txView, *preparedStart, error) txStep {
 		adopted := &launchRow{w: v.World, row: v.Row, tp: res.TP, agent: res.Agent}
 		return txStep{Write: startCommit(prepared, v.Row, v.Now), Last: true, Facts: noted, Pass: verbPass{adopted: adopted}}
 	}
+}
+
+// boundRow is v's row with the work the PreWake binds it to: the bead a pool seat
+// is started for is stamped on the row by the start's own write.
+func boundRow(v txView) session.Info {
+	row := foldInfo(v.Row, v.It.folded())
+	if v.Alloc != nil {
+		if e := v.Alloc.Snapshot.Entries[v.It.Key]; e != nil && e.Binding != nil {
+			row = foldInfo(row, e.Binding.Patch)
+		}
+	}
+	return row
 }
 
 // healInstead is refuse, a start's refusal before its PreWake, or the A6

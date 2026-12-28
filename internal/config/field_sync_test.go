@@ -510,6 +510,8 @@ func TestProviderFieldSync(t *testing.T) {
 		"SystemPromptFileFlag":   "launch-flag config set in [providers], not patched; the API's provider-patch wire carries ProviderPatch",
 		"PrintArgs":              "internal print-mode args, not patched",
 		"TitleModel":             "internal title-model key, not patched",
+		"optionFlags":            "derived from args by normalization, never written in config",
+		"readFlags":              "derived from args by normalization, never written in config",
 	}
 
 	// Fields on ProviderPatch that don't map 1:1 to ProviderSpec.

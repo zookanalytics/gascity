@@ -197,6 +197,13 @@ func TestGcBdReadHealsABundledCacheCompositionRejects(t *testing.T) {
 	for _, args := range [][]string{{"show", "demo-abc"}, {"--rig", "frontend", "show", "fe-abc"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			cityDir := newBdTrimsTestCity(t)
+			// The health check runs only for a city whose bd store is
+			// initialized, so the composition under test needs one.
+			writeScopeMetadata(t, cityDir, map[string]string{
+				"backend":       "dolt",
+				"dolt_mode":     "server",
+				"dolt_database": "hq",
+			})
 			cacheDir := corruptBundledBdCacheMarker(t, cityDir)
 			before := snapBdTrimCounters()
 			var stdout, stderr bytes.Buffer

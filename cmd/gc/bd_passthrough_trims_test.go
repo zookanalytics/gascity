@@ -160,22 +160,25 @@ func TestGcBdPassthroughRunsNoFullConfigLoad(t *testing.T) {
 			return []string{"--city", cityDir}
 		}},
 		{"bd-level --rig", false, 0, func(*testing.T, string) []string { return []string{"--rig", "frontend"} }},
-		// The registry scans decide the city, so their load stays (it runs
-		// the one cold pass); it must run inside the invocation scope, so the
-		// passthrough's own load is a memo hit and nothing composes twice.
-		{"registered rig cwd", false, 1, func(t *testing.T, cityDir string) []string {
+		// The registry scans decide the city. They read cfg.Rigs without a
+		// readiness pass, so no pass runs there; the passthrough's own load
+		// is a memo hit and nothing composes twice.
+		{"registered rig cwd", false, 0, func(t *testing.T, cityDir string) []string {
 			registerBdTrimsCity(t, cityDir)
 			t.Setenv("GC_CITY_PATH", "")
 			setCwd(t, filepath.Join(cityDir, "frontend"))
 			return nil
 		}},
-		{"GC_RIG only", false, 1, func(t *testing.T, cityDir string) []string {
+		{"GC_RIG only", false, 0, func(t *testing.T, cityDir string) []string {
 			registerBdTrimsCity(t, cityDir)
 			t.Setenv("GC_CITY_PATH", "")
 			t.Setenv("GC_RIG", "frontend")
 			return nil
 		}},
 	}
+	// registryScans names the shapes whose city-deciding step is a registry
+	// scan, which composes the city to read cfg.Rigs.
+	registryScans := map[string]bool{"registered rig cwd": true, "GC_RIG only": true}
 	for _, shape := range shapes {
 		for _, argv := range argvs {
 			t.Run(shape.name+"/"+strings.Join(argv.args, " "), func(t *testing.T) {
@@ -205,8 +208,8 @@ func TestGcBdPassthroughRunsNoFullConfigLoad(t *testing.T) {
 					want.fullLoads = 0
 				}
 				// A read composes only where the step that decides the city
-				// loads it (the shapes that run a pass).
-				if argv.read && shape.passes == 0 {
+				// loads it: the registry scans, which read cfg.Rigs.
+				if argv.read && !registryScans[shape.name] {
 					want.composes = 0
 				}
 				if got != want {
@@ -305,9 +308,15 @@ func TestBdPassthroughConfigFallsBackToTheFullLoadOnACacheCompositionRejects(t *
 
 // TestBdPassthroughConfigNeedsNoFallbackForAnAbsentCache pins why the fallback
 // is rare: an ABSENT bundled cache (a fresh binary's content hash names a new
-// cache dir) is rebuilt by composition itself, offline.
+// cache dir) is rebuilt by composition itself, offline. A read composes for
+// the health check, which runs only for a city whose bd store is initialized.
 func TestBdPassthroughConfigNeedsNoFallbackForAnAbsentCache(t *testing.T) {
-	newBdTrimsTestCity(t)
+	cityDir := newBdTrimsTestCity(t)
+	writeScopeMetadata(t, cityDir, map[string]string{
+		"backend":       "dolt",
+		"dolt_mode":     "server",
+		"dolt_database": "hq",
+	})
 	source, _ := builtinpacks.Source("bd")
 	commit := strings.TrimPrefix(config.BundledSourcePinnedVersion(source), "sha:")
 	cacheDir := config.GlobalRepoCachePath(os.Getenv("GC_HOME"), source, commit)

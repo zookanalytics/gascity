@@ -1596,6 +1596,7 @@ type startOps interface {
 	recordUnconfirmedNudge(name, message string, cause error) string
 	sendKeys(name, text string) error
 	paneBusy(name string) (bool, error)
+	setRemainOnExit(name string) error
 	disableMouseAndActivity(name string) error
 	applyMouseMode(name string, mouseOn bool) error
 	runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error
@@ -2035,6 +2036,10 @@ func (o *tmuxStartOps) paneBusy(name string) (bool, error) {
 	return o.tm.paneBusy(target)
 }
 
+func (o *tmuxStartOps) setRemainOnExit(name string) error {
+	return o.tm.SetRemainOnExit(name, true)
+}
+
 func (o *tmuxStartOps) disableMouseAndActivity(name string) error {
 	o.tm.run("set-option", "-t", name, "mouse", "off")             //nolint:errcheck
 	o.tm.run("set-option", "-wt", name, "monitor-activity", "off") //nolint:errcheck
@@ -2308,6 +2313,8 @@ func doStartSession(ctx context.Context, ops startOps, name string, cfg runtime.
 		return err
 	}
 
+	// Enable remain-on-exit for crash forensics. Best-effort.
+	_ = ops.setRemainOnExit(name)
 	// Headless sessions disable mouse tracking and monitor-activity to avoid
 	// terminal escape sequences leaking into agent stdin during controller polls.
 	if !cfg.MouseOn {
