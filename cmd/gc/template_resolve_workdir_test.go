@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 func writeTemplateResolveCityConfig(t *testing.T, cityPath, beadsProvider string) {
@@ -548,5 +549,86 @@ func TestRediscoveredNamedBeadWorkDirUsesAliasNotTemplate(t *testing.T) {
 	sharedWorkDir := filepath.Join(cityPath, ".gc", "worktrees", "demo", "worker")
 	if tp.WorkDir == sharedWorkDir {
 		t.Fatalf("WorkDir collapsed onto the shared template path %q", sharedWorkDir)
+	}
+}
+
+// TestNamedSessionWorkDirIsItsOwnOnEveryPath pins one work_dir for the named
+// session demo/boot, whose one-session template demo/witness has another
+// name, on each cmd/gc path that creates the session or reads its folder:
+// v2's named create, legacy's desired-state sync, the CLI's on-demand
+// materialize and the gc session logs fallback for a session with no row
+// (SESSION-ID-017).
+func TestNamedSessionWorkDirIsItsOwnOnEveryPath(t *testing.T) {
+	t.Setenv("GC_SESSION", "fake")
+	city := func(cityPath string) *config.City {
+		return &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Rigs:      []config.Rig{{Name: "demo", Path: filepath.Join(cityPath, "repos", "demo")}},
+			Agents: []config.Agent{{
+				Name:              "witness",
+				Dir:               "demo",
+				StartCommand:      "true",
+				WorkDir:           ".gc/worktrees/{{.Rig}}/{{.AgentBase}}",
+				MaxActiveSessions: intPtr(1),
+			}},
+			NamedSessions: []config.NamedSession{{Name: "boot", Template: "witness", Dir: "demo", Mode: "always"}},
+		}
+	}
+	rowWorkDir := func(t *testing.T, store beads.StoreReader) string {
+		t.Helper()
+		rows, err := store.ListByLabel(sessionBeadLabel, 0)
+		if err != nil {
+			t.Fatalf("listing session rows: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("session rows = %d, want 1", len(rows))
+		}
+		return rows[0].Metadata["work_dir"]
+	}
+	for _, tc := range []struct {
+		name    string
+		workDir func(t *testing.T, cityPath string, cfg *config.City) string
+	}{
+		{name: "v2 named create", workDir: func(t *testing.T, cityPath string, cfg *config.City) string {
+			store := beads.NewMemStore()
+			h := newNamedHarness(t, cityPath, nil)
+			h.reserve(t, "c1")
+			h.runAll(t, &createPass{cfg: cfg, store: store}, namedPlan(t, cfg, "c1", "demo/boot"))
+			if e := h.entry(t); !e.Landed {
+				t.Fatalf("settlement = %+v, want landed", e)
+			}
+			return rowWorkDir(t, store)
+		}},
+		{name: "legacy named sync", workDir: func(t *testing.T, cityPath string, cfg *config.City) string {
+			store := beads.NewMemStore()
+			legacyNamedSync(t, cityPath, cfg, store, runtime.NewFake())
+			return rowWorkDir(t, store)
+		}},
+		{name: "CLI materialize", workDir: func(t *testing.T, cityPath string, cfg *config.City) string {
+			store := beads.NewMemStore()
+			if _, err := ensureSessionForTemplate(cityPath, cfg, store, "demo/boot", io.Discard); err != nil {
+				t.Fatalf("ensureSessionForTemplate: %v", err)
+			}
+			return rowWorkDir(t, store)
+		}},
+		{name: "logs fallback", workDir: func(t *testing.T, cityPath string, cfg *config.City) string {
+			workDir, ok := resolveConfiguredSessionLogContext(cityPath, cfg, "demo/boot")
+			if !ok {
+				t.Fatal("resolveConfiguredSessionLogContext = not found, want found")
+			}
+			return workDir
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cityPath, "repos", "demo"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			want := filepath.Join(cityPath, ".gc", "worktrees", "demo", "boot")
+			if got := tc.workDir(t, cityPath, city(cityPath)); got != want {
+				t.Fatalf("work_dir = %q, want the session's own %q, not its template's %q",
+					got, want, filepath.Join(cityPath, ".gc", "worktrees", "demo", "witness"))
+			}
+		})
 	}
 }

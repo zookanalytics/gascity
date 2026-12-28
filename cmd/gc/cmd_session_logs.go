@@ -10,7 +10,6 @@ import (
 
 	"github.com/gastownhall/gascity/internal/config"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
-	workdirutil "github.com/gastownhall/gascity/internal/workdir"
 	"github.com/gastownhall/gascity/internal/worker"
 	workertranscript "github.com/gastownhall/gascity/internal/worker/transcript"
 	"github.com/spf13/cobra"
@@ -181,8 +180,9 @@ func resolveConfiguredSessionLogContext(cityPath string, cfg *config.City, ident
 	}
 	cityName := loadedCityName(cfg, cityPath)
 	if spec, ok, _ := findNamedSessionSpecForTarget(cfg, cityName, identifier); ok && spec.Agent != nil {
-		workDirQualifiedName := workdirutil.SessionQualifiedName(cityPath, *spec.Agent, cfg.Rigs, spec.Identity, "")
-		workDir, err := resolveWorkDirForQualifiedName(cityPath, cfg, spec.Agent, workDirQualifiedName)
+		// The session's own identity, whatever its template's session
+		// count (SESSION-ID-017).
+		workDir, err := resolveWorkDirForQualifiedName(cityPath, cfg, spec.Agent, spec.Identity)
 		if err != nil || strings.TrimSpace(workDir) == "" {
 			return "", false
 		}

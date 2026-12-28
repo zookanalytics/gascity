@@ -3318,7 +3318,11 @@ func TestHandleProviderSessionCreateRejectsAsync(t *testing.T) {
 	}
 }
 
-func TestMaterializeNamedSession_RebrandedSingletonKeepsTemplateWorkDirIdentity(t *testing.T) {
+// TestMaterializeNamedSession_OneSessionTemplateUsesTheSessionsOwnWorkDir pins
+// the API's on-demand create of the named session myrig/boot, whose
+// one-session template myrig/witness has another name, to the work_dir the
+// reconciler gives it: the session's own (SESSION-ID-017).
+func TestMaterializeNamedSession_OneSessionTemplateUsesTheSessionsOwnWorkDir(t *testing.T) {
 	fs := newSessionFakeState(t)
 	fs.cfg.Agents = []config.Agent{{
 		Name:              "witness",
@@ -3349,7 +3353,7 @@ func TestMaterializeNamedSession_RebrandedSingletonKeepsTemplateWorkDirIdentity(
 	if err != nil {
 		t.Fatalf("get bead: %v", err)
 	}
-	wantWorkDir := filepath.Join(fs.cityPath, ".gc", "worktrees", "myrig", "witness")
+	wantWorkDir := filepath.Join(fs.cityPath, ".gc", "worktrees", "myrig", "boot")
 	if got := bead.Metadata["work_dir"]; got != wantWorkDir {
 		t.Fatalf("work_dir = %q, want %q", got, wantWorkDir)
 	}

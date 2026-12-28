@@ -169,10 +169,13 @@ func ExpandCommandTemplate(command, cityPath, cityName string, a config.Agent, r
 	return ExpandTemplateStrict(command, ctx)
 }
 
-// SessionQualifiedName returns the canonical work_dir identity for a concrete
-// session instance. Single-session agents keep their template identity unless
-// an explicit name, such as a resolved tmux_alias, supplies the concrete
-// session identity; pooled agents use the alias or generated explicit name.
+// SessionQualifiedName returns the work_dir identity for a session of the
+// template a, such as one gc session new or a pool starts. Single-session
+// agents keep their template identity unless an explicit name, such as a
+// resolved tmux_alias, supplies the concrete session identity; pooled agents
+// use the alias or generated explicit name. A configured named session does
+// not resolve through it: its work_dir takes the session's own identity,
+// whatever a's session count (SESSION-ID-017).
 func SessionQualifiedName(cityPath string, a config.Agent, rigs []config.Rig, alias, explicitName string) string {
 	if !a.SupportsMultipleSessions() {
 		if strings.TrimSpace(alias) == "" {

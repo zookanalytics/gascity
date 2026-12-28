@@ -21,7 +21,6 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/lanesubmit"
 	"github.com/gastownhall/gascity/internal/storeref"
-	workdirutil "github.com/gastownhall/gascity/internal/workdir"
 	"github.com/gastownhall/gascity/internal/worker"
 )
 
@@ -462,9 +461,9 @@ func (s *Server) materializeNamedSessionWithContext(ctx context.Context, store b
 	if err != nil {
 		return "", err
 	}
-	var workDir string
-	workDirQualifiedName := workdirutil.SessionQualifiedName(s.state.CityPath(), *spec.Agent, s.state.Config().Rigs, spec.Identity, "")
-	workDir, err = s.resolveSessionWorkDir(*spec.Agent, workDirQualifiedName)
+	// The session's own identity, whatever its template's session count
+	// (SESSION-ID-017).
+	workDir, err := s.resolveSessionWorkDir(*spec.Agent, spec.Identity)
 	if err != nil {
 		return "", err
 	}
