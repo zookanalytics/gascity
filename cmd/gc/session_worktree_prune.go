@@ -157,7 +157,52 @@ func worktreeLivenessBlocksPrune(workerDir string, liveness worktreeLivenessInpu
 		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: %s\n", workerDir, why) //nolint:errcheck
 		return true
 	}
-	return sessionRecordsBlockPrune(workerDir, liveness.sessionDirs, selfID, stderr)
+	return sessionRecordsBlockPruneBounded(workerDir, liveness.sessionDirs, selfID, stderr)
+}
+
+// recordedFolderCompareTimeout bounds how long a prune waits for its
+// comparison of the folders other session rows record
+// (sessionRecordsBlockPruneBounded). A comparison that has not answered cannot
+// say the folders are apart, so the folder stays, as it does for any folder
+// the disk cannot answer for. The deadline sits far above what a comparison
+// takes while the disk answers, so it ends only a wait on a lookup the disk is
+// not answering. A value too short keeps a folder the prune would have
+// removed, and one too long holds the closing slot's next session and every
+// later reclaim that much longer. A test shortens it.
+var recordedFolderCompareTimeout = 10 * time.Second
+
+// sessionRecordsBlockPruneBounded is sessionRecordsBlockPrune under
+// recordedFolderCompareTimeout. The comparison looks up on disk folders that
+// rows recorded long ago, such as a previous host's home, and a lookup through
+// an automount or a network filesystem can wait without limit, while the prune
+// holds the closing slot's name locks and the controller's one reclaim
+// (reclaimClosedWorkerDir). So a comparison that has not answered by the
+// deadline keeps the folder, logging that it did not finish, and the prune
+// returns, which lets those go. A lookup cannot be interrupted, so the
+// comparison runs on a goroutine of its own, which ends once the disk answers,
+// and its late answer goes unread.
+func sessionRecordsBlockPruneBounded(workerDir string, dirs []sessionWorkDir, selfID string, stderr io.Writer) bool {
+	type comparison struct {
+		keep bool
+		log  string
+	}
+	answered := make(chan comparison, 1)
+	go func() {
+		var log strings.Builder
+		keep := sessionRecordsBlockPrune(workerDir, dirs, selfID, &log)
+		answered <- comparison{keep: keep, log: log.String()}
+	}()
+	timeout := recordedFolderCompareTimeout
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	select {
+	case c := <-answered:
+		io.WriteString(stderr, c.log) //nolint:errcheck
+		return c.keep
+	case <-deadline.C:
+		fmt.Fprintf(stderr, "session reconciler: not pruning worker_dir %s: comparing the folders other sessions record did not finish within %s (failing closed)\n", workerDir, timeout) //nolint:errcheck
+		return true
+	}
 }
 
 // sessionRecordsBlockPrune reports whether a row other than selfID's records
@@ -169,7 +214,9 @@ func worktreeLivenessBlocksPrune(workerDir string, liveness worktreeLivenessInpu
 // also keeps the folder by its name once links are resolved
 // (pathutil.NormalizePathForCompare), which covers a folder a session's row
 // records before its start creates it. A folder the disk cannot answer for,
-// other than one that does not exist, keeps the folder too.
+// other than one that does not exist, keeps the folder too. Its lookups can
+// wait without limit, so the prune runs it under a deadline
+// (sessionRecordsBlockPruneBounded).
 func sessionRecordsBlockPrune(workerDir string, dirs []sessionWorkDir, selfID string, stderr io.Writer) bool {
 	var probe *recordedFolderProbe
 	wt := pathutil.NormalizePathForCompare(workerDir)
@@ -250,10 +297,16 @@ type recordedFolderProbe struct {
 	target  os.FileInfo
 	missing []string
 	answers map[string]folderAnswer
-	// stat reads each folder lookup compares with target. It is os.Stat,
-	// which a test replaces to make one read fail.
+	// stat reads each folder lookup compares with target. It is
+	// recordedFolderStat, which a test replaces in one probe to make one read
+	// fail.
 	stat func(string) (os.FileInfo, error)
 }
+
+// recordedFolderStat is the read each recorded-folder probe takes for its
+// stat when it is made: os.Stat, which a test replaces to make a read of the
+// probe a prune makes wait.
+var recordedFolderStat = os.Stat
 
 // folderAnswer is one remembered answer of recordedFolderProbe.relation.
 type folderAnswer struct {
@@ -267,7 +320,7 @@ func newRecordedFolderProbe(workerDir string) (*recordedFolderProbe, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &recordedFolderProbe{target: target, answers: make(map[string]folderAnswer), stat: os.Stat}, nil
+	return &recordedFolderProbe{target: target, answers: make(map[string]folderAnswer), stat: recordedFolderStat}, nil
 }
 
 // relation reports how dir, an absolute folder a session row records, stands
@@ -601,8 +654,8 @@ func formatDirtyBlock(dirtyPaths string) string {
 //   - a live process is working at or beneath the worker_dir, or the liveness
 //     scan is indeterminate (fails closed)
 //   - another session row, open or closed, records the worker_dir or a folder
-//     inside it, under any name the disk takes for it
-//     (sessionRecordsBlockPrune)
+//     inside it, under any name the disk takes for it, or that comparison
+//     does not finish in time (sessionRecordsBlockPruneBounded)
 //   - the worktree has uncommitted changes or unpushed commits
 //   - the worktree's repository cannot list its worktrees
 //   - another session row records the folder when the session rows are
@@ -875,7 +928,10 @@ func (cs *controllerState) reclaimClosedSessionWorkerDir(closed sessionpkg.Info)
 // (poolSessionCreateLockIdentifiers), so its row is in the store before the
 // first list, which keeps the folder, or is created once the folder is gone,
 // and the session starts in a fresh one. A lock that cannot be taken keeps
-// the folder.
+// the folder. Each comparison of the folders the rows record runs under a
+// deadline (sessionRecordsBlockPruneBounded), so a lookup the disk does not
+// answer keeps the folder, and the locks wait on it no longer than that
+// deadline.
 func reclaimClosedWorkerDir(sessions *sessionpkg.Store, id, cityPath string, cfg *config.City, stderr io.Writer) {
 	info, err := sessions.Get(id)
 	if err != nil {

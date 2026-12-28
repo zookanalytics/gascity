@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1875,6 +1876,98 @@ func TestReclaimClosedWorkerDirKeepsTheFolderWhenARecordedFolderCannotBeRead(t *
 	if want := "comparing " + recorded + ", which closed session " + keeper.ID + " of agent demo/keeper records"; !strings.Contains(stderr, want) || !strings.Contains(stderr, "(failing closed)") {
 		t.Fatalf("stderr = %q, want it to fail closed naming the row and its folder: %q", stderr, want)
 	}
+}
+
+// TestReclaimClosedWorkerDirKeepsTheFolderWhenARecordedFolderDoesNotAnswer
+// pins the deadline on the prune's comparison of the folders other sessions
+// record. The disk does not answer a read of the folder another agent's closed
+// row records, as an automount can leave a lookup waiting, until the test
+// ends. The prune keeps the slot's folder once recordedFolderCompareTimeout
+// passes, says so, and returns while that read still waits. So the locks the
+// slot's next session is created under are free, and another slot's close
+// removes its folder.
+func TestReclaimClosedWorkerDirKeepsTheFolderWhenARecordedFolderDoesNotAnswer(t *testing.T) {
+	c := newCLIPruneCity(t)
+	cfg, err := loadCityConfig(c.cityDir)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	helperPrunes(t, cfg)
+	keeperDir := filepath.Join(c.helperWT, "keeper")
+	if err := os.MkdirAll(keeperDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", keeperDir, err)
+	}
+	c.keeperRow(keeperDir, false)
+	resolvedKeeper, err := filepath.EvalSymlinks(keeperDir)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", keeperDir, err)
+	}
+
+	// The first read of keeper's folder waits until the test ends.
+	waiting, answer := make(chan struct{}), make(chan struct{})
+	var first sync.Once
+	origStat, origTimeout := recordedFolderStat, recordedFolderCompareTimeout
+	t.Cleanup(func() { recordedFolderStat, recordedFolderCompareTimeout = origStat, origTimeout })
+	t.Cleanup(func() { close(answer) })
+	recordedFolderStat = func(path string) (os.FileInfo, error) {
+		hold := false
+		if path == resolvedKeeper {
+			first.Do(func() { hold = true })
+		}
+		if hold {
+			close(waiting)
+			<-answer
+		}
+		return os.Stat(path)
+	}
+	// The deadline is what this test pins, and the held read decides its race.
+	recordedFolderCompareTimeout = 100 * time.Millisecond
+
+	dir := c.worktree(filepath.Join(c.helperWT, "helper-1"))
+	row := c.session("helper-1", dir, map[string]string{"agent_name": "demo/helper-1"})
+	if err := c.store.Close(row.ID); err != nil {
+		t.Fatalf("Close(%s): %v", row.ID, err)
+	}
+	var stderr bytes.Buffer
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		reclaimClosedWorkerDir(sessionFrontDoor(c.store), row.ID, c.cityDir, cfg, &stderr)
+	}()
+	awaitClose(t, waiting, "the prune's read of keeper's folder")
+	awaitClose(t, returned, "the prune's return while its read of keeper's folder waits")
+	assertFolder(t, dir, true, stderr.String())
+	if want := "not pruning worker_dir " + dir + ": comparing the folders other sessions record did not finish within 100ms (failing closed)"; !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want the deadline's keep line %q", stderr.String(), want)
+	}
+
+	const template, slot = "demo/helper", "demo/helper-1"
+	identifiers, err := derivePoolSessionIdentifiers(cfg, template, poolSessionCreateIdentity{AgentName: slot, Slot: 1, TransientSlot: true}, "")
+	if err != nil {
+		t.Fatalf("derivePoolSessionIdentifiers: %v", err)
+	}
+	lockIDs := poolSessionCreateLockIdentifiers(identifiers, slot, "")
+	for _, id := range lockIDs {
+		locked, err := citySessionIdentifierLockHeld(c.cityDir, id)
+		if err != nil {
+			t.Fatalf("probing the lock on %s: %v", id, err)
+		}
+		if locked {
+			t.Fatalf("the lock on %s is held while the read of keeper's folder waits", id)
+		}
+	}
+
+	// The other slot's comparison answers, so its deadline races a goroutine
+	// and takes the floor for such a timer.
+	recordedFolderCompareTimeout = testutil.GoroutineRaceTimeout
+	other := c.worktree(filepath.Join(c.helperWT, "helper-2"))
+	otherRow := c.session("helper-2", other, map[string]string{"agent_name": "demo/helper-2"})
+	if err := c.store.Close(otherRow.ID); err != nil {
+		t.Fatalf("Close(%s): %v", otherRow.ID, err)
+	}
+	var otherStderr bytes.Buffer
+	reclaimClosedWorkerDir(sessionFrontDoor(c.store), otherRow.ID, c.cityDir, cfg, &otherStderr)
+	assertFolder(t, other, false, otherStderr.String())
 }
 
 // TestRecordedFolderProbeRemembersAMissingFolder pins the probe's bound on a
