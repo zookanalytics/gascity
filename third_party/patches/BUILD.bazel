@@ -5,6 +5,7 @@ exports_files([
     "dolt_go_serial.patch",
     "beads_migrations.patch",
     "beads_pure.patch",
+    "beads_search_counts_ids_first.patch",
     "flatbuffers_v23_importpath.patch",
     "protoc_gen_validate_build.patch",
     "go_ruleguard_bazel_gcimporter.patch",

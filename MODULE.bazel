@@ -296,11 +296,20 @@ go_deps.module_override(
     patches = ["//third_party/patches:dolt_go_serial.patch"],
     path = "github.com/dolthub/dolt/go",
 )
+
+# Every third_party/patches/beads_*.patch, in name order. The city's
+# build-optimized.sh applies the same patches, less their Bazel build files, in
+# that order to the beads tree it builds bd and gc from, so the city's binaries
+# link the beads that CI tests. beads_search_counts_ids_first.patch is beads'
+# change that answers a counted list read ids-first, and v1.5.0-rc.1 is the
+# first beads tag that contains it. Drop it at the bump to a tag that does,
+# where it stops applying.
 go_deps.module_override(
     patch_strip = 1,
     patches = [
         "//third_party/patches:beads_migrations.patch",
         "//third_party/patches:beads_pure.patch",
+        "//third_party/patches:beads_search_counts_ids_first.patch",
     ],
     path = "github.com/steveyegge/beads",
 )

@@ -1,0 +1,547 @@
+diff --git a/internal/storage/domain/db/issue_search_counts.go b/internal/storage/domain/db/issue_search_counts.go
+index f04f63b0e..8c7ae560a 100644
+--- a/internal/storage/domain/db/issue_search_counts.go
++++ b/internal/storage/domain/db/issue_search_counts.go
+@@ -5,6 +5,7 @@ import (
+ 	"database/sql"
+ 	"errors"
+ 	"fmt"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/steveyegge/beads/internal/storage/dberrors"
+@@ -28,19 +29,11 @@ func (r *issueSQLRepositoryImpl) searchAcrossIssuesAndWispsWithCounts(ctx contex
+ 		if empty || !wispDepsExist {
+ 			return domain.SearchCountsPage{}, nil
+ 		}
+-		wisps, err := r.runFilterSearchQuery(ctx, query, filter, wispsFilterTables, true)
+-		if err != nil {
+-			return domain.SearchCountsPage{}, err
+-		}
+-		return finishSearchCountsPage(wisps, filter)
++		return r.searchTableWithCounts(ctx, query, filter, wispsFilterTables, true)
+ 	}
+ 
+ 	if filter.SkipWisps {
+-		out, err := r.runFilterSearchQuery(ctx, query, filter, issuesFilterTables, wispDepsExist)
+-		if err != nil {
+-			return domain.SearchCountsPage{}, err
+-		}
+-		return finishSearchCountsPage(out, filter)
++		return r.searchTableWithCounts(ctx, query, filter, issuesFilterTables, wispDepsExist)
+ 	}
+ 
+ 	empty, probeErr := r.wispsTableEmptyOrMissing(ctx)
+@@ -48,11 +41,7 @@ func (r *issueSQLRepositoryImpl) searchAcrossIssuesAndWispsWithCounts(ctx contex
+ 		return domain.SearchCountsPage{}, fmt.Errorf("search issues with counts: wisp probe: %w", probeErr)
+ 	}
+ 	if empty || !wispDepsExist {
+-		out, err := r.runFilterSearchQuery(ctx, query, filter, issuesFilterTables, wispDepsExist)
+-		if err != nil {
+-			return domain.SearchCountsPage{}, err
+-		}
+-		return finishSearchCountsPage(out, filter)
++		return r.searchTableWithCounts(ctx, query, filter, issuesFilterTables, wispDepsExist)
+ 	}
+ 
+ 	return r.searchUnionWithCounts(ctx, query, filter, wispDepsExist)
+@@ -128,11 +117,11 @@ func readyHydrationFor(filter types.WorkFilter) sqlbuild.CountsHydration {
+ 
+ // fetchCountsByIDs hydrates counts rows for explicit IDs via the by-IDs form
+ // of the counts mega-query, which also constrains every aggregate subquery to
+-// the page (row order is restored by the caller from the union page). It must
++// the page (row order is restored by the caller from its ID window). It must
+ // not hand-build an id predicate for the predicate form: that form renders
+ // whereSQL inside a derived subquery, so a caller-written "i."-qualified
+ // clause would silently couple to the subquery's internal alias. The IDs are
+-// chunked so the by-IDs form's up-to-eightfold placeholder binding stays
++// chunked so the by-IDs form's up-to-twelvefold placeholder binding stays
+ // within per-statement limits (mirrors issueops.runReadyCountsInTx).
+ func (r *issueSQLRepositoryImpl) fetchCountsByIDs(ctx context.Context, ids []string, tables filterTables, includeWispReverseDeps bool, hyd sqlbuild.CountsHydration) (map[string]*types.IssueWithCounts, error) {
+ 	out := make(map[string]*types.IssueWithCounts, len(ids))
+@@ -156,6 +145,118 @@ func (r *issueSQLRepositoryImpl) fetchCountsByIDs(ctx context.Context, ids []str
+ 	return out, nil
+ }
+ 
++// searchTableWithCounts answers a counted search that reads ONE plane: the
++// SkipWisps, Ephemeral-only and empty/missing-wisps routes.
++//
++// A WINDOW OF UP TO ONE BY-IDS BATCH IS ANSWERED IDS-FIRST, by the rule
++// issueops.runFilterSearchQueryInTx applies to the store-backed seam (#7635).
++// The predicate form (runFilterSearchQuery) filters only its driver: each
++// aggregate LEFT JOIN of the counts mega-query (labels, dependency/comment
++// counts, the parent and dependency JSON, the reverse-blocker join) groups its
++// whole side table, and the window applies above all of them, so a ten-row
++// page pays the whole-corpus aggregation (GH#4370). Instead, select the
++// plane's ordered ID window with the plain per-table seam's id scan
++// (searchTable's scanFilterIDs path: the label-driven JOIN plan, the residual
++// filter clauses, the ORDER BY with its unique id tiebreak, and
++// searchWindowForFilter's bound), then hydrate exactly those IDs through the
++// by-IDs counts form (fetchCountsByIDs), restoring the window's order. Each
++// per-issue count is a function of the dependency graph restricted to that
++// issue, so constraining the aggregates to the selected IDs cannot change an
++// emitted value. scanFilterIDs closes the window (Go-side sort, the defensive
++// cap, the offset the engine was not given, and the page trim with its
++// has-more verdict) once, on IDs, and the hydrated rows are not windowed again.
++//
++// Every other read keeps the predicate form, for the reason the store-backed
++// seam's ceiling gives: ids-first costs per hydrated ID, the predicate form
++// costs the size of the side tables, and on an ordinary store a page wider
++// than one batch, or an unbounded read, is cheaper as the predicate form
++// (countsWindowGoesIDsFirst).
++//
++// AN EMPTY WINDOW STILL RESOLVES EVERY TABLE THE PREDICATE FORM READ, as
++// issueops.hydrateIDsFirstPageInTx does: the id scan reads only the main table
++// (and its labels), so on its own an empty window would answer a missing
++// leases or wisp_comments table (#5942) with an empty success. One by-IDs
++// statement over a sentinel id reaches the tables the predicate form joined,
++// so their errors still propagate; whatever it returns is discarded.
++func (r *issueSQLRepositoryImpl) searchTableWithCounts(ctx context.Context, query string, filter types.IssueFilter, tables filterTables, includeWispReverseDeps bool) (domain.SearchCountsPage, error) {
++	if !countsWindowGoesIDsFirst(filter, searchWindowForFilter(filter)) {
++		out, err := r.runFilterSearchQuery(ctx, query, filter, tables, includeWispReverseDeps)
++		if err != nil {
++			return domain.SearchCountsPage{}, err
++		}
++		return finishSearchCountsPage(out, filter)
++	}
++
++	plan := buildLabelDrivenSearch(filter, tables)
++	whereClauses, args, err := buildIssueFilterClauses(query, plan.Filter, tables)
++	if err != nil {
++		return domain.SearchCountsPage{}, err
++	}
++	whereClauses, args = plan.MergeInto(whereClauses, args)
++
++	whereSQL := ""
++	if len(whereClauses) > 0 {
++		whereSQL = "WHERE " + strings.Join(whereClauses, " AND ")
++	}
++	selectKw := "SELECT "
++	if plan.Distinct {
++		selectKw = "SELECT DISTINCT "
++	}
++
++	ids, hasMore, err := r.scanFilterIDs(ctx, selectKw, plan.FromSQL, whereSQL, args, filter, tables)
++	if err != nil {
++		return domain.SearchCountsPage{}, err
++	}
++	hydrate := ids
++	if len(ids) == 0 {
++		hydrate = []string{""}
++	}
++	byID, err := r.fetchCountsByIDs(ctx, hydrate, tables, includeWispReverseDeps, hydrationFor(filter))
++	if err != nil {
++		return domain.SearchCountsPage{}, fmt.Errorf("search %s with counts (hydrate): %w", tables.Main, err)
++	}
++	if len(ids) == 0 {
++		return domain.SearchCountsPage{}, nil
++	}
++	return domain.SearchCountsPage{Items: orderByIDs(ids, byID), HasMore: hasMore}, nil
++}
++
++// countsIDsFirstMaxBound is the deepest window a single-plane counted search
++// answers ids-first: one by-IDs batch, the store-backed seam's ceiling
++// (issueops.countsIDsFirstMaxBound) and the measurement behind it.
++const countsIDsFirstMaxBound = sqlbuild.QueryBatchSize
++
++// countsWindowGoesIDsFirst reports whether searchTableWithCounts answers
++// filter ids-first: a window SQL bounds at no deeper than
++// countsIDsFirstMaxBound rows, under an order SQL expresses, with label
++// filters the id scan's JOINs read the way the predicate form does.
++//
++// w.legLimit is the deepest row the window's query reaches: the page, its
++// probe row and any offset ahead of it, whether the engine or Go skips that.
++// It is 0 for an unbounded read and under a Go-side sort key
++// (searchWindowFor), which keep the predicate form. For a reader page the
++// store-backed seam's bound is the same number: both readers fold the offset
++// into the filter (workapi.WithRowsBeforeThePage) and both seams add the probe
++// row, so the two switch forms at the same page.
++func countsWindowGoesIDsFirst(filter types.IssueFilter, w searchWindow) bool {
++	if sqlbuild.IsGoSideSort(filter.SortBy) || !labelJoinsMatchPredicate(filter) {
++		return false
++	}
++	return w.legLimit > 0 && w.legLimit <= countsIDsFirstMaxBound
++}
++
++// labelJoinsMatchPredicate mirrors issueops' helper of the same name: the id
++// scan's label JOINs and the predicate form's label clauses read an empty
++// entry differently. buildLabelDrivenSearch drops empty strings from Labels and
++// LabelsAny before it joins, while buildIssueFilterClauses binds every entry,
++// so the predicate form's `label = ?` bound to "" matches only a stored empty
++// label. Labels {"hot", ""} would widen to every "hot" row and LabelsAny
++// {"cold", ""} would lose the rows labeled "", so such a filter keeps the
++// predicate form.
++func labelJoinsMatchPredicate(filter types.IssueFilter) bool {
++	return !slices.Contains(filter.Labels, "") && !slices.Contains(filter.LabelsAny, "")
++}
++
+ func (r *issueSQLRepositoryImpl) runFilterSearchQuery(ctx context.Context, query string, filter types.IssueFilter, tables filterTables, includeWispReverseDeps bool) ([]*types.IssueWithCounts, error) {
+ 	whereClauses, args, err := buildIssueFilterClauses(query, filter, tables)
+ 	if err != nil {
+diff --git a/internal/storage/issueops/ready_work_counts.go b/internal/storage/issueops/ready_work_counts.go
+index a54aab812..e414a742e 100644
+--- a/internal/storage/issueops/ready_work_counts.go
++++ b/internal/storage/issueops/ready_work_counts.go
+@@ -188,7 +188,7 @@ func finishReadyWorkWithCounts(items []*types.IssueWithCounts, filter types.Work
+ //
+ // The page IDs are chunked into sqlbuild.QueryBatchSize batches so a large page
+ // stays within every backend's per-statement placeholder limit (the by-IDs form
+-// binds the page up to eight times) without falling back to the quadratic query.
++// binds the page up to twelve times) without falling back to the quadratic query.
+ //
+ // For limit <= 0 (unbounded) there is no page to push down, so it runs the
+ // predicate-form mega-query unchanged.
+@@ -232,33 +232,12 @@ func runReadyCountsInTx(ctx context.Context, tx DBTX, tables FilterTables, limit
+ 		return nil, 0, nil
+ 	}
+ 
+-	// Hydrate the counts for the resolved page, chunking the IN-list. The page
+-	// IDs are already distinct, so a per-chunk scan needs no cross-chunk dedup.
+-	byID := make(map[string]*types.IssueWithCounts, len(pageIDs))
+-	for start := 0; start < len(pageIDs); start += sqlbuild.QueryBatchSize {
+-		end := start + sqlbuild.QueryBatchSize
+-		if end > len(pageIDs) {
+-			end = len(pageIDs)
+-		}
+-		countsSQL, idArgs := sqlbuild.SearchCountsSQL(tables, pageIDs[start:end], "", "", "", includeWispReverseDeps, hyd)
+-		rows, scanErr := scanCountsRowsInTx(ctx, tx, tables.Main, countsSQL, idArgs, hyd)
+-		if scanErr != nil {
+-			return nil, 0, scanErr
+-		}
+-		for _, r := range rows {
+-			if r != nil && r.Issue != nil {
+-				byID[r.Issue.ID] = r
+-			}
+-		}
+-	}
+-
+-	// Restore the ready order the ID query already computed so the result stays
+-	// identical to the unbounded mega-query's ORDER BY … LIMIT.
+-	ordered := make([]*types.IssueWithCounts, 0, len(pageIDs))
+-	for _, id := range pageIDs {
+-		if r, ok := byID[id]; ok {
+-			ordered = append(ordered, r)
+-		}
++	// Hydrate the counts for the resolved page in batches, back in the ready
++	// order the ID query computed, so the result stays identical to the
++	// unbounded mega-query's ORDER BY … LIMIT.
++	ordered, err := hydrateCountsByIDsInTx(ctx, tx, tables, pageIDs, includeWispReverseDeps, hyd)
++	if err != nil {
++		return nil, 0, err
+ 	}
+ 	return ordered, total, nil
+ }
+diff --git a/internal/storage/issueops/search_counts.go b/internal/storage/issueops/search_counts.go
+index 0cd72d4fe..f6a7e6816 100644
+--- a/internal/storage/issueops/search_counts.go
++++ b/internal/storage/issueops/search_counts.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"database/sql"
+ 	"fmt"
++	"slices"
+ 	"sort"
+ 
+ 	"github.com/steveyegge/beads/internal/storage/sqlbuild"
+@@ -103,15 +104,12 @@ func hydrationFor(filter types.IssueFilter) sqlbuild.CountsHydration {
+ 	return sqlbuild.CountsHydration{SkipLabels: filter.SkipLabels, SkipCounts: filter.SkipCounts, Lite: filter.Lite}
+ }
+ 
++// countsIDsFirstMaxBound is the largest pushed bound a counts search answers
++// ids-first — one by-IDs batch per table family; a larger bound keeps the
++// predicate form. See runFilterSearchQueryInTx for why there is a ceiling.
++const countsIDsFirstMaxBound = sqlbuild.QueryBatchSize
++
+ func runFilterSearchQueryInTx(ctx context.Context, tx *sql.Tx, query string, filter types.IssueFilter, tables FilterTables, includeWispReverseDeps bool) ([]*types.IssueWithCounts, error) {
+-	whereClauses, args, err := BuildIssueFilterClauses(query, filter, tables)
+-	if err != nil {
+-		return nil, err
+-	}
+-	whereSQL := ""
+-	if len(whereClauses) > 0 {
+-		whereSQL = "WHERE " + joinAnd(whereClauses)
+-	}
+ 	// A PAGE BOUND IS ONLY EVER PUSHED UNDER AN ORDER THE QUERY CAN EXPRESS —
+ 	// the same rule searchTableInTxT applies on the plain seam. sqlbuild.OrderBy
+ 	// renders no ORDER BY for a Go-side sort key ("id"), and a LIMIT with no
+@@ -125,6 +123,65 @@ func runFilterSearchQueryInTx(ctx context.Context, tx *sql.Tx, query string, fil
+ 	// used to hand it.
+ 	goSideSort := sqlbuild.IsGoSideSort(filter.SortBy)
+ 	eff := EffectiveSearchLimit(filter.Limit, filter.MaxRows)
++
++	// A PUSHED BOUND IS ANSWERED IDS-FIRST (#7635). The predicate form below
++	// filters only its driver: each aggregate LEFT JOIN groups its whole side
++	// table, and the LIMIT applies above all of them, so a 50-row page costs
++	// what every match does (~0.5 s at 46k wisps). Instead, select the page's
++	// ids with the same filter, ORDER BY and LIMIT — the plain seam's id scan,
++	// labels as JOINs — and hydrate only those ids through the by-IDs form.
++	// The rows are the predicate form's: the id order is total (it ends in id),
++	// so the scan picks the same top eff ids, and each by-IDs row is computed
++	// from the same edges (sqlbuild.SearchCountsSQL).
++	//
++	// Up to a ceiling, because the two forms scale differently. Ids-first
++	// costs about 0.2-0.4 ms per id it hydrates, on each leg, whatever the
++	// store's size; the predicate form costs about the same at any bound, and
++	// that cost grows with the side tables. So the crossover moves with the
++	// store: for a page the matches fill, it sat near 100 ids on a 1k-issue
++	// store, near 200 at 5k, and past 1,500 at 46k wisps (dolt 2.2.0, with
++	// and without table statistics). A 51-row page won or tied at every size
++	// measured. The ceiling is one batch per leg, which keeps the first three
++	// pages of a default listing (offset + 50 + the probe row) ids-first; the
++	// price is that a full 101-200-row page on a store under ~2k rows pays up
++	// to ~50 ms more than the predicate form would. An unbounded read, an
++	// explicit large --limit, or Limit 0 under a MaxRows breaker (which pushes
++	// MaxRows+1) runs the id scan as a probe capped one past the ceiling, and
++	// keeps the predicate form only when the probe fills it. A label filter
++	// the id scan's JOINs would read differently (labelJoinsMatchPredicate)
++	// always keeps the predicate form.
++	idsFirst := !goSideSort && labelJoinsMatchPredicate(filter)
++	if idsFirst && eff > 0 && eff <= countsIDsFirstMaxBound {
++		ids, err := searchTableInTxT(ctx, tx, query, filter, tables, idProjection)
++		if err != nil {
++			return nil, err
++		}
++		return hydrateIDsFirstPageInTx(ctx, tx, tables, ids, includeWispReverseDeps, hydrationFor(filter))
++	}
++
++	// An unbounded or above-ceiling read probes for at most one batch of ids
++	// past the ceiling; a probe that comes back within it holds every match.
++	if idsFirst {
++		probe := filter
++		probe.Limit = countsIDsFirstMaxBound + 1
++		probe.MaxRows = 0
++		ids, err := searchTableInTxT(ctx, tx, query, probe, tables, idProjection)
++		if err != nil {
++			return nil, err
++		}
++		if len(ids) <= countsIDsFirstMaxBound {
++			return hydrateIDsFirstPageInTx(ctx, tx, tables, ids, includeWispReverseDeps, hydrationFor(filter))
++		}
++	}
++
++	whereClauses, args, err := BuildIssueFilterClauses(query, filter, tables)
++	if err != nil {
++		return nil, err
++	}
++	whereSQL := ""
++	if len(whereClauses) > 0 {
++		whereSQL = "WHERE " + joinAnd(whereClauses)
++	}
+ 	limitSQL := ""
+ 	if eff > 0 && !goSideSort {
+ 		limitSQL = fmt.Sprintf("LIMIT %d", eff)
+@@ -147,6 +204,73 @@ func runSearchQueryInTx(ctx context.Context, tx DBTX, tables FilterTables, where
+ 	return scanCountsRowsInTx(ctx, tx, tables.Main, searchSQL, args, hyd)
+ }
+ 
++// labelJoinsMatchPredicate reports whether the id scan's label JOINs select
++// the rows the predicate form's label clauses do. They differ on an empty
++// entry: sqlbuild.BuildLabelDrivenSearch drops empty strings from Labels and
++// LabelsAny before it joins, while BuildIssueFilterClauses binds every entry,
++// so the predicate form's `label = ?` bound to "" matches only a stored
++// empty label.
++// With one present, Labels {"hot", ""} would widen to every "hot" row and
++// LabelsAny {"cold", ""} would lose the rows labeled "". Such a filter keeps
++// the predicate form; the plain seam's own reading is left as it is.
++func labelJoinsMatchPredicate(filter types.IssueFilter) bool {
++	return !slices.Contains(filter.Labels, "") && !slices.Contains(filter.LabelsAny, "")
++}
++
++// hydrateIDsFirstPageInTx hydrates an id scan's page through the by-IDs form.
++//
++// AN EMPTY PAGE STILL RESOLVES EVERY TABLE THE PREDICATE FORM READ. The id
++// scan reads only the main table (and its labels), so on its own an empty
++// page would answer a missing leases or wisp_comments table — neither of them
++// optional (#5942) — with an empty success. One by-IDs statement over a
++// sentinel id reaches the same tables the predicate form joined, so their
++// errors still propagate; whatever it returns is discarded.
++func hydrateIDsFirstPageInTx(ctx context.Context, tx DBTX, tables FilterTables, ids []string, includeWispReverseDeps bool, hyd sqlbuild.CountsHydration) ([]*types.IssueWithCounts, error) {
++	if len(ids) == 0 {
++		_, err := hydrateCountsByIDsInTx(ctx, tx, tables, []string{""}, includeWispReverseDeps, hyd)
++		return nil, err
++	}
++	return hydrateCountsByIDsInTx(ctx, tx, tables, ids, includeWispReverseDeps, hyd)
++}
++
++// hydrateCountsByIDsInTx hydrates the counts rows for ids through the by-IDs
++// form of the counts mega-query and returns them in ids' order. ids must be
++// distinct (an id scan's page); an id with no row is dropped.
++//
++// The ids are bound in sqlbuild.QueryBatchSize batches: the by-IDs form binds
++// the list once per injection point (up to twelve), and Dolt's cost per
++// IN-list placeholder is super-linear, so one statement over every id is far
++// slower than several over a batch each (#6444). Each id lands in exactly one
++// batch, so no row needs deduping across batches.
++func hydrateCountsByIDsInTx(ctx context.Context, tx DBTX, tables FilterTables, ids []string, includeWispReverseDeps bool, hyd sqlbuild.CountsHydration) ([]*types.IssueWithCounts, error) {
++	if len(ids) == 0 {
++		return nil, nil
++	}
++	byID := make(map[string]*types.IssueWithCounts, len(ids))
++	for start := 0; start < len(ids); start += sqlbuild.QueryBatchSize {
++		end := min(start+sqlbuild.QueryBatchSize, len(ids))
++		countsSQL, idArgs := sqlbuild.SearchCountsSQL(tables, ids[start:end], "", "", "", includeWispReverseDeps, hyd)
++		rows, err := scanCountsRowsInTx(ctx, tx, tables.Main, countsSQL, idArgs, hyd)
++		if err != nil {
++			return nil, err
++		}
++		for _, r := range rows {
++			if r != nil && r.Issue != nil {
++				byID[r.Issue.ID] = r
++			}
++		}
++	}
++
++	// Restore the order the id scan computed; the by-IDs form has none.
++	ordered := make([]*types.IssueWithCounts, 0, len(ids))
++	for _, id := range ids {
++		if r, ok := byID[id]; ok {
++			ordered = append(ordered, r)
++		}
++	}
++	return ordered, nil
++}
++
+ // scanCountsRowsInTx runs a prebuilt counts mega-query and hydrates each row
+ // through ScanReadyWorkRowWithCounts, deduping by issue ID. It is the single
+ // scan/dedupe loop shared by the predicate-form search path and the by-IDs
+diff --git a/internal/storage/sqlbuild/counts.go b/internal/storage/sqlbuild/counts.go
+index 2eed5ce11..e9560e273 100644
+--- a/internal/storage/sqlbuild/counts.go
++++ b/internal/storage/sqlbuild/counts.go
+@@ -1,6 +1,9 @@
+ package sqlbuild
+ 
+-import "fmt"
++import (
++	"fmt"
++	"strings"
++)
+ 
+ // ReadyWorkIssueColumns is IssueSelectColumns qualified with the "i." alias
+ // used by the counts mega-query. The lease overlay columns keep their own
+@@ -84,8 +87,10 @@ func (h CountsHydration) IssueColumns() string {
+ //     each subquery from scanning its whole side table and, crucially, keeps
+ //     the reverse-blocker rc self-join — whose COALESCE(...) key the pure-Go
+ //     GMS analyzer cannot auto-index — from re-scanning its full materialization
+-//     once per driver row. The returned args are the ids repeated once per
+-//     injection point, in left-to-right placeholder order.
++//     once per driver row. rc matches the ids one target column at a time
++//     (reverseBlockersByIDs), so each branch is an indexed lookup rather than a
++//     scan of every blocks edge. The returned args are the ids repeated once
++//     per injection point, in left-to-right placeholder order.
+ //
+ // The by-IDs form is result-identical to the predicate form over the same set
+ // of surviving rows: each per-issue count is a function of the whole dependency
+@@ -136,27 +141,31 @@ func SearchCountsSQL(tables FilterTables, ids []string, whereSQL, orderBySQL, li
+ 	// Per-subquery id constraints. Empty strings in the predicate form leave the
+ 	// projection unchanged; in the by-IDs form they push the page down so no
+ 	// subquery aggregates more than the page's worth of rows.
+-	var labelWhere, depBlocksExtra, rcDepExtra, rcWispExtra, ccWhere, pcExtra, depWhere string
++	var labelWhere, depBlocksExtra, ccWhere, pcExtra, depWhere string
+ 	if byIDs {
+ 		labelWhere = fmt.Sprintf("WHERE issue_id IN (%s)", inSQL)
+ 		depBlocksExtra = fmt.Sprintf(" AND issue_id IN (%s)", inSQL)
+-		rcDepExtra = fmt.Sprintf(" AND %s IN (%s)", DepTargetExpr, inSQL)
+-		rcWispExtra = fmt.Sprintf(" AND %s IN (%s)", DepTargetExpr, inSQL)
+ 		ccWhere = fmt.Sprintf("WHERE issue_id IN (%s)", inSQL)
+ 		pcExtra = fmt.Sprintf(" AND issue_id IN (%s)", inSQL)
+ 		depWhere = fmt.Sprintf("WHERE issue_id IN (%s)", inSQL)
+ 	}
+ 
+-	reverseBlockerSelect := fmt.Sprintf(`
+-				SELECT %s AS dep_id
+-				FROM dependencies WHERE type = 'blocks'%s
+-	`, DepTargetExpr, rcDepExtra)
++	depTables := []string{"dependencies"}
+ 	if includeWispReverseDeps {
++		depTables = append(depTables, "wisp_dependencies")
++	}
++	reverseBlockerSelect := ""
++	for _, table := range depTables {
++		if reverseBlockerSelect != "" {
++			reverseBlockerSelect += "\n\t\t\t\tUNION ALL"
++		}
++		if byIDs {
++			reverseBlockerSelect += reverseBlockersByIDs(table, inSQL)
++			continue
++		}
+ 		reverseBlockerSelect += fmt.Sprintf(`
+-				UNION ALL
+ 				SELECT %s AS dep_id
+-				FROM wisp_dependencies WHERE type = 'blocks'%s
+-		`, DepTargetExpr, rcWispExtra)
++				FROM %s WHERE type = 'blocks'`, DepTargetExpr, table)
+ 	}
+ 
+ 	labelsSelect := "l.labels_json AS labels_json"
+@@ -266,17 +275,19 @@ func SearchCountsSQL(tables FilterTables, ids []string, whereSQL, orderBySQL, li
+ 	}
+ 
+ 	// args follow the placeholder order in sqlText: labels join (unless
+-	// skipped), dc, rc dependencies branch, rc wisp branch (if any), cc (all
+-	// four unless the counts are skipped), pc, d, then the driver.
+-	args := make([]any, 0, len(idArgs)*8)
++	// skipped), dc, the three rc dependencies branches, the three rc wisp
++	// branches (if any), cc (all of these unless the counts are skipped), pc,
++	// d, then the driver. Every point binds the same id list.
++	args := make([]any, 0, len(idArgs)*12)
+ 	if !hyd.SkipLabels {
+ 		args = append(args, idArgs...)
+ 	}
+ 	if !hyd.SkipCounts {
+ 		args = append(args, idArgs...) // dc
+-		args = append(args, idArgs...) // rc dependencies
+-		if includeWispReverseDeps {
+-			args = append(args, idArgs...) // rc wisp_dependencies
++		for range depTables {
++			for range reverseBlockerTargets {
++				args = append(args, idArgs...) // rc, one per target-column branch
++			}
+ 		}
+ 		args = append(args, idArgs...) // cc
+ 	}
+@@ -285,3 +296,44 @@ func SearchCountsSQL(tables FilterTables, ids []string, whereSQL, orderBySQL, li
+ 	args = append(args, idArgs...) // driver
+ 	return sqlText, args
+ }
++
++// reverseBlockerTargets are DepTargetExpr's operands, in its COALESCE order.
++var reverseBlockerTargets = []string{"depends_on_issue_id", "depends_on_wisp_id", "depends_on_external"}
++
++// reverseBlockersByIDs renders the by-IDs form's reverse-blocker rows from one
++// dependency table: the blocks edges whose target is one of the page's ids,
++// each projected as that target (#7635).
++//
++// It is DepTargetExpr IN (ids), restated so an index can serve it. Nothing
++// indexes the COALESCE expression, so matching on it re-read every blocks edge
++// in the table once per batch — about 85% of a by-IDs statement's cost at 46k
++// wisps. Here each target column gets its own branch, `<col> IN (ids)`, which
++// an index on that column serves (its own, or (type, <col>)).
++//
++// A branch also requires every EARLIER column NULL, and that guard is what
++// keeps the rewrite equal to COALESCE for every row, not only the rows the
++// one-target CHECKs (ck_dep_one_target, ck_wisp_dep_one_target) admit. A row
++// with two targets is still reachable, by merging drifted schemas or by
++// hand-repair SQL, and the id backfill leaves such rows as they are for
++// `bd doctor` to surface (schema/dep_id_backfill.go, depRow.mergeable).
++// COALESCE files a row with two targets under the first non-NULL one only.
++// Unguarded branches would count it under both — once more for its first
++// target if the two are equal, and once for a second id COALESCE never names
++// if they differ, which COUNT(DISTINCT id) would not undo. With the guards, a
++// row matches only the branch of its first non-NULL column, exactly where
++// COALESCE puts it. The IS NULL tests ride as residual filters on the indexed
++// range.
++func reverseBlockersByIDs(table, inSQL string) string {
++	var sb strings.Builder
++	var nullBefore string
++	for i, col := range reverseBlockerTargets {
++		if i > 0 {
++			sb.WriteString("\n\t\t\t\tUNION ALL")
++		}
++		fmt.Fprintf(&sb, `
++				SELECT %s AS dep_id
++				FROM %s WHERE type = 'blocks' AND %s%s IN (%s)`, col, table, nullBefore, col, inSQL)
++		nullBefore += col + " IS NULL AND "
++	}
++	return sb.String()
++}
