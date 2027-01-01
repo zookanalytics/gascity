@@ -694,8 +694,9 @@ func TestMintNavigationPagesExist(t *testing.T) {
 // Engineering docs (plans, design notes, internal runbooks) do NOT belong in
 // docs/ at all — move them under engdocs/ instead of adding an exemption.
 var docsPublishExemptions = map[string]bool{
-	"README.md":      true, // contributor README for the docs workspace itself
-	"review-arch.md": true, // the arch review's guidance, read at this path; it points the review at engdocs/architecture.md
+	"README.md":             true, // contributor README for the docs workspace itself
+	"review-arch.md":        true, // the arch review's guidance, read at this path; it points the review at engdocs/architecture.md
+	"review-correctness.md": true, // the correctness review's guidance, read at this path
 }
 
 // collectDocsMarkdownFiles returns every .md/.mdx file under docs/, as paths
