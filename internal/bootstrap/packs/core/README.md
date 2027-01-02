@@ -37,8 +37,7 @@ design: cities that reuse warm workers were told to *"introduce orders that
 trigger on new beads being created and manually nudge the workers in the warm
 set"*). A session reads its hook only in a turn, so an idle session does not
 learn of a bead handed to it until something gives it one. This order tells
-the session once for each hand-off: each time a bead's assignee or route comes
-to name it, whoever wrote the change.
+the session once for each bead handed to it.
 
 What counts as a hand-off, which targets are nudged and how, the state the
 order keeps and the settings it reads are documented in its script,
