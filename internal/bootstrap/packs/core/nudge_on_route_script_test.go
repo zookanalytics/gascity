@@ -88,6 +88,50 @@ func routeEvent(seq int, typ, actor, id, status, assignee, routedTo string) stri
 	return string(data)
 }
 
+// mailEvent renders one event of an open mail bead the way `gc events` serves it,
+// sampled from a live city's context-cycle mail with its names replaced: the
+// bead is of type message, its assignee is the recipient and its from the
+// sender, and the city's cache writes it under the actor cache-reconcile. A
+// mail a session sends itself carries the auto-handoff labels and dedup key.
+func mailEvent(seq int, typ, id, to, from string) string {
+	labels := []string{"priority:1", "thread:thread-" + id}
+	metadata := map[string]any{
+		"mail.from_display":    from,
+		"mail.from_session_id": "gc-s-from",
+	}
+	if to == from {
+		labels = append([]string{"gc:archive-after-inject", "gc:auto-handoff"}, labels...)
+		metadata["mail.dedup_key"] = "auto-handoff:" + to
+	}
+	bead := map[string]any{
+		"id":         id,
+		"title":      "context cycle",
+		"status":     "open",
+		"issue_type": "message",
+		"created_at": "2027-01-02T05:23:58Z",
+		"assignee":   to,
+		"from":       from,
+		"labels":     labels,
+		"metadata":   metadata,
+		"ephemeral":  true,
+	}
+	ev := map[string]any{
+		"seq":     seq,
+		"type":    typ,
+		"ts":      "2027-01-01T22:24:21.793968-07:00",
+		"actor":   "cache-reconcile",
+		"subject": id,
+		"run_id":  id,
+		"ok":      true,
+		"payload": map[string]any{"bead": bead},
+	}
+	data, err := json.Marshal(ev)
+	if err != nil {
+		panic(err) // a map of strings, ints and bools always marshals
+	}
+	return string(data)
+}
+
 // flatEvent re-renders ev with the bead's fields directly under payload, the
 // shape the raw bead snapshot in .gc/events.jsonl takes.
 func flatEvent(t *testing.T, ev string) string {
@@ -697,6 +741,52 @@ func TestNudgeOnRouteSessionListFailureMovesNothing(t *testing.T) {
 	}
 	r.run()
 	r.wantNudges("the hand-off nudged once the list answers", nudge("mayor", "ga-1"))
+}
+
+// TestNudgeOnRouteSkipsMail pins that a mail draws no nudge, whoever sent it
+// and whoever it is addressed to, in either payload shape: a session's own
+// context-cycle mail, which the cache writes under its own actor, and a mail
+// one session sends another. A bead assigned in the same read still draws
+// its one nudge, and no mail is kept in the state.
+func TestNudgeOnRouteSkipsMail(t *testing.T) {
+	r := newNudgeOnRouteRig(t,
+		mailEvent(1, "bead.created", "ga-m1", "gascity/ga-sit1", "gascity/ga-sit1"),
+		mailEvent(2, "bead.created", "ga-m2", "mayor", "gascity/refinery"),
+		flatEvent(t, mailEvent(3, "bead.created", "ga-m3", "gascity/refinery", "human")),
+		mailEvent(4, "bead.updated", "ga-m2", "mayor", "gascity/refinery"),
+		routeEvent(5, "bead.updated", "human", "ga-1", "open", "gascity/refinery", ""))
+	r.run()
+	r.wantNudges("only the assigned task", nudge("gascity/refinery", "ga-1"))
+	for _, id := range []string{"ga-m1", "ga-m2", "ga-m3"} {
+		if _, ok := r.state().Beads[id]; ok {
+			t.Fatalf("state keeps mail %s: %+v", id, r.state().Beads)
+		}
+	}
+}
+
+// TestNudgeOnRouteDropsMailAnEarlierRunKept pins the upgrade from a state an
+// earlier version wrote, which kept a mail as handed over and could hold its
+// nudge pending after a failed send. The mail's next event ends the pending
+// hand-off without a nudge and drops the mail from the state.
+func TestNudgeOnRouteDropsMailAnEarlierRunKept(t *testing.T) {
+	r := newNudgeOnRouteRig(t, mailEvent(6, "bead.updated", "ga-m1", "mayor", "gascity/refinery"))
+	if err := os.MkdirAll(r.stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	for name, body := range map[string]string{
+		"nudge-on-route-state.json": `{"beads":{"ga-m1":{"assignee":"mayor","routed_to":""}},"pending":[{"bead":"ga-m1","target":"mayor","seq":4,"writers":["cache-reconcile"]}]}`,
+		"nudge-on-route-seq":        "5",
+	} {
+		if err := os.WriteFile(filepath.Join(r.stateDir, name), []byte(body+"\n"), 0o644); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
+	}
+	r.run()
+	r.wantNudges("a mail an earlier run kept pending")
+	st := r.state()
+	if _, ok := st.Beads["ga-m1"]; ok || len(st.Pending) != 0 {
+		t.Fatalf("state = %+v, want the mail gone from beads and pending", st)
+	}
 }
 
 // TestNudgeOnRouteIgnoresUnroutedBeads keeps a bead with no assignee and no

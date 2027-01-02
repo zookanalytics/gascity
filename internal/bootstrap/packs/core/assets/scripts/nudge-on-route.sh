@@ -22,6 +22,11 @@
 # is read: a hand-off draws its one nudge whether or not the bead can be
 # worked yet.
 #
+# A mail (a bead of type message) is no hand-off, whoever sent it and
+# whoever it is addressed to: it is created with its recipient as assignee,
+# but it hands over no work, so this order reads it as naming no target.
+# A sender who wants the recipient's turn passes `gc mail send --notify`.
+#
 # Only a session is nudged: the target must be one of the names under which
 # a session's hook finds its work (see the session index below). A pool's
 # route names the pool, which no session is called, so it nudges none of
@@ -184,7 +189,8 @@ fi
 # The bead events above the mark, oldest first, each cut to the fields the
 # reduce reads. The bead payload is read as (.payload.bead // .payload): the
 # API envelope wraps the bead under .payload.bead while the `gc events` local
-# fallback emits the bead fields directly under .payload.
+# fallback emits the bead fields directly under .payload. A mail's assignee
+# is its recipient, not a holder, so a mail event reads as naming no target.
 NORM="$(printf '%s\n' "$EVENTS" | jq -n -R -c --argjson last "$LAST_SEQ" '
     def str: if type == "string" then . else "" end;
     [inputs
@@ -196,10 +202,11 @@ NORM="$(printf '%s\n' "$EVENTS" | jq -n -R -c --argjson last "$LAST_SEQ" '
      | (.payload as $p
         | if ($p | type) == "object" then ($p.bead // $p) else null end) as $b
      | select(($b | type) == "object" and ($b.id | type) == "string" and $b.id != "")
+     | ($b.issue_type == "message") as $mail
      | {seq, type, actor: (.actor | str), id: $b.id,
         status: ($b.status | str),
-        assignee: ($b.assignee | str),
-        routed_to: ((($b.metadata // {}) | if type == "object" then .["gc.routed_to"] else null end) | str)}]
+        assignee: (if $mail then "" else ($b.assignee | str) end),
+        routed_to: (if $mail then "" else ((($b.metadata // {}) | if type == "object" then .["gc.routed_to"] else null end) | str) end)}]
     | sort_by(.seq)')" || NORM=""
 
 # Whose names the read and the pending hand-offs hold. One read of the city's
